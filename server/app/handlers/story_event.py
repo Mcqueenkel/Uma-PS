@@ -193,7 +193,10 @@ def _jp_wheel(shoe5: int, shoe6: int, shoe7: int) -> list:
 # squares change between events; an event with no capture uses the newest
 # known one.
 _WHEEL_BY_EVENT = {
-    "global": {},
+    # Event 1023, 225 real Global replies (Dec 2026): other shoes on 7th and 8th.
+    "global": {1023: _ROULETTE_REWARD_TABLE[:6] + [
+        {"item_category": 11, "item_id": 7, "item_num": 1},
+        {"item_category": 11, "item_id": 10, "item_num": 1}]},
     "jp": {1055: _jp_wheel(73, 78, 7), 1056: _jp_wheel(69, 74, 13),
            1057: _jp_wheel(73, 78, 7)},
 }
@@ -204,6 +207,10 @@ def _wheel(story_event_id: int) -> list:
     name = region.CURRENT_REGION.get()
     return _WHEEL_BY_EVENT.get(name, {}).get(story_event_id) or _WHEEL_DEFAULT.get(
         name, _ROULETTE_REWARD_TABLE)
+
+# How often each order (1st-8th) comes up before the guarantee. Measured on 3,055
+# real Global spins: 5.3 6.4 8.6 15.0 15.1 15.2 17.3 17.2 %. JP is unmeasured: even.
+_ORDER_WEIGHTS = {"global": (10, 14, 16, 30, 30, 30, 35, 35)}
 
 # RouletteDefine.ContinuousSetting (dump.cs) -- real wire values.
 _CONTINUOUS_NONE = 0
@@ -498,7 +505,9 @@ def handle_roulette_exec(payload: dict) -> dict:
         if st["roulette_exec_count"] >= pity_threshold:
             landed = random.choice(unmarked)
         else:
-            landed = random.choice(_LANDABLE_POSITIONS)
+            weights = _ORDER_WEIGHTS.get(region.CURRENT_REGION.get(), (1,) * 8)
+            landed = random.choices(_LANDABLE_POSITIONS, [
+                weights[_POSITION_TO_ORDER[p] - 1] for p in _LANDABLE_POSITIONS])[0]
         st["board"][landed] = 1
         st["roulette_exec_count"] += 1
         rolled += 1
@@ -648,6 +657,42 @@ def _unlocked_stories(full_state, event_id):
             if r["need_point"] <= points and r["start_date"] <= now}
 
 
+def _owned_bonus(full_state: dict, event_id: int, now: int) -> tuple[int, int]:
+    """(card_bonus, support_card_bonus) % from the COLLECTION, not the deck: each
+    event character counts once, through the best uma or support card owned.
+
+    Exact on 67 real Global finishes over events 1021-1023 (62/63, 60/50, 25/147),
+    the same whatever was trained or equipped."""
+    from . import collection
+    umas = {c["card_id"]: c for c in full_state.get(collection.CARD_LIST_KEY) or ()}
+    supports = {c["support_card_id"]: c for c in full_state.get(collection.SUPPORT_CARD_KEY) or ()}
+    best: dict = {}                 # chara_id -> (bonus, 0 uma / 1 support)
+    for side, table in ((0, "story_event_bonus_card"), (1, "story_event_bonus_support_card"),
+                        (1, "story_event_bonus_group_support_card")):
+        for row in master_data.query(f"SELECT * FROM {table} WHERE story_event_id=? AND start_date<=? AND end_date>=?",
+                                     (event_id, now, now)):
+            owned = supports.get(row["support_card_id"]) if side else umas.get(row["card_id"])
+            if owned is None:
+                continue
+            column = (f'limit_{max(0, min(4, int(owned.get("limit_break_count") or 0)))}' if side
+                      else f'rarity_{max(1, min(5, int(owned.get("rarity") or 1)))}')
+            if row[column] > best.get(row["chara_id"], (0, 0))[0]:
+                best[row["chara_id"]] = (row[column], side)
+    return tuple(sum(b for b, side in best.values() if side == want) for want in (0, 1))
+
+
+def _career_coins(total: int) -> tuple[list, list]:
+    """(training_reward_list, additional_training_reward_list) roulette coins.
+
+    67 real Global finishes, events 1021-1023: 20 coins below 40,000 event
+    points and 25 from there, the same again as "additional", plus 20 more in
+    35 of 67 and 10 more in 6 of 67. Nothing real is under 32,798 points, so
+    the steps below 30,000 (5 per 10,000) are a guess."""
+    base = min(25, 5 * (total // 10000 + 1))
+    coins = [base] + [20] * (random.random() < 35 / 67) + [10] * (random.random() < 6 / 67)
+    return coins, [base]
+
+
 def settle_career(full_state, record, viewer_id, start_chara=None):
     """Master-defined story point bonuses and one-time threshold rewards.
 
@@ -666,27 +711,13 @@ def settle_career(full_state, record, viewer_id, start_chara=None):
     if key in settled:
         return settled[key]
     now = patch._servertime()
-    card_bonus = 0
-    for row in master_data.query("SELECT * FROM story_event_bonus_card WHERE story_event_id=? AND start_date<=? AND end_date>=?", (event_id, now, now)):
-        card = master_data.query_one("SELECT chara_id FROM card_data WHERE id=?", (record["card_id"],))
-        if (row["card_id"] and row["card_id"] == record["card_id"]) or (not row["card_id"] and card and row["chara_id"] == card[0]):
-            card_bonus += row[f'rarity_{max(1, min(5, int(record.get("rarity") or 1)))}']
-    support_bonus = 0
-    for support in record.get("support_card_list", []):
-        data = master_data.query_one("SELECT chara_id,rarity FROM support_card_data WHERE id=?", (support["support_card_id"],))
-        if data is None:
-            continue
-        for table in ("story_event_bonus_support_card", "story_event_bonus_group_support_card"):
-            for row in master_data.query(f"SELECT * FROM {table} WHERE story_event_id=? AND start_date<=? AND end_date>=?", (event_id, now, now)):
-                if row["support_card_id"]:
-                    matches = row["support_card_id"] == support["support_card_id"]
-                else:
-                    matches = row["chara_id"] == data[0] and ("rarity" not in row.keys() or row["rarity"] == data[1])
-                if matches:
-                    support_bonus += row[f'limit_{max(0, min(4, int(support.get("limit_break_count") or 0)))}']
-    nickname = master_data.query_one("SELECT rank FROM nickname WHERE id=?", (record.get("nickname_id", 0),))
-    bonus = master_data.query_one("SELECT bonus_point FROM story_event_nickname_bonus WHERE story_event_id=? AND nickname_rank=?", (event_id, nickname[0])) if nickname else None
-    nickname_bonus = int(bonus[0]) if bonus else 0
+    card_bonus, support_bonus = _owned_bonus(full_state, event_id, now)
+    # Every epithet the career won counts, not just the worn one (67 of 67 real finishes).
+    by_rank = {b["nickname_rank"]: b["bonus_point"] for b in master_data.query(
+        "SELECT nickname_rank, bonus_point FROM story_event_nickname_bonus WHERE story_event_id=?", (event_id,))}
+    epithets = list(record.get("nickname_id_array") or ())
+    nickname_bonus = sum(by_rank.get(n["rank"], 0) for n in master_data.query(
+        f"SELECT rank FROM nickname WHERE id IN ({','.join('?' * len(epithets))})", tuple(epithets))) if epithets else 0
     wins = max(0, int(record.get("wins") or 0))
     win_bonus = min(wins, 10) * 50 + min(max(wins - 10, 0), 10) * 30 + min(max(wins - 20, 0), 10) * 20
     total = math.ceil((record["rank_score"] + nickname_bonus + win_bonus) * (100 + card_bonus + support_bonus) / 100)
@@ -700,12 +731,19 @@ def settle_career(full_state, record, viewer_id, start_chara=None):
     rewards, ids = _point_rewards(full_state, event_id, viewer_id, summary)
     after = _story_data(full_state, event_id)
     st, _ = _event_state(full_state, event_id)
+    coins, extra = _career_coins(total) if region.CURRENT_REGION.get() == "global" else ([], [])
+    sheet = _sheet_row(event_id, st["current_sheet"])
+    if coins and sheet:
+        shop._add_item(full_state, sheet["use_item_id"], sum(coins) + sum(extra))
+    coin_rows = lambda nums: [{"item_type": sheet["use_item_category"], "item_id": sheet["use_item_id"],
+                               "item_num": n} for n in nums] if sheet else []
     result = {"event_id": event_id, "event_user_info": _event_user_info(full_state, event_id, st["current_sheet"]),
               "add_point_info": {"total": total, "rank_score": record["rank_score"], "nickname_bonus": nickname_bonus,
                                  "card_bonus": card_bonus, "support_card_bonus": support_bonus, "win_num_bonus": win_bonus},
               "reward_summary_info": summary, "reward_list": rewards, "point_reward_id_list": ids,
               "get_all_point_reward": _all_point_rewards_reached(event_id, full_state["story_event_point"][str(event_id)]),
-              "training_reward_list": [], "additional_training_reward_list": [],
+              "training_reward_list": coin_rows(coins),
+              "additional_training_reward_list": coin_rows(extra),
               "new_story_id_list": sorted(_unlocked_stories(full_state, event_id) - before),
               "story_data_list": after, "is_boost": int(boosted)}
     settled[key] = result

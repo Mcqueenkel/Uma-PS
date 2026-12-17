@@ -16,7 +16,7 @@
   "_legend_race": "Periodic Legend Races -- see app/handlers/legend_race.py. These are the EVENT legend races (ticket item 97), not the permanent daily ones (item 168). Every window in Global's master.mdb schedule has already closed (the last ended 2026-09-09), so leave legend_race_id null for honest real-date behaviour, or set it to a legend_race row id (e.g. 53) to force that race open for testing.",
   "legend_race_id": null,
   "_tp_rp": "TP/RP pools -- see app/handlers/stamina.py. Intervals and the career base cost are the measured real values; set career_tp_cost to a number to pin it and ignore campaigns/boosts entirely.",
-  "tp_recovery_seconds": 1,
+  "tp_recovery_seconds": 600,
   "rp_recovery_seconds": 7200,
   "career_tp_cost": 30,
   "team_trials_rp_cost": 1,

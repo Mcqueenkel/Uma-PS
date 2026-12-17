@@ -224,7 +224,7 @@ def handle_index(payload: dict) -> dict:
     })
 
 
-def load_info(viewer_id) -> dict:
+def load_info(viewer_id) -> dict | None:
     """Built for load/index's campaign_walking_load_info -- same counters as
     index plus the resume_* fields dump.cs carries for a go_walking that was
     started but never followed up with check_result (e.g. the client was
@@ -236,9 +236,7 @@ def load_info(viewer_id) -> dict:
     now_ts = int(time.time())
     row = _active_row(now_ts)
     if row is None:
-        return {"walking_gauge": 0, "today_walking_num": 0,
-                "show_login_bonus": False, "show_tips": False,
-                "resume_state": 0, "resume_chara_id": 0, "resume_location_id": 0}
+        return None     # real Global logins with no walk campaign running
     st = _state(full_state, row)
     pending = st.get("pending")
     return {

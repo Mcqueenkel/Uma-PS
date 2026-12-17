@@ -824,6 +824,41 @@ def _overlay_live_data(response: dict, viewer_id, full_state: dict | None = None
     if isinstance(team_st, dict):
         data["team_data_array"] = copy.deepcopy(team_st.get("team_data_array") or [])
 
+    _overlay_schedules(data, _shared, viewer_id)
+
+
+def _overlay_schedules(data: dict, full_state: dict, viewer_id) -> None:
+    """What runs on a calendar, from its own handler instead of the August 2026
+    seed: the story event, limited sale, transfer event, legend race and Team
+    Trials week. Values checked against real Global logins of December 2026."""
+    from .. import patch
+    from . import legend_race, limited_shop, story_event, team_stadium, transfer
+    event_id = story_event._active_event_id(patch._servertime()) or 0
+    if "story_event_id" in data:
+        st = (full_state.get(story_event.EVENT_STATE_KEY) or {}).get(str(event_id))
+        data["story_event_id"] = event_id
+        data["story_event_first_flag"] = bool(event_id) and st is None
+        data["story_event_roulette_coin_num"] = story_event._coin_count(
+            full_state, event_id, (st or {}).get("current_sheet") or 1) if event_id else 0
+    if "limited_shop_info" in data:
+        data["limited_shop_info"] = limited_shop.snapshot_info(full_state)
+    data["transfer_event_info"] = transfer.transfer_event_info(viewer_id)
+    legend = data.get("legend_race_playing_info")
+    if isinstance(legend, dict):
+        races = legend_race.active_races()
+        st = full_state.get(legend_race.LEGEND_KEY) or {}
+        legend["group_id"] = races[0]["group_id"] if races else None
+        legend["legend_race_record_array"] = [
+            {"legend_race_id": r["id"], "is_cleared": int(r["id"] in (st.get("cleared") or ())),
+             "is_played": int(r["id"] in (st.get("played") or ()))} for r in races]
+    team_st = full_state.get(team_stadium.TEAM_STADIUM_STATE_KEY) or {}
+    if isinstance(data.get("ranking"), dict):
+        data["ranking"] = dict(team_stadium._ranking_entry(viewer_id, team_st))
+        if not team_st:
+            data["ranking"]["team_class"] = 0
+    if team_st.get("best_point"):
+        data["border_line"] = team_stadium._border_line(viewer_id, team_st)
+
 
 def _career_chara_light(template: dict, chara_info: dict) -> dict:
     """Summary of the active career for the home screen: copy every field the
