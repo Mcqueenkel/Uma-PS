@@ -1,0 +1,16 @@
+{
+  "course": 10604,
+  "ground": "good",
+  "weather": "sunny",
+  "season": "autumn",
+  "horses": [
+    {"name": "Runner A", "speed": 1200, "stamina": 900, "power": 1000, "guts": 500, "wisdom": 900,
+     "strategy": "pace", "distance": "A", "surface": "A", "style": "A", "mood": 2, "skills": ["100011", "100041"]},
+    {"name": "Runner B", "speed": 1150, "stamina": 800, "power": 1100, "guts": 600, "wisdom": 800,
+     "strategy": "front", "distance": "A", "surface": "A", "style": "A", "mood": 1, "skills": []},
+    {"name": "Runner C", "speed": 1250, "stamina": 700, "power": 900, "guts": 700, "wisdom": 700,
+     "strategy": "end", "distance": "S", "surface": "A", "style": "A", "mood": 0, "skills": []},
+    {"name": "Runner D", "speed": 1100, "stamina": 1000, "power": 950, "guts": 400, "wisdom": 1000,
+     "strategy": "late", "distance": "B", "surface": "A", "style": "A", "mood": 2, "skills": []}
+  ]
+}

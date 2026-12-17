@@ -1,0 +1,8 @@
+{"trainee": 100101, "stars": 3, "scenario": 5,
+ "deck": [30028, 30025, 30016, 30022, 30010, 30137],
+ "policy": {},
+ "parents": [
+  {"card": 100201, "sparks": ["speed 3", "mile 2", "unique 2"],
+   "grandparents": [{"card": 100301, "sparks": ["speed 3", "middle 1"]}, {"card": 100401, "sparks": ["power 2"]}]},
+  {"card": 101301, "sparks": ["stamina 3", "long 2", "unique 1"],
+   "grandparents": [{"card": 100501, "sparks": ["stamina 2"]}, {"card": 101001, "sparks": ["speed 2"]}]}]}

@@ -1,0 +1,7 @@
+{
+  "target_fps": 60,
+  "skip_first_time_setup": true,
+  "load_libraries": [
+    "hachimi\\hachimi_redirect.dll"
+  ]
+}
