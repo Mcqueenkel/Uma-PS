@@ -203,6 +203,10 @@ class FixtureStore:
                     # real pair is assembled below from whichever slots
                     # actually hold the real request/response shapes.
                     continue
+                if endpoint == "tool/start_session" and "resource_version" not in response_data:
+                    # Same labelling bug: load/index replies filed as logins. Served
+                    # as one, the client crashes at boot (no version to parse).
+                    continue
 
                 pair = Pair(
                     ts=ts,
