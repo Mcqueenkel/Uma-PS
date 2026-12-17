@@ -160,9 +160,12 @@ function setConn(ok) {
 }
 
 export async function loadUsers(region = store.region) {
+  const before = store.viewer;
   try {
     store.users[region] = await call("users.list", {}, { region, viewer: null });
+    if (!store.user(store.viewers[region], region)) delete store.viewers[region];   // a save that is gone
     store.emit("users", { region });
+    if (store.viewer !== before) store.emit("target");
   } catch (ex) { reportError(`Loading ${REGION_NAME[region]} users`, ex); }
   return store.users[region];
 }

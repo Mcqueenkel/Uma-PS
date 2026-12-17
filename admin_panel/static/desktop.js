@@ -142,7 +142,7 @@ function toggle(kind) {
 
 // ------------------------------------------------------------ dock
 dockApps.innerHTML = Object.entries(WINDOWS).filter(([, d]) => d.dock !== false).map(([kind, d]) =>
-  `<button class="dock-btn" data-kind="${kind}">${icon(d.icon)}<span class="tip">${esc(d.title)}<kbd>Alt+${d.key}</kbd></span></button>`).join("");
+  `<button class="dock-btn" data-kind="${kind}">${icon(d.icon)}<span class="tip">${esc(d.title)}${d.key ? `<kbd>Alt+${d.key}</kbd>` : ""}</span></button>`).join("");
 dockApps.addEventListener("click", (e) => {
   const b = e.target.closest("[data-kind]");
   if (b) toggle(b.dataset.kind);
@@ -202,6 +202,6 @@ dockLanguage.querySelector("button").addEventListener("click", () => {
 ui.open = openWindow;
 renderRegion();
 renderTarget();
-loadUsers(store.region);
+await loadUsers(store.region);   // first, so windows open on a real save
 loadCatalog(store.region).catch(() => {});
 for (const kind of prefs.get("open", null) ?? ["users"]) openWindow(kind);

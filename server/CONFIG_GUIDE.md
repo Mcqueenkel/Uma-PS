@@ -11,7 +11,7 @@ but only VALUES: code changes still need the reload/restart.
 |---|---|---|---|
 | `servertime` | `"now"` \| int (unix) \| null | frozen capture day | `"now"` serves the real current time on every response, as the real server does (the shipped config uses it). An int serves that fixed time instead; null = patch.py's `FROZEN_SERVERTIME`. Changing it moves the in-game "day" (new-day popup, dailies reset). |
 | `resource_version` | string | `"10007100"` | Client resource version echoed in headers. Must match the client or it re-downloads/refuses. |
-| `scenario_ids` | int[] | `[1, 3]` | Scenarios offered at career start. 1 = URA, 3 = Grand Live. Unlisted scenario ids refuse to start (deliberate; unimplemented ones would softlock). |
+| `scenario_ids` | int[] | `[1, 3]` | Scenarios offered at career start. 1 = URA, 2 = Unity Cup, 3 = Grand Live, 4 = Trackblazer, 5 = Grand Masters. Unlisted scenario ids refuse to start (deliberate; unimplemented ones would softlock). |
 | `force_failure_rate` | int 0-100 \| null | null | Testing knob: every training shows/uses this failure %. |
 | `force_training_gain` | int \| null | null | Testing knob: every training stat gain forced to this value. |
 | `training_gain_multiplier` | number \| null | null | Testing knob: scales the real formula's stat and skill-point gains (energy cost unchanged), e.g. `2` doubles them. Ignored while `force_training_gain` is set. |

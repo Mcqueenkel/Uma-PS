@@ -26,7 +26,7 @@ class Broken(Exception):
 
 def play(args):
     scenario, seed = args
-    os.environ["UMA_REGION"] = "jp" if scenario == 5 else "global"
+    os.environ["UMA_REGION"] = "global"
     root = tempfile.mkdtemp(prefix="ps_play_")
     os.environ["UMA_DATA_ROOT"] = root
     shutil.copytree(HERE.parent / "server/data", root, dirs_exist_ok=True, ignore=shutil.ignore_patterns("*.db*", "*.sqlite*", "race_param_define*.json"))

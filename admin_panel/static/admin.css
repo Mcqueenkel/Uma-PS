@@ -247,3 +247,12 @@ table.grid tbody tr:hover td { background: rgba(255, 255, 255, 0.025); }
 .umamoe .vrow.off { opacity: 0.55; cursor: default; }
 .umamoe .filters input[type=checkbox], .umamoe .filters select { width: auto; flex: none; }
 .umamoe .filters label { white-space: nowrap; }
+
+/* ------------------------------------------------------------ dock: names beside the icons when there is room */
+@media (min-width: 900px) {
+  :root { --dock: 196px; }
+  .dock-btn { width: 176px; display: flex; align-items: center; justify-content: flex-start; gap: 10px; padding: 0 12px; }
+  .dock-btn .tip, .dock-btn:hover .tip { position: static; opacity: 1; transform: none; padding: 0; border: 0; background: none;
+    box-shadow: none; backdrop-filter: none; color: inherit; font-size: 13px; white-space: nowrap; }
+  .dock-btn .tip kbd { display: none; }
+}

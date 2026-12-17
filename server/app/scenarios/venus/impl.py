@@ -733,23 +733,6 @@ def npc_partners(chara_info: dict) -> list:
             if int(r["chara_id"]) not in deck_charas]
 
 
-# Replies that leave the client on its training screen carry the bonus line;
-# every other one sends null and the client keeps what it has (§2.1).
-_FULL_ENDPOINTS = frozenset({"start", "load", "spirit_use"})
-
-
-def reply_is_full(endpoint: str, data: dict) -> bool:
-    call = (endpoint or "").rsplit("/", 1)[-1]
-    ci = data.get("chara_info") or {}
-    if RI.career_over(ci) and call != "load":
-        return False
-    if call in _FULL_ENDPOINTS:
-        return True
-    return (not data.get("unchecked_event_array") and int(ci.get("playing_state") or 1) == 1
-            and call in ("check_event", "exec_command", "race_out", "gain_skills",
-                         "change_short_cut", "venus_race_out"))
-
-
 def command_info_array(st: dict, home_info: dict, turn: int) -> list:
     """The bonus line, per command in home order (non-training ones empty)."""
     rows = []
@@ -760,14 +743,15 @@ def command_info_array(st: dict, home_info: dict, turn: int) -> list:
     return rows
 
 
-def data_set(full_state: dict, chara_info: dict, home_info: dict, full: bool, *,
+def data_set(full_state: dict, chara_info: dict, home_info: dict, *,
              race_start_info=None, race_scenario=None, race_reward_info=None) -> dict:
     st = state(full_state)
     turn = served_turn(full_state, chara_info)
     return {
         "race_start_info": race_start_info,
         "race_scenario": race_scenario,
-        "command_info_array": command_info_array(st, home_info, turn) if full else None,
+        # The real Global server fills this on every reply, races included; never null.
+        "command_info_array": command_info_array(st, home_info, turn),
         "evaluation_info_array": evaluation_array(chara_info),
         "spirit_info_array": spirit_info_array(st),
         "venus_spirit_active_effect_info_array": active_rows(st, turn),

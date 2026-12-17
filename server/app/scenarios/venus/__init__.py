@@ -198,7 +198,7 @@ class Venus(Scenario):
             scenario = sp.get("race_scenario")
         if call == "venus_race_end":
             reward = sp.get("race_reward_info")
-        venus = impl.data_set(full_state, chara_info, home, impl.reply_is_full(endpoint, data),
+        venus = impl.data_set(full_state, chara_info, home,
                               race_start_info=rsi, race_scenario=scenario, race_reward_info=reward)
         data["venus_data_set"] = venus
         for holder in (data.get("single_mode_start_common"), data.get("single_mode_load_common")):

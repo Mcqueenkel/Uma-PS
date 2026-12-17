@@ -60,6 +60,10 @@ def users_list(viewer, args):
         " FROM viewer_state_kv WHERE key='single_mode_team'")}
     acct = _account_rows()
     out = []
+    # The last player who logged in; the fixed id only while nobody has.
+    default = max(present, key=lambda v: acct.get(v, {}).get("last_seen") or 0, default=None)
+    if not acct.get(default, {}).get("last_seen"):
+        default = DEFAULT_VIEWERS[region_name()]
     for vid in present:
         a = acct.get(vid, {})
         c = career.get(vid)
@@ -73,10 +77,10 @@ def users_list(viewer, args):
             "keys": sizes.get(vid, (0, 0))[0], "bytes": sizes.get(vid, (0, 0))[1] or 0,
             "created_at": a.get("created_at"), "last_seen": a.get("last_seen"),
             "has_password": a.get("has_password", False), "pending_deletion_at": a.get("pending_deletion_at"),
-            "account": bool(a), "default": vid == DEFAULT_VIEWERS[region_name()],
+            "account": bool(a), "default": vid == default,
         })
     out.sort(key=lambda u: -(u["last_seen"] or 0))
-    return {"region": region_name(), "default": DEFAULT_VIEWERS[region_name()], "users": out}
+    return {"region": region_name(), "default": default, "users": out}
 
 
 def _user_info(full_state) -> dict:
