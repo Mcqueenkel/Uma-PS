@@ -8,7 +8,7 @@
     4,
     5
   ],
-  "force_failure_rate": 0,
+  "force_failure_rate": null,
   "force_training_gain": null,
   "training_gain_multiplier": null,
   "force_ssr_rate": null,
