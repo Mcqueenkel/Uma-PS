@@ -123,12 +123,16 @@ ANCESTOR_ORDER = (9041, 9042, 9040)  # the real order (#1 Godolphin in 94% of ca
 #   rank_w       stat points one rank-score point of a skill is worth when buying (the rank counts
 #                every skill's grade, race use or not); 0 = race value only
 #   hint_v       value of one skill-hint level when picking a support event's choice
-#   pre_sta      stamina to have before a Tokyo Yushun (Derby) / Yushun Himba (Oaks) goal: until that race,
-#                each stamina point below it is worth pre_sta_w more (0 = off). Real 103102 careers race the
+#   pre_sta      stamina to have before a 2400 m goal race (Derby, Oaks), scaled by distance for longer ones
+#                (Kikuka Sho 3000 m: x1.25): until that race, each stamina point below it is worth pre_sta_w
+#                more (0 = off). Real 103102 careers race the
 #                Derby at ~268 stamina and meet it 61/61; the sim's Derby wins 30% at 268, 82% at 368
 #   wisdom       Grand Masters: "asap" uses a ready wisdom at once (measured best: a held wisdom blocks
 #                new fragment offers); "smart" holds it for a turn it adds >= wisdom_min to the best
 #                option, at most wisdom_hold turns
+#   frag         Grand Masters: value of one knowledge fragment a training offers (x2 when doubled);
+#                frag_g {"9040" Darley, "9041" Godolphin, "9042" Byerley}: extra for that goddess's colour
+#   phases       per-year overrides of any knob above: {"1": {...}} junior T1-24, "2" classic, "3" senior
 BASE = dict(pre_sta=0, pre_sta_w=2, rank_w=0.3, anc_target=36, anc_slack=4, hint_v=8, outing_mood=2, rest_at=35, max_fail=20, bond=3, bond_until=36, sp=0.3, fail_cost=30,
             wisdom="asap", wisdom_min=15, wisdom_hold=3, skills="races", skill_eff=0.25, awakening=5,
             skill_value="measured",
@@ -1109,16 +1113,27 @@ def value(ci: dict, cmd: dict, P: dict) -> float:
             room = max(0, P["targets"][k] - ci[k])
             gain = g.get(k, 0)
             v += P["weights"][k] * (min(gain, room) + 0.25 * max(0, gain - room))
-    room = P.get("pre_sta", 0) - ci["stamina"]
-    if room > 0 and any(t >= ci["turn"] for t in STA_GOALS):
+    room = P.get("pre_sta", 0) * max((m for t, m in STA_GOALS if t >= ci["turn"]), default=0) - ci["stamina"]
+    if room > 0:
         v += P.get("pre_sta_w", 2) * min(g.get("stamina", 0), room)
     v += P["sp"] * g["sp"]
     if ci["turn"] <= P["bond_until"]:
         sids = _pos_to_sid(ci)
         v += P["bond"] * sum(min(7, 80 - G.s._bond_of(ci, p)) / 7
                              for p in cmd["training_partner_array"] if p in sids and G.s._bond_of(ci, p) < 80)
+    if GM and (P.get("frag") or P.get("frag_g")):
+        v += frag_value(cmd, P)
     p = cmd["failure_rate"] / 100
     return (1 - p) * v - p * P["fail_cost"]
+
+
+def frag_value(cmd: dict, P: dict) -> float:
+    """frag per knowledge fragment the training offers (x2 when doubled), plus frag_g[goddess id]."""
+    base = G.s._CAMP_BASE_BY_ID.get(cmd["command_id"], cmd["command_id"])
+    for r in OFFERS:
+        if r[0] == 1 and r[1] == base:
+            return (1 + r[3]) * (P.get("frag", 0) + (P.get("frag_g") or {}).get(str(G.M.goddess_of(r[2])), 0))
+    return 0.0
 
 
 def choose(ci: dict, opts: list, P: dict):
@@ -1200,21 +1215,30 @@ def _choose(ci: dict, opts: list, P: dict, by_id: dict):
 STRICT_GOALS = False  # set by --strict-goals (the default): a lost goal ends the career, as in the real game
 P_NOW, LAST_RACE_TURN = BASE, 78  # the policy playing, the career's last race (set by play())
 OFFERS: list = []  # this turn's goddess fragment offers [command_type, command_id, spirit, boost] (set by play())
-STA_GOALS: tuple = ()  # goal turns of a Tokyo Yushun / Yushun Himba (pre_sta), set by play()
+STA_GOALS: tuple = ()  # (turn, distance / 2400) of every 2400 m+ goal race (pre_sta), set by play()
+
+
+def phase_policy(P: dict, turn: int) -> dict:
+    """P with its "phases" overrides for the turn's year: {"1": {...}} junior T1-24, "2" classic T25-48,
+    "3" senior T49 on (finals included)."""
+    over = (P.get("phases") or {}).get(str(min(3, (turn - 1) // 24 + 1)))
+    return {**P, **over} if over else P
 
 
 def play(st: dict, P: dict, sim_races: bool, until: int = 78, trace=None) -> dict:
     s = G.s
     global P_NOW, LAST_RACE_TURN, STA_GOALS
-    P_NOW = P
+    P0 = P_NOW = P
     goals = {row[0]: row for row in s._route_goal_rows(tuple(st["ci"]["route_race_id_array"]))}
     st["extra_races"] = {t: r for t, r in (st["cfg"].get("extra_races") or {}).items() if t not in goals}
     LAST_RACE_TURN = max(goals, default=78)
     st["goals"] = set(goals)
-    STA_GOALS = tuple(t for t in goals if "Yushun" in ((s._race_for_turn(st["ci"], t, st["history"]) or {}).get("story_name") or ""))
+    dist = lambda t: s._program_race((s._race_for_turn(st["ci"], t, st["history"]) or {}).get("program_id")).get("distance") or 0  # noqa: E731
+    STA_GOALS = tuple((t, d / 2400) for t in goals if (d := dist(t)) >= 2400)
     while st["ci"]["turn"] <= until and not (STRICT_GOALS and st["failed_goal"]):
         ci = st["ci"]
         turn = ci["turn"]
+        P = P_NOW = phase_policy(P0, turn)
         note = inspiration(st)  # before `start`: calibration leaves inspiration out on both sides
         start, fails0, kind, preview = [ci[k] for k in STATS] + [ci["skill_point"], st["sp_spent"], tip_levels(ci), ci["vital"]], \
             st["fails"], "race", {}
@@ -1770,8 +1794,8 @@ def main() -> None:
     STRICT_GOALS = a.strict_goals
 
     def policy(name, extra=()):
-        P = dict(POLICIES[name])
-        for kv in [*(f"{k}={v}" for k, v in (cfg.get("policy") or {}).items()), *a.set, *extra]:
+        P = {**POLICIES[name], **(cfg.get("policy") or {})}  # already JSON values: no text round trip
+        for kv in [*a.set, *extra]:
             k, v = kv.split("=", 1)
             P[k] = json.loads(v)
         return P

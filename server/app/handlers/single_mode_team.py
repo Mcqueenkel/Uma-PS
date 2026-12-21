@@ -12847,8 +12847,22 @@ _INSPIRE_BASE_RATE = {
     2: (0.01, 0.03, 0.05),   # red aptitude sparks (guide's base 1/3/5%)
     3: (0.05, 0.10, 0.15),   # green unique-skill sparks
     4: (0.03, 0.06, 0.09),   # white skill sparks
+    # Race and scenario sparks are white sparks in the game too, and real JP
+    # inspirations fire them (49 race procs in 114 captured inspirations);
+    # ponytail: the skill-spark rate, no capture says theirs differs.
+    5: (0.03, 0.06, 0.09),   # race sparks: the race's stat + its skill hint +1
+    6: (0.03, 0.06, 0.09),   # scenario sparks: stats
 }
 _INSPIRE_BLUE_MAX = {1: 10, 2: 16, 3: 28}   # mid-run blue roll: 1..max by star
+# Hint levels a procced skill spark adds, by stars: weights for +1..+5. Counted
+# from 114 real JP inspirations (MQA api_library check_event captures,
+# 2026-12, sparks on a skill with no hint yet): white 1* n=72, 2* n=104,
+# 3* n=34. Green from Lv0/uncapped rolls (1* n=23, 2* n=39, 3* n=2 -- the
+# 3* row is thin). The old flat +1..+5 gave a 1* spark as much as a 3*.
+_INSPIRE_HINT_WEIGHTS = {
+    4: {1: (32, 20, 11, 5, 4), 2: (14, 32, 38, 14, 6), 3: (0, 1, 16, 13, 4)},
+    3: {1: (17, 2, 4, 0, 0), 2: (11, 21, 7, 0, 0), 3: (0, 1, 1, 0, 0)},
+}
 
 
 @functools.lru_cache(maxsize=512)
@@ -12887,7 +12901,8 @@ def _roll_inspiration(chara_info: dict, viewer_id, start_chara: dict,
     parent_i = pts(trainee, parent_i) + pts(parent_1, parent_2)/2;
     grandparents use half their parent's score (the guide's observed ~half
     proc rate for GPs). Procced blue sparks roll 1-10/1-16/1-28 stats by
-    star; green/white sparks grant that member's skill hint at +1..+5 (a
+    star; green/white sparks grant that member's skill hint, +1..+5 weighted by
+    star (_INSPIRE_HINT_WEIGHTS), race sparks their stat and a +1 hint (a
     skill already LEARNED converts to a small 1-9 stat gain instead, per the
     guide). Returns {"effects", "factors", "gold"} -- gold means a 3-star
     spark procced (the guide's finding: the gold cutscene is an indicator,
@@ -13004,6 +13019,15 @@ def _proc_spark(pos, f, sf, star, chara_info, learned, blue_totals, cap_totals, 
         if not field or (chara_info.get(field, 1) or 1) >= _APT_MIDRUN_CAP:
             return False
         red_ups[field] = max(red_ups.get(field, 0), _red_rank_up(star))
+    elif sf["factor_type"] in (5, 6):    # race / scenario: that star's effect rows
+        for e in master_data.query(
+                "SELECT target_type, value_1, value_2 FROM succession_factor_effect "
+                "WHERE factor_group_id=? AND effect_id=?", (sf["factor_group_id"], star)):
+            stat = _BLUE_GROUP_TO_STAT.get(e["target_type"])
+            if stat:
+                blue_totals[stat] = blue_totals.get(stat, 0) + e["value_1"]
+            elif e["target_type"] == 41 and e["value_1"] not in learned:
+                effects.append({"type": "skill_hint", "skill_id": e["value_1"], "value": e["value_2"] or 1})
     else:                                # green/white -> skill hint
         eff = master_data.query_one(
             "SELECT value_1 FROM succession_factor_effect "
@@ -13016,7 +13040,7 @@ def _proc_spark(pos, f, sf, star, chara_info, learned, blue_totals, cap_totals, 
             blue_totals[stat] = blue_totals.get(stat, 0) + random.randint(1, 9)
         else:
             effects.append({"type": "skill_hint", "skill_id": eff["value_1"],
-                            "value": random.randint(1, 5)})
+                            "value": random.choices(range(1, 6), _INSPIRE_HINT_WEIGHTS[sf["factor_type"]][star])[0]})
     entry = {"factor_id": f.get("factor_id"), "level": 0}
     if trainer_skill:
         entry["effected_trainer_skill_id_array"] = [trainer_skill]
