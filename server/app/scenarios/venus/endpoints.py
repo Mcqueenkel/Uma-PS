@@ -9,8 +9,7 @@
     single_mode_venus/venus_spirit_history  {current_turn}                past tables
 
 Their fields sit at the top level of the request (none is nested in a
-*_request_common). Shapes are dump.cs's and the captures'
-(docs/JP_GRAND_MASTERS_SCENARIO.md §2). The venus_data_set every reply carries
+*_request_common). Shapes are dump.cs's and the captures'. The venus_data_set every reply carries
 is attached at the response chokepoint (Venus.attach), which reads the race
 off state per endpoint.
 """
@@ -21,7 +20,7 @@ import copy
 import logging
 
 from ... import career_events as CE
-from ... import master_data
+from ... import master_data, region
 from ...result_codes import refuse
 from . import impl, master as M, producers
 
@@ -129,7 +128,7 @@ def handle_race_entry(payload: dict) -> dict:
     turn = _race_turn(full_state, chara_info, payload)
     if int(sp.get("turn") or 0) != turn or not sp.get("program_id"):
         return _refused("venus_race_entry", f"no special race on turn {turn}")
-    if not sp.get("race_start_info"):
+    if not sp.get("race_start_info") or sp.get("running_style") != _smt()._player_running_style(full_state, chara_info):
         _simulate(full_state, viewer_id, chara_info, sp)
     sp["stage"] = "entered"
     chara_info["playing_state"] = 13
@@ -144,7 +143,7 @@ def _simulate(full_state: dict, viewer_id, chara_info: dict, sp: dict) -> None:
     style = smt._player_running_style(full_state, chara_info)
     pair = fixtures.first("single_mode/race_entry") or fixtures.first("single_mode_team/race_entry")
     rsi = copy.deepcopy(((pair.response_copy() if pair else {}).get("data") or {}).get("race_start_info") or {})
-    smt._patch_player_horse(rsi, chara_info, running_style=style)
+    smt._patch_player_horse(rsi, chara_info, running_style=style, viewer_id=viewer_id)
     rsi["program_id"] = program
     rsi.update({k: v for k, v in smt._career_race_conditions(program, chara_info).items()
                 if k != "frame_order"})
@@ -152,19 +151,40 @@ def _simulate(full_state: dict, viewer_id, chara_info: dict, sp: dict) -> None:
     rsi.setdefault("is_force_running_style", 0)
     rsi.setdefault("sub_weather", 0)
     sim = smt._simulate_career_race(chara_info, viewer_id, M.program_instance(program),
-                                    running_style=style, program_id=program)
+                                    running_style=style, program_id=program, again=sp.get("race_start_info"))
     if sim:
         rsi["race_horse_data"] = sim["race_horse_data"]
         rsi["random_seed"] = sim["random_seed"]
+    # A career race run earlier this same turn is not in it yet, nor its win or
+    # saddle (636 of 636 real paddocks).
+    smt._fill_race_record(rsi, chara_info, [
+        e for e in full_state[smt.STATE_KEY]["data"].get("race_history") or ()
+        if e.get("turn") != sp.get("turn")])
     sp.update({
         "race_start_info": rsi, "race_scenario": (sim or {}).get("race_scenario"),
         "player_finish_order": int((sim or {}).get("player_finish_order") or 1),
         "player_finish_time": (sim or {}).get("player_finish_time"),
         "player_popularity": (sim or {}).get("player_popularity"),
         "rival_finish_orders": (sim or {}).get("rival_finish_orders"),
+        **{k: (sim or {}).get(k) for k in smt._RACE_RUN_FACTS},
         "running_style": style, "race_instance_id": M.program_instance(program),
     })
     log.info("venus: special race %s simulated -> finish %s", program, sp["player_finish_order"])
+
+
+def _on_race_day(shared: str):
+    """check_event and gain_skills on the day itself (ps 12): the race stands
+    ready in their reply (94 of 94 real), the field and seed it is then entered
+    with (69 of 69), the trainee with the skills she has by now."""
+    def handle(payload: dict) -> dict:
+        response = getattr(_smt(), shared)(payload)
+        got = _career(payload)
+        if got and int(got[3].get("playing_state") or 1) == 12:
+            viewer_id, full_state, _, chara_info = got
+            _simulate(full_state, viewer_id, chara_info, impl.state(full_state)["sprace"])
+            _smt().state_store.save_state(viewer_id, full_state)
+        return response
+    return handle
 
 
 def handle_race_start(payload: dict) -> dict:
@@ -207,11 +227,15 @@ def handle_race_end(payload: dict) -> dict:
         if group != 50001:
             ctx = dict(sp, turn=turn, program_id=program)
             smt._append_race_history(cd, ctx, chara_info, rank)
+            cd["race_history"][-1]["race_type"] = group - 50000   # 2 WBC, 3 SWBC
+        # The how-manieth race of the career this is, retries included (2,155 of 2,155 real);
+        # race_history lacks only GUR.
         st["races"] = [r for r in st["races"] if int(r["turn"]) != turn] + [
-            {"race_num": impl.race_num(group, program), "turn": turn, "result_rank": rank}]
+            {"race_num": len(cd.get("race_history") or ()) + 1 + st["retries"], "turn": turn, "result_rank": rank}]
         impl.add_race_points(full_state, won)
         sp["gained_fans"] = fans
-        sp["reward_info"] = smt._build_race_reward_info(program, rank, fans, cd.get("race_history"))
+        sp["reward_info"] = smt._build_race_reward_info(program, rank, fans, cd.get("race_history"),
+                                                        scenario_id=chara_info.get("scenario_id"))
         sp["end_committed"] = True
     chara_info["playing_state"] = 15
     reward = copy.deepcopy(sp.get("reward_info") or {})
@@ -235,7 +259,9 @@ def _summary(credited: dict) -> dict:
             "add_cloth_list": [], "add_fcoin": credited["add_fcoin"], "add_honor_list": [],
             "add_item_list": copy.deepcopy(credited["add_item_list"]),
             "add_music_list": [], "add_piece_list": [], "add_present_num": 0,
-            "add_story_id_array": [], "add_support_card_limit_break_array": [],
+            "add_story_id_array": [],
+            # JP's client only: in no recorded Global reply.
+            **({} if region.CURRENT_REGION.get() == "global" else {"add_support_card_limit_break_array": []}),
             "add_support_card_list": [], "add_support_card_num_array": [],
             "add_total_fan": 0, "force_update_honor_id": 0, "new_chara_profile_array": []}
 
@@ -288,15 +314,8 @@ def handle_race_continue(payload: dict) -> dict:
     if int(chara_info.get("playing_state") or 1) != 15 or int(sp.get("player_finish_order") or 1) == 1:
         return _refused("venus_race_continue", "nothing to retry")
     ctype = int(payload.get("continue_type") or 1)
-    counts = smt._continue_counts(full_state, sp)
-    if ctype == 2:
-        if counts["available_continue_num"] <= 0 or not smt._spend_alarm_clock(full_state):
-            return _refused("venus_race_continue", "no alarm clock")
-        sp["continue_paid_used"] = int(sp.get("continue_paid_used") or 0) + 1
-    else:
-        if counts["available_free_continue_num"] <= 0:
-            return _refused("venus_race_continue", "no free retry")
-        sp["continue_free_used"] = int(sp.get("continue_free_used") or 0) + 1
+    if not smt._take_continue(full_state, ctype):
+        return _refused("venus_race_continue", "no retry left, or no clock to pay for it")
     cd = career["data"]
     if sp.get("end_committed"):
         turn = int(sp.get("turn") or 0)
@@ -306,22 +325,25 @@ def handle_race_continue(payload: dict) -> dict:
             hist.pop()
         st["races"] = [r for r in st["races"] if int(r["turn"]) != turn]
         for cmd in impl.formula.TRAINING_COMMANDS:
-            st["points"][str(cmd)] = int(st["points"].get(str(cmd), 0)) - impl.POINTS_RACE_LOSS
+            st["level_points"][str(cmd)] = int(st["level_points"].get(str(cmd), 0)) - impl.POINTS_RACE_LOSS
         sp["end_committed"] = False
     sp["continue_used"] = int(sp.get("continue_used") or 0) + 1
+    st["retries"] += 1
     sp.pop("race_start_info", None)
     _simulate(full_state, viewer_id, chara_info, sp)
     sp["stage"] = "entered"
     chara_info["playing_state"] = 13
     if isinstance(cd.get("home_info"), dict):
-        cd["home_info"].update(smt._continue_counts(full_state, sp))
+        cd["home_info"].update(smt._continue_counts(full_state))
     response = _envelope(career, chara_info, ("chara_info", "home_info"))
     response["data"]["user_item"] = {"item_id": smt._ALARM_CLOCK_ITEM,
-                                     "number": smt._alarm_clock_stock(full_state)}
+                                     "number": smt._alarm_clock_stock(full_state)} if ctype == 2 else None
     return _finish(viewer_id, full_state, career, chara_info, response)
 
 
 HANDLERS = {
+    "check_event": _on_race_day("handle_ura_check_event"),
+    "gain_skills": _on_race_day("handle_gain_skills"),
     "spirit_use": handle_spirit_use,
     "venus_spirit_history": handle_spirit_history,
     "venus_race_entry": handle_race_entry,

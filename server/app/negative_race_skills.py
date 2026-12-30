@@ -11,10 +11,10 @@ _COURSES = dict(zip(
      200123, 200953, 202203, 202213, 202223, 202733, 204234, 204244)))
 
 
-def effect(chara_info, program_id, *, hidden=False, full_state=None):
-    """Freeze race conditions in the queued event; do not roll or grant yet."""
+def _conditions(chara_info, program_id, full_state=None):
+    """What is known of the race just run (or, without a career, its rolled conditions)."""
     row = master_data.query_one(
-        'SELECT cs.race_track_id, cs.distance, cs.turn, r.grade, ri.time, r.is_dirtgrade '
+        'SELECT cs.race_track_id, cs.distance, cs.turn, cs.ground, r.grade, ri.time, r.is_dirtgrade '
         'FROM single_mode_program p JOIN race_instance ri ON ri.id=p.race_instance_id '
         'JOIN race r ON r.id=ri.race_id JOIN race_course_set cs ON cs.id=r.course_set '
         'WHERE p.id=?', (program_id,))
@@ -37,11 +37,50 @@ def effect(chara_info, program_id, *, hidden=False, full_state=None):
             context['popularity'] = ctx['player_popularity']
         style = player.get('running_style')
         if style and horses and all(h.get('running_style') for h in horses):
-            context['running_style_count_same_rate'] = (
-                100 * sum(h['running_style'] == style for h in horses) / len(horses))
+            context['running_style'] = style
+            context['running_style_count_same'] = same = sum(h['running_style'] == style for h in horses)
+            context['running_style_count_same_rate'] = 100 * same / len(horses)
+        context['favourite_style'] = next(
+            (h.get('running_style') for h in horses if h.get('popularity') == 1), None)
+        if player.get('frame_order'):
+            from .handlers.daily_races import _bracket
+            context['bracket'] = _bracket(player['frame_order'] - 1, len(horses))
     elif full_state is None:
         # Standalone callers without a running race retain deterministic conditions.
         context.update(race_conditions.career_conditions(chara_info, program_id))
+    return context
+
+
+def hint_pool(chara_info, program_id, full_state=None):
+    """Skill ids a won race can give a hint for: every passive whose condition that race met, plus
+    skills of its running style, distance and surface: those seen in the real wins (none outside this
+    list; every member equally likely, as far as those tell). None recorded for late surgers, end
+    closers and sprints."""
+    context = _conditions(chara_info, program_id, full_state)
+    if not context:
+        return []
+    get = context.get
+    # The loss penalties' conditions, less the two that only exist as a penalty.
+    ids = [i // 10 * 10 + 2 for i in candidates({}, context) if i not in (200311, 200321)]
+    ids.append({1: 200212, 2: 200222, 4: 200242}.get(get('weather')))
+    ids += [skill for skill, met in (
+        (200252, get('bracket', 9) <= 3), (200262, get('bracket', 0) >= 6),
+        (200272, get('running_style_count_same') == 1),
+        (200292, get('favourite_style') is not None and get('favourite_style') == get('running_style')),
+        (200302, (get('popularity') or 0) >= 4), (200542, get('running_style') == 1),
+        (200582, get('running_style') == 2), (201172, (get('distance') or 0) > 2400),
+        (201212, (get('distance') or 0) > 2400), (202362, get('ground') == 2),
+        (200702, 1400 < (get('distance') or 0) <= 1800), (200732, 1800 < (get('distance') or 0) <= 2400),
+        (201682, get('ground') == 2)) if met]
+    owned = {s.get('skill_id', 0) // 10 for s in chara_info.get('skill_array') or ()}
+    return [i for i in ids if i and i // 10 not in owned]
+
+
+def effect(chara_info, program_id, *, hidden=False, full_state=None):
+    """Freeze race conditions in the queued event; do not roll or grant yet."""
+    context = _conditions(chara_info, program_id, full_state)
+    if not context:
+        return None
     return {'type': 'negative_race_skill', 'context': context,
             'display_id': 8, 'hidden': hidden}
 

@@ -36,8 +36,8 @@ class GrandLive(Scenario):
     endpoint_prefix = "single_mode_live"
     data_set_key = "live_data_set"
 
-    # Tokens/songs/lesson board, plus the cached per-turn token preview.
-    state_keys = (impl.STATE_KEY, preview.PREVIEW_KEY)
+    # Tokens/songs/lesson board, plus the cached per-turn token preview and song row.
+    state_keys = (impl.STATE_KEY, preview.PREVIEW_KEY, preview.SONG_BONUS_KEY)
 
     # 10 = backstage, the Live screen (Anticipation gauge, Lessons, the concert
     # button). Added to the base set, which already protects 5 ("event chain
@@ -55,9 +55,9 @@ class GrandLive(Scenario):
     # The NPC band Grand Live shows as locked from turn 1. Without these rows
     # present at is_appear 0 the client has no 0 -> 1 diff to announce, so the
     # Director (202002, with Light Hello) and the Reporter (101007, "A Quirky
-    # Correspondent?") unlocked in total silence -- both user-reported. Copied
-    # from the capture exactly, 105 deliberately absent (Light Hello is
-    # revealed through her deck position): see base.Scenario.locked_npc_rows.
+    # Correspondent?") unlocked in total silence -- both user-reported. Light
+    # Hello is revealed through her deck position, or without her card through
+    # row 108 (impl.attach): see base.Scenario.locked_npc_rows.
     locked_npc_rows = ((101, 9001), (102, 9002), (103, 9003),
                        (104, 9004), (106, 9006))
 
@@ -138,17 +138,17 @@ class GrandLive(Scenario):
         the same pay-outs, under this scenario's ids. The same correlation run
         shows 202061-202068 spread across ALL five facilities -- they are bond
         tiers, not per-facility, exactly like URA's."""
-        # THE REPORTER KEEPS URA'S OWN IDS. 202065-202068 ("Event Producer's
-        # Appraisal") are not hers: the bot corpus acks URA's 1007-1010 in
-        # Grand Live (146 / 25 / 5 / 1 over 66 careers) with the URA payout
-        # (+2..+5 to the trained stat), while 202065/202066 fire only 15 times
-        # and move no stat at all. Serving 202065-068 as her appraisal paid a
-        # stat on an event that pays none, and never served the real one. Who
-        # fires the Event Producer's series is not modelled.
+        # THE REPORTER KEEPS URA'S OWN IDS 1007-1010. 202065-202068 ("Event
+        # Producer's Appraisal") are Light Hello's, who is NPC 108 in a career
+        # without her card. Her first tier pays 2 SP (5 of 5 real); the other
+        # three were never recorded and follow the Director's.
         return {
             102: [(90, 202064, 5), (70, 202063, 4), (40, 202062, 3), (0, 202061, 2)],
             103: [(90, 1010, 5), (70, 1009, 4), (40, 1008, 3), (0, 1007, 2)],
+            108: [(90, 202068, 5), (70, 202067, 4), (40, 202066, 3), (0, 202065, 2)],
         }
+
+    sp_appraisers = Scenario.sp_appraisers | {108}
 
     # ------------------------------------------------------------- endpoints --
     def extra_endpoints(self) -> dict:
@@ -184,6 +184,14 @@ class GrandLive(Scenario):
     def support_event_bonus_pct(self, full_state: dict) -> int:
         # live_bonus_type 2 (サポート連続イベント率) raises the CHAIN share.
         return impl.live_bonuses(full_state).get("support_event", 0)
+
+    def support_chain_rate_pct(self, full_state: dict) -> int:
+        """The same songs on the per-card roll, +15% each: real chain events per pending card
+        and turn go 2.6% / 3.7% / 5.0% / 6.6% / 6.9% / 7.1% with 0 to 5 of them (86 events)."""
+        return self.support_event_bonus_pct(full_state)
+
+    def training_award_bonus(self, full_state, chara_info, command_id) -> list:
+        return preview.song_bonus_params(full_state, command_id)
 
     def award_training_gains(self, full_state, chara_info, payload) -> None:
         preview.award_tokens(full_state, chara_info, payload)
@@ -251,21 +259,17 @@ class GrandLive(Scenario):
         ConcertSuccessCount conditions read these back, and epithets 233-241
         read the performance scores and the Grand Concert's rating.
 
-        The five scores are the FINAL token values, not a running total of every
-        point ever granted. The cap settles it: tokens start capped at 200 and
-        reach 400 after all four Lives, and the epithets ask for 300 in one
-        category (237-241) and 1,500 across all five (234) -- exactly 5x300,
-        against a 5x400 ceiling. A cumulative reading would make both trivial."""
+        The five scores are everything EARNED over the run, spent or not (real:
+        19 of 27 careers got epithet 234, 1,500 points, and none held 400 in all
+        five together at the end)."""
         import copy
         st = impl.state(full_state)
-        tokens = {int(k): int(v) for k, v in (st.get("tokens") or {}).items()}
+        tokens = {int(k): int(v) for k, v in (st.get("tokens_earned") or {}).items()}
         lives = st.get("lives_done") or []
         # The Grand Concert (live_type 10) is the last Live and the only one
-        # epithets 235/236 are about. Its Great Success and its "special"
-        # version are ONE state in this scenario, not two: perform_live gates
-        # both on the same >=18-song count (GRAND_CONCERT_SONG_GATE), so the
-        # two epithets resolve from the same result_state rather than one of
-        # them being guessed at.
+        # epithets 235/236 are about. 235 is its Great Success (3 songs in the
+        # setlist), 236 its special version, the one that ends on the special
+        # Girls' Legend U (real: 27 of 27).
         grand = next((r for r in lives
                       if int(r.get("live_type") or 0) == impl.GRAND_LIVE_TYPE), None)
         grand_great = bool(grand) and             int(grand.get("result_state") or 0) == impl.RESULT_GREAT
@@ -274,7 +278,7 @@ class GrandLive(Scenario):
                "performance_points": sum(tokens.get(t, 0) for t in impl.PERF_TYPES),
                "grand_concert": bool(grand),
                "grand_concert_great_success": grand_great,
-               "special_grand_concert": grand_great,
+               "special_grand_concert": bool(grand) and impl.special_grand_concert(full_state),
                "songs_obtained": len(st.get("songs") or ())}
         for t, word in self._SCORE_WORD.items():
             out["concert_score_" + word] = tokens.get(t, 0)
@@ -283,6 +287,7 @@ class GrandLive(Scenario):
     def reset(self, full_state: dict) -> None:
         impl.reset(full_state)
         full_state.pop(preview.PREVIEW_KEY, None)
+        full_state.pop(preview.SONG_BONUS_KEY, None)
 
 
 register(GrandLive())

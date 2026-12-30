@@ -129,7 +129,8 @@ def _energy(chara_info: dict, base_cmd: int, base_energy: int, partners, card_le
     with its recovery cards."""
     if base_energy < 0:
         mult = 1.0
-        for f in OF.energy_down_factors(chara_info, partners, deck_levels(chara_info, card_levels)):
+        for f in OF.energy_down_factors(chara_info, partners, deck_levels(chara_info, card_levels),
+                                        rainbow=RF.is_friendship_training(chara_info, base_cmd, partners)):
             mult *= f
         return -int(math.floor(-base_energy * mult + 1e-9))
     if base_cmd != 106:

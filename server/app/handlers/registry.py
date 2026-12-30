@@ -53,6 +53,7 @@ _FEATURE_MODULES = [
     "app.handlers.room_match",
     "app.handlers.client_infra",
     "app.handlers.galleries",
+    "app.handlers.champions",
 ]
 
 

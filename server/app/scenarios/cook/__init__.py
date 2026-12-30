@@ -46,6 +46,7 @@ class Cook(Scenario):
     # single_mode_events.NPC_UNLOCKS. The real turn-78 chain is 101006 -> 2 ->
     # 10 -> the ending (208029 / 208038 / 208030) -> 32 -> 6.
     uses_fixed_schedule = False
+    camp_lists_rest = False             # no real camp screen recorded yet
     has_versus_npc = False
     debut_reporter_event = 0
     has_director_ending = False

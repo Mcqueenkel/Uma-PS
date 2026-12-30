@@ -105,10 +105,19 @@ def parts(chara_info: dict, command_id: int, level: int, partners, card_levels=N
         for tt in bonus:
             bonus[tt] += dsp if tt == TARGET_SP else ds[tt - 1]
         kind, cmd, _r, _c = RF.card_meta(sid)
+        # the conditional training uniques, 106/107 on a rainbow and 113's grants, as RF.home_raw
+        # (this loop dropped them: 30107 trained +25% there and 0 here)
+        training += RF.conditional_training(
+            chara_info, sid, bond, lv, not_preferred=cmd != base_cmd, cards_in_facility=len(cards),
+            facility_level=level_of(command_id, level))
         if fn(sid, kind, cmd, bond):
             nfriend += 1
             friendship *= ((1 + RF.card_effect(sid, tf.EFFECT_FRIENDSHIP, lv) / 100)
-                           * (1 + RF.unique_effect(sid, tf.EFFECT_FRIENDSHIP, bond, lv, chara_info) / 100))
+                           * (1 + (RF.unique_effect(sid, tf.EFFECT_FRIENDSHIP, bond, lv, chara_info)
+                                   + RF.rainbow_extras(chara_info, sid, lv, card_levels)) / 100))
+    if nfriend:
+        t, m = RF.friendship_grants(chara_info, cards, card_levels)
+        training, mood_up = training + t, mood_up + m
     return {"base": base, "bonus": bonus, "training": training, "mood_up": mood_up,
             "friendship": friendship, "bodies": len(cards) + RF.npc_bodies(partners),
             "ncards": len(cards), "nfriend": nfriend, "growth": RF.growth(chara_info.get("card_id")),
@@ -141,17 +150,8 @@ def home_line(chara_info: dict, command_id: int, level: int, partners, card_leve
     return {tt: RF.capped(v) for tt, v in raw.items()}
 
 
-def energy_down_factors(chara_info: dict, partners, card_levels=None) -> list:
-    out = []
-    for sid, bond in RF.facility_cards(chara_info, partners):
-        lv = int((card_levels or {}).get(sid) or RF.max_level(sid))
-        base = RF.card_effect(sid, tf.EFFECT_ENERGY_COST_DOWN, lv)
-        if base > 0:
-            out.append(1 - base / 100)
-        gated = tf.bond_gated_effect(sid, tf.EFFECT_ENERGY_COST_DOWN, bond, lv)
-        if gated > 0:
-            out.append(1 - gated / 100)
-    return out
+def energy_down_factors(chara_info: dict, partners, card_levels=None, rainbow: bool = False) -> list:
+    return RF.energy_down_factors(chara_info, partners, card_levels, rainbow)
 
 
 def base_energy(command_id: int, level: int) -> int:
@@ -169,7 +169,8 @@ def energy(chara_info: dict, command_id: int, level: int, partners, card_levels=
     base = base_energy(command_id, level)
     if base < 0:
         mult = 1.0
-        for f in energy_down_factors(chara_info, partners, card_levels):
+        for f in energy_down_factors(chara_info, partners, card_levels,
+                                     is_friendship_training(chara_info, command_id, partners)):
             mult *= f
         return -int(math.floor(-base * mult * max(0.0, 1 - down / 100) + 1e-9))
     fn = friend_fn(chara_info, command_id)

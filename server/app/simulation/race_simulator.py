@@ -12,6 +12,8 @@ The retired Node/TypeScript engine is not used by either region.
 
 from __future__ import annotations
 
+import base64
+import gzip
 import json
 import logging
 import os
@@ -21,7 +23,7 @@ import threading
 from pathlib import Path
 
 from .. import master_data, region
-from .scenario_format import HorseFrame, HorseResult, RaceEvent, SkillEvent, encode_scenario
+from .scenario_format import HorseFrame, HorseResult, RaceEvent, SkillEvent, decode_scenario, encode_scenario
 
 # course_data.json used to be resolved from the vendored uma-tools/ checkout
 # (uma-skill-tools/data/course_data.json) -- when that failed to resolve,
@@ -76,6 +78,35 @@ def get_course_for_race_instance(race_instance_id: int) -> tuple[int, dict, int]
     if course is None:
         return None
     return course_set_id, course, race["entry_num"]
+
+
+def result_row(race_scenario: str, horse_index: int, race_instance_id: int) -> dict:
+    """The part of a career race's race_result_array row that the race itself
+    decides, read off its animation blob. `horse_index` is the horse's place in
+    the blob (gate order). Each rule agrees with 99 to 100% of the rows the real
+    server sent for 648 real races later (tools/fidelity/shape.py)."""
+    scn = decode_scenario(gzip.decompress(base64.b64decode(race_scenario)))
+    me = scn["results"][horse_index]
+    gap = {r.finish_order: r.finish_diff_time for r in scn["results"]}   # seconds behind the horse ahead
+    course = get_course_for_race_instance(race_instance_id)[1]
+    straight = course["straights"][-1]["start"]
+    enters = [next((t + (straight - h.distance) / max(h.speed, 0.1) for t, hs in scn["frames"]
+                    for h in (hs[i],) if h.distance >= straight), 1e9) for i in range(scn["horse_num"])]
+    leads = all(hs[horse_index].distance >= max(h.distance for h in hs) for _t, hs in scn["frames"]
+                if 180 <= hs[horse_index].distance < course["distance"])
+    return {
+        # Six horse lengths a second, x10000: to the horse behind / from the winner.
+        "bashin_diff": int(gap.get(me.finish_order + 1, 0.0) * 60000),
+        "bashin_diff_from_top": int(sum(gap[i] for i in range(1, me.finish_order + 1)) * 60000),
+        "skill_activate_count": sum(e["type"] == 3 and e["params"][0] == horse_index for e in scn["events"]),
+        # 2 a good start, 1 a late one
+        "start_dash_state": 2 if me.start_delay_time < 0.02 else 1 if me.start_delay_time >= 0.08 else 0,
+        "is_excitement": int(any(hs[horse_index].temptation_mode for _t, hs in scn["frames"])),
+        # Nobody headed her after the first 180 m, whatever her style (1,787 of 1,798;
+        # ten of the rest had another horse within 7 cm, headed between two frames).
+        "is_running_alone": int(leads),
+        "last_straight_line_rank": 1 + sum(t < enters[horse_index] for t in enters),
+    }
 
 
 def _aptitude_letter(value: int) -> str:

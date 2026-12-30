@@ -341,7 +341,7 @@ def training_pct(st: dict, turn: int) -> int:
 
 
 def failure_down(st: dict, turn: int) -> int:
-    return -buff_sum(st, turn, M.EFFECT_FAILURE)
+    return buff_sum(st, turn, M.EFFECT_FAILURE)      # master's value is +20
 
 
 def energy_down(st: dict, turn: int) -> int:

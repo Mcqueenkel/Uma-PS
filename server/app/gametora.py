@@ -27,6 +27,7 @@ Usage (from the server dir):
     python -m app.gametora all-ja [support|chara]          # + every page's ja events (JP)
     python -m app.gametora report chara          # coverage: what resolves?
     python -m app.gametora supplement            # merge gametora_supplement.json into the cache
+    python -m app.gametora retitle               # Global titles for trainee events cached in Japanese
 
 `all` takes an optional KIND so the trainee pages can be refreshed on their own
 -- they are the source for character events (every trainee story, the year-gated
@@ -460,12 +461,14 @@ def _supplement_for(kind: str, id_: int) -> list:
 
 
 def _merge_supplement(events: dict, kind: str, id_: int) -> int:
-    """Add each supplement event the page has no event of the same title for.
-    Returns how many were added."""
+    """Add each supplement event the page has no event of the same title for,
+    and put each one marked `corrects` in the place of the page's event of
+    that title (never where the page has none: the Japanese list, with its own
+    titles and values, stays as it is). Returns how many were added or changed."""
     added = 0
     for ev in _supplement_for(kind, id_):
         key = _norm_title(ev.get("name"))
-        if key and key not in events:
+        if key and (key in events) == bool(ev.get("corrects")) and events.get(key) != ev:
             events[key] = json.loads(json.dumps(ev))
             added += 1
     return added
@@ -494,6 +497,47 @@ def apply_supplement() -> int:
                 json.dump(doc, fh, ensure_ascii=False)
             total += added
     return total
+
+
+def retitle() -> int:
+    """Give the Japanese-titled events of Global's trainee pages their Global
+    title. GameTora lists an event in Japanese until its trainee or outfit has
+    reached Global; a page cached before that is found by no story, whose title
+    Global's master has in English. The story id is the same in both masters, so
+    a Japanese client's master.mdb (its Steam install, or UMA_JP_MDB) names the
+    event without the network. Returns the number of events renamed."""
+    import sqlite3
+    from . import master_data
+    jp = os.environ.get("UMA_JP_MDB") or (r"C:\Program Files (x86)\Steam\steamapps\common\UmamusumePrettyDerby_Jpn"
+                                          r"\UmamusumePrettyDerby_Jpn_Data\Persistent\master\master.mdb")
+    sql = "SELECT [index], text FROM text_data WHERE category=181"
+    japanese = sqlite3.connect(f"file:{jp}?mode=ro", uri=True).execute(sql).fetchall()
+    # a page spells a title out: no literal \n, no <i>
+    ours = {r["index"]: re.sub(r"<[^>]*>", "", r["text"].replace("\\n", " "))
+            for r in master_data.query(sql) if r["text"]}
+    renamed = 0
+    for card in master_data.query("SELECT id FROM card_data"):
+        path = os.path.join(_DATA_DIR, f"chara_{card['id']}.json")
+        if not os.path.exists(path):
+            continue
+        with open(path, encoding="utf-8") as fh:
+            doc = json.load(fh)
+        band = 500000 + card["id"] // 100
+        placed = {_norm_title(t) for sid, t in ours.items() if sid // 1000 == band}
+        names = {_norm_title(t.replace("\\n", "")): ours[sid]
+                 for sid, t in japanese if sid // 1000 == band and sid in ours}
+        events = {}
+        for key, ev in doc["events"].items():
+            if key not in placed and key in names:
+                ev = {**ev, "name": names[key]}
+                key = _norm_title(ev["name"])
+                renamed += 1
+            events[key] = ev
+        if events != doc["events"]:
+            doc["events"] = events
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(doc, fh, ensure_ascii=False)
+    return renamed
 
 
 # ---- dump / cache -----------------------------------------------------------
@@ -663,6 +707,9 @@ def _main(argv: list) -> int:
         return 0
     if cmd == "supplement":
         print(f"merged {apply_supplement()} supplement events into the cache")
+        return 0
+    if cmd == "retitle":
+        print(f"gave {retitle()} trainee events their Global title")
         return 0
     if cmd == "report":
         return _report(argv[1] if len(argv) > 1 else "chara")

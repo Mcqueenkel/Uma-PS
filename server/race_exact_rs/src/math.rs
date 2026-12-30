@@ -54,6 +54,14 @@ pub fn log10(x: f32) -> f32 {
     0.30078125f32.mul_add(exponent, LOG_HI[i]) + low
 }
 
+/// `pow(x, 2.0)`. The kernel is accurate to far more bits than an f32 keeps, so away from a rounding tie
+/// its result is x*x rounded (tests/math.rs); near a tie, or outside the tested range, the kernel decides.
+pub fn square(x: f32) -> f32 {
+    let p = x as f64 * x as f64; // exact
+    let dropped = p.to_bits() & 0x1fff_ffff; // an f32 keeps the bits above; a tie is 1 << 28
+    if (0.001..4096.0).contains(&x) && dropped.abs_diff(1 << 28) > 1 << 22 { p as f32 } else { pow(x, 2.0) }
+}
+
 pub fn pow(x: f32, y: f32) -> f32 {
     if y == 0.0 || x == 1.0 { return 1.0; }
     if y == 1.0 { return x; }

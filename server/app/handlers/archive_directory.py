@@ -44,7 +44,7 @@ from __future__ import annotations
 import contextvars
 import copy
 
-from .. import master_data
+from .. import master_data, region
 
 HIDDEN_KEY = "directory_hidden_chara"
 PER_GROUP = 3
@@ -109,8 +109,13 @@ def ranking_of(horses: list, trained_chara_id) -> int:
 
 def _wire(viewer_id, rec: dict, rank: int) -> dict:
     """The nested trained_chara: the record, its ranking, and the owner's
-    viewer_id (None keeps the record's own)."""
-    tc = copy.deepcopy(rec)
+    viewer_id (None keeps the record's own). Global's leaves five of the
+    record's own fields out (119 of 119 finishes)."""
+    from . import trained_chara
+    drop = trained_chara.PRIVATE_KEYS
+    if region.CURRENT_REGION.get() == "global":
+        drop = drop | {"arrive_route_race_id", "chara_seed", "register_time", "use_type", "wins"}
+    tc = copy.deepcopy({k: v for k, v in rec.items() if k not in drop})
     if viewer_id is not None:
         tc["viewer_id"] = viewer_id
     tc["directory_ranking"] = rank

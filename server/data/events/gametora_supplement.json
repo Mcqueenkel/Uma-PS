@@ -1,5 +1,5 @@
 {
- "_about": "Events GameTora's pages do not carry, in the normalized cache shape. app/gametora.py merges each into its page's `events` / `events_ja` on dump (and `python -m app.gametora supplement` merges them into the files already cached), but only while the page has no event of that title, so a GameTora entry always wins once it exists.",
+ "_about": "Events GameTora's pages do not carry, in the normalized cache shape. app/gametora.py merges each into its page's `events` / `events_ja` on dump (and `python -m app.gametora supplement` merges them into the files already cached), but only while the page has no event of that title, so a GameTora entry always wins once it exists. An entry marked `corrects` is the other kind: an event the page does carry but with values or an outcome order the recordings of the real server contradict (the count is in the note). It takes the place of the page's English event and is never added to a list that has no event of that title.",
  "chara:109701": [
   {
    "name": "Still Not Perfect",
@@ -68,6 +68,1490 @@
     ]
    ],
    "supplement": "Still in Love's Tiara-route secret: win Fillies' Review, Oka Sho, Flora S, Oaks, Rose S and Shuka Sho in Classic; plays after the Shuka Sho (Classic, Late October). Rewards per BlueStacks and kamigame (Power/Guts +35, SP +25, hints 遊びはおしまいっ！ / むきだしの情熱 +2); GameTora's page (checked 2026-09-27) has no secret section."
+  }
+ ],
+ "support:30010": [
+  {
+   "name": "Lovely Racing Weather ♪",
+   "id": 498,
+   "choices": [
+    {
+     "outcomes": [
+      [
+       {
+        "type": "energy",
+        "value": "-10"
+       },
+       {
+        "type": "guts",
+        "value": "+5"
+       },
+       {
+        "type": "wisdom",
+        "value": "+10"
+       },
+       {
+        "type": "skill_points",
+        "value": "+15"
+       },
+       {
+        "type": "skill_hint",
+        "value": "+3",
+        "skill_id": 200581
+       }
+      ],
+      [
+       {
+        "type": "energy",
+        "value": "-10"
+       },
+       {
+        "type": "guts",
+        "value": "+5"
+       },
+       {
+        "type": "wisdom",
+        "value": "+5"
+       },
+       {
+        "type": "skill_points",
+        "value": "+5"
+       },
+       {
+        "type": "skill_hint",
+        "value": "+1",
+        "skill_id": 200582
+       }
+      ]
+     ],
+     "random_either": true,
+     "probs": [
+      null,
+      null
+     ],
+     "label": ""
+    }
+   ],
+   "section": "arrows",
+   "corrects": "Real, 23 of 23: branch 1 pays Wit +10, 15 skill points and the gold hint at +3 (13 times); branch 2 pays Wit +5, 5 skill points and the white hint at +1 (10 times). The page writes one outcome with ranges, 15 skill points on both and either hint."
+  }
+ ],
+ "support:20024": [
+  {
+   "name": "#LOL #Party! #Round2",
+   "id": 316,
+   "choices": [
+    {
+     "outcomes": [
+      [
+       {
+        "type": "power",
+        "value": "+10"
+       },
+       {
+        "type": "speed",
+        "value": "+10"
+       },
+       {
+        "type": "skill_hint",
+        "value": "+3",
+        "skill_id": 201342
+       },
+       {
+        "type": "bond",
+        "value": "+5",
+        "char_id": 1065
+       }
+      ],
+      [
+       {
+        "type": "power",
+        "value": "+10"
+       },
+       {
+        "type": "skill_hint",
+        "value": "+1",
+        "skill_id": 201342
+       },
+       {
+        "type": "bond",
+        "value": "+5",
+        "char_id": 1065
+       }
+      ]
+     ],
+     "random_either": true,
+     "probs": [
+      null,
+      null
+     ],
+     "label": "逃げろ！"
+    },
+    {
+     "effects": [
+      {
+       "type": "energy",
+       "value": "+20"
+      },
+      {
+       "type": "skill_hint",
+       "value": "+1",
+       "skill_id": 200692
+      },
+      {
+       "type": "bond",
+       "value": "+5",
+       "char_id": 1065
+      }
+     ],
+     "random_either": false,
+     "label": "キャッチしろ！"
+    }
+   ],
+   "section": "arrows",
+   "corrects": "Real, 22 of 22: the top choice pays Power +10, Speed +10 and the hint at +3 (17 times) or Power +10 and the hint at +1 with no Speed (5 times), branches 1 and 2 of the reply. The page writes Speed +10 on both."
+  }
+ ],
+ "support:20033": [
+  {
+   "name": "Muddy Heroes",
+   "id": 364,
+   "choices": [
+    {
+     "effects": [
+      {
+       "type": "energy",
+       "value": "-10"
+      },
+      {
+       "type": "speed",
+       "value": "+15"
+      },
+      {
+       "type": "power",
+       "value": "+15"
+      },
+      {
+       "type": "skill_hint",
+       "value": "+1",
+       "skill_id": 201322
+      },
+      {
+       "type": "bond",
+       "value": "+5",
+       "char_id": 1014
+      }
+     ],
+     "random_either": false,
+     "label": ""
+    }
+   ],
+   "section": "arrows",
+   "corrects": "Real, 4 of 4: bond +5. The page has +7."
+  }
+ ],
+ "support:30028": [
+  {
+   "name": "We Walk Together",
+   "id": 549,
+   "choices": [
+    {
+     "outcomes": [
+      [
+       {
+        "type": "speed",
+        "value": "+10"
+       },
+       {
+        "type": "power",
+        "value": "+10"
+       },
+       {
+        "type": "bond",
+        "value": "+5",
+        "char_id": 1068
+       },
+       {
+        "type": "skill_hint",
+        "value": "+3",
+        "skill_id": 200331
+       }
+      ],
+      [
+       {
+        "type": "speed",
+        "value": "+5"
+       },
+       {
+        "type": "power",
+        "value": "+5"
+       },
+       {
+        "type": "bond",
+        "value": "+5",
+        "char_id": 1068
+       },
+       {
+        "type": "skill_hint",
+        "value": "+1",
+        "skill_id": 200331
+       }
+      ]
+     ],
+     "random_either": true,
+     "probs": [
+      null,
+      null
+     ],
+     "label": ""
+    }
+   ],
+   "section": "arrows",
+   "corrects": "Real, 26 of 26: branch 1 is the richer outcome and branch 2 the lesser. The page lists the lesser first."
+  }
+ ],
+ "support:30107": [
+  {
+   "name": "A Seaside Resort, Love is in the Air",
+   "id": 751,
+   "choices": [
+    {
+     "outcomes": [
+      [
+       {
+        "type": "speed",
+        "value": "+15"
+       },
+       {
+        "type": "wisdom",
+        "value": "+5"
+       },
+       {
+        "type": "bond",
+        "value": "+15",
+        "char_id": 1004
+       }
+      ],
+      [
+       {
+        "type": "speed",
+        "value": "+10"
+       }
+      ]
+     ],
+     "random_either": true,
+     "probs": [
+      null,
+      null
+     ],
+     "label": ""
+    }
+   ],
+   "section": "arrows",
+   "corrects": "Real, 19 of 19: branch 1 is the richer outcome and branch 2 the lesser. The page lists the lesser first."
+  },
+  {
+   "name": "Thrilling Memories Still in My Heart",
+   "id": 752,
+   "choices": [
+    {
+     "outcomes": [
+      [
+       {
+        "type": "speed",
+        "value": "+15"
+       },
+       {
+        "type": "power",
+        "value": "+5"
+       },
+       {
+        "type": "skill_hint",
+        "value": "+1",
+        "skill_id": 200432
+       },
+       {
+        "type": "bond",
+        "value": "+15",
+        "char_id": 1004
+       }
+      ],
+      [
+       {
+        "type": "speed",
+        "value": "+10"
+       }
+      ]
+     ],
+     "random_either": true,
+     "probs": [
+      null,
+      null
+     ],
+     "label": ""
+    }
+   ],
+   "section": "arrows",
+   "corrects": "Real, 15 of 15: branch 1 is the richer outcome and branch 2 the lesser. The page lists the lesser first."
+  },
+  {
+   "name": "Shine On Forever",
+   "id": 753,
+   "choices": [
+    {
+     "effects": [
+      {
+       "type": "speed",
+       "value": "+30"
+      },
+      {
+       "type": "wisdom",
+       "value": "+10"
+      },
+      {
+       "type": "skill_hint",
+       "value": "+1",
+       "skill_id": 201271
+      },
+      {
+       "type": "bond",
+       "value": "+5",
+       "char_id": 1004
+      }
+     ],
+     "random_either": false,
+     "label": ""
+    }
+   ],
+   "section": "arrows",
+   "corrects": "Real, 2 of 2 below the cap: the bond rises by 5 (the other 8 were already at 100). The page lists no bond."
+  }
+ ],
+ "chara:103101": [
+  {
+   "name": "A Big Sister's Struggles",
+   "id": null,
+   "section": "nochoice",
+   "choices": [
+    {
+     "label": "",
+     "random_either": false,
+     "effects": [
+      {
+       "type": "mood",
+       "value": "-1"
+      },
+      {
+       "type": "wisdom",
+       "value": "-5"
+      }
+     ]
+    }
+   ],
+   "supplement": "Real, 3 of 3: mood -1 and Wit -5. The page has no such event (every other trainee's has)."
+  },
+  {
+   "name": "You Are the Wind",
+   "id": 2680,
+   "choices": [
+    {
+     "label": "",
+     "segments": [
+      {
+       "effects": [
+        {
+         "type": "speed",
+         "value": "+10"
+        }
+       ],
+       "random_either": false,
+       "when": [
+        {
+         "kind": "scripted",
+         "value": [
+          "s_gn_race_wn_c",
+          1,
+          100,
+          1
+         ]
+        }
+       ]
+      },
+      {
+       "effects": [
+        {
+         "type": "speed",
+         "value": "+10"
+        },
+        {
+         "type": "guts",
+         "value": "+10"
+        },
+        {
+         "type": "skill_hint",
+         "value": "+1",
+         "skill_id": 201242
+        }
+       ],
+       "random_either": false,
+       "when": [
+        {
+         "kind": "scripted",
+         "value": [
+          "s_gn_race_wn_c",
+          1,
+          100,
+          4
+         ]
+        }
+       ]
+      },
+      {
+       "effects": [
+        {
+         "type": "speed",
+         "value": "+15"
+        },
+        {
+         "type": "guts",
+         "value": "+15"
+        },
+        {
+         "type": "skill_points",
+         "value": "+20"
+        },
+        {
+         "type": "skill_hint",
+         "value": "+2",
+         "skill_id": 200532
+        },
+        {
+         "type": "skill_hint",
+         "value": "+2",
+         "skill_id": 201242
+        }
+       ],
+       "random_either": false,
+       "when": [
+        {
+         "kind": "otherwise"
+        }
+       ]
+      }
+     ],
+     "effects": [
+      {
+       "type": "speed",
+       "value": "+15"
+      },
+      {
+       "type": "guts",
+       "value": "+15"
+      },
+      {
+       "type": "skill_points",
+       "value": "+20"
+      },
+      {
+       "type": "skill_hint",
+       "value": "+2",
+       "skill_id": 200532
+      },
+      {
+       "type": "skill_hint",
+       "value": "+2",
+       "skill_id": 201242
+      }
+     ],
+     "random_either": false
+    }
+   ],
+   "section": "secret",
+   "conditions": [
+    [
+     "date",
+     3,
+     12,
+     2
+    ]
+   ],
+   "corrects": "Real, 9 of 9: 20 skill points more than the page lists (before the race bonus), served as branch 3 of 3 -- the arms run weakest first. The top arm is the one played here: 11 or more G1 wins got it 9 of 9 times, 10 wins got the middle one, so the page's 7 / 4 / 1 do not count every win and which they count is not known."
+  }
+ ],
+ "chara:103102": [
+  {
+   "name": "A Big Sister's Struggles",
+   "id": null,
+   "section": "nochoice",
+   "choices": [
+    {
+     "label": "",
+     "random_either": false,
+     "effects": [
+      {
+       "type": "mood",
+       "value": "-1"
+      },
+      {
+       "type": "wisdom",
+       "value": "-5"
+      }
+     ]
+    }
+   ],
+   "supplement": "Real, 3 of 3: mood -1 and Wit -5. The page has no such event (every other trainee's has)."
+  },
+  {
+   "name": "You Are the Wind",
+   "id": 2680,
+   "choices": [
+    {
+     "label": "",
+     "segments": [
+      {
+       "effects": [
+        {
+         "type": "speed",
+         "value": "+10"
+        }
+       ],
+       "random_either": false,
+       "when": [
+        {
+         "kind": "scripted",
+         "value": [
+          "s_gn_race_wn_c",
+          1,
+          100,
+          1
+         ]
+        }
+       ]
+      },
+      {
+       "effects": [
+        {
+         "type": "speed",
+         "value": "+10"
+        },
+        {
+         "type": "guts",
+         "value": "+10"
+        },
+        {
+         "type": "skill_hint",
+         "value": "+1",
+         "skill_id": 201242
+        }
+       ],
+       "random_either": false,
+       "when": [
+        {
+         "kind": "scripted",
+         "value": [
+          "s_gn_race_wn_c",
+          1,
+          100,
+          4
+         ]
+        }
+       ]
+      },
+      {
+       "effects": [
+        {
+         "type": "speed",
+         "value": "+15"
+        },
+        {
+         "type": "guts",
+         "value": "+15"
+        },
+        {
+         "type": "skill_points",
+         "value": "+20"
+        },
+        {
+         "type": "skill_hint",
+         "value": "+2",
+         "skill_id": 200532
+        },
+        {
+         "type": "skill_hint",
+         "value": "+2",
+         "skill_id": 201242
+        }
+       ],
+       "random_either": false,
+       "when": [
+        {
+         "kind": "otherwise"
+        }
+       ]
+      }
+     ],
+     "effects": [
+      {
+       "type": "speed",
+       "value": "+15"
+      },
+      {
+       "type": "guts",
+       "value": "+15"
+      },
+      {
+       "type": "skill_points",
+       "value": "+20"
+      },
+      {
+       "type": "skill_hint",
+       "value": "+2",
+       "skill_id": 200532
+      },
+      {
+       "type": "skill_hint",
+       "value": "+2",
+       "skill_id": 201242
+      }
+     ],
+     "random_either": false
+    }
+   ],
+   "section": "secret",
+   "conditions": [
+    [
+     "date",
+     3,
+     12,
+     2
+    ]
+   ],
+   "corrects": "Real, 9 of 9: 20 skill points more than the page lists (before the race bonus), served as branch 3 of 3 -- the arms run weakest first. The top arm is the one played here: 11 or more G1 wins got it 9 of 9 times, 10 wins got the middle one, so the page's 7 / 4 / 1 do not count every win and which they count is not known."
+  },
+  {
+   "name": "The Chocorizzler",
+   "id": 2693,
+   "choices": [
+    {
+     "outcomes": [
+      [
+       {
+        "type": "mood",
+        "value": "+3"
+       },
+       {
+        "type": "skill_points",
+        "value": "+10"
+       }
+      ],
+      [
+       {
+        "type": "mood",
+        "value": "+2"
+       },
+       {
+        "type": "speed",
+        "value": "+10"
+       },
+       {
+        "type": "skill_points",
+        "value": "+10"
+       }
+      ],
+      [
+       {
+        "type": "speed",
+        "value": "+20"
+       },
+       {
+        "type": "skill_points",
+        "value": "+10"
+       }
+      ]
+     ],
+     "random_either": true,
+     "probs": [
+      null,
+      null,
+      null
+     ],
+     "label": ""
+    }
+   ],
+   "section": "version",
+   "corrects": "Real, 8 of 8: the branches run the other way round than the page lists them."
+  }
+ ],
+ "chara:106801": [
+  {
+   "name": "Twinned Ships, Separate Paths",
+   "id": 2818,
+   "choices": [
+    {
+     "effects": [
+      {
+       "type": "guts",
+       "value": "+10"
+      }
+     ],
+     "random_either": false,
+     "label": ""
+    }
+   ],
+   "section": "nochoice",
+   "supplement": "The page misspells the title. Real, 9 of 9: Guts +10."
+  }
+ ],
+ "chara:106802": [
+  {
+   "name": "Twinned Ships, Separate Paths",
+   "id": 2818,
+   "choices": [
+    {
+     "effects": [
+      {
+       "type": "guts",
+       "value": "+10"
+      }
+     ],
+     "random_either": false,
+     "label": ""
+    }
+   ],
+   "section": "nochoice",
+   "supplement": "The page misspells the title. Real, 9 of 9: Guts +10."
+  },
+  {
+   "name": "Our Differences Bring Us Closer",
+   "id": 2838,
+   "choices": [
+    {
+     "outcomes": [
+      [
+       {
+        "type": "guts",
+        "value": "+30"
+       },
+       {
+        "type": "skill_hint",
+        "value": "+3",
+        "skill_id": 201272
+       }
+      ],
+      [
+       {
+        "type": "guts",
+        "value": "+10"
+       },
+       {
+        "type": "skill_hint",
+        "value": "+1",
+        "skill_id": 201272
+       }
+      ]
+     ],
+     "random_either": true,
+     "probs": [
+      null,
+      null
+     ],
+     "label": ""
+    }
+   ],
+   "section": "version",
+   "corrects": "Real, 10 of 10: the branches run the other way round than the page lists them."
+  }
+ ],
+ "chara:108301": [
+  {
+   "name": "Oath",
+   "id": 4070,
+   "choices": [
+    {
+     "label": "",
+     "segments": [
+      {
+       "effects": [
+        {
+         "type": "stamina",
+         "value": "+10"
+        },
+        {
+         "type": "power",
+         "value": "+10"
+        },
+        {
+         "type": "skill_hint",
+         "value": "+1",
+         "skill_id": 200332
+        }
+       ],
+       "random_either": false,
+       "when": [
+        {
+         "kind": "scripted",
+         "value": [
+          "gn_race_w",
+          100,
+          8
+         ]
+        }
+       ]
+      },
+      {
+       "effects": [
+        {
+         "type": "stamina",
+         "value": "+20"
+        },
+        {
+         "type": "power",
+         "value": "+20"
+        },
+        {
+         "type": "skill_hint",
+         "value": "+1",
+         "skill_id": 200332
+        },
+        {
+         "type": "skill_hint",
+         "value": "+1",
+         "skill_id": 200492
+        }
+       ],
+       "random_either": false,
+       "when": [
+        {
+         "kind": "scripted",
+         "value": [
+          "gn_race_w",
+          100,
+          9
+         ]
+        }
+       ]
+      }
+     ],
+     "effects": [
+      {
+       "type": "stamina",
+       "value": "+10"
+      },
+      {
+       "type": "power",
+       "value": "+10"
+      },
+      {
+       "type": "skill_hint",
+       "value": "+1",
+       "skill_id": 200332
+      }
+     ],
+     "random_either": false
+    }
+   ],
+   "section": "secret",
+   "conditions": [
+    [
+     "gn_race_w",
+     100,
+     8
+    ]
+   ],
+   "supplement": "The page has the title it had before Global got the trainee (story 501083118)."
+  }
+ ],
+ "chara:100601": [
+  {
+   "name": "Familiar Faces in the Clouds",
+   "id": 3513,
+   "choices": [
+    {
+     "effects": [
+      {
+       "type": "stamina",
+       "value": "-5"
+      },
+      {
+       "type": "mood",
+       "value": "-1"
+      }
+     ],
+     "random_either": false,
+     "label": ""
+    }
+   ],
+   "section": "nochoice",
+   "corrects": "Real, 1 of 1: Stamina -5 and a mood step, no energy; this story (suffix 519) takes 5 of one stat and a mood step for every trainee recorded (21 of 21) and on 113 of 119 pages. The page writes Energy -10."
+  }
+ ],
+ "chara:100602": [
+  {
+   "name": "Familiar Faces in the Clouds",
+   "id": 3513,
+   "choices": [
+    {
+     "effects": [
+      {
+       "type": "stamina",
+       "value": "-5"
+      },
+      {
+       "type": "mood",
+       "value": "-1"
+      }
+     ],
+     "random_either": false,
+     "label": ""
+    }
+   ],
+   "section": "nochoice",
+   "corrects": "Real, 1 of 1: Stamina -5 and a mood step, no energy; this story (suffix 519) takes 5 of one stat and a mood step for every trainee recorded (21 of 21) and on 113 of 119 pages. The page writes Energy -10."
+  }
+ ],
+ "chara:109801": [
+  {
+   "name": "After the February S.: Proof of the Dragon's Ascension",
+   "id": 1983,
+   "choices": [
+    {
+     "effects": [
+      {
+       "type": "mood",
+       "value": "+2"
+      },
+      {
+       "type": "all_stats",
+       "value": "+3"
+      },
+      {
+       "type": "skill_points",
+       "value": "+45"
+      },
+      {
+       "type": "all_stats",
+       "value": "+5"
+      },
+      {
+       "type": "skill_points",
+       "value": "+20"
+      },
+      {
+       "type": "heal_status",
+       "condition_id": 21
+      },
+      {
+       "type": "bond",
+       "value": "+4",
+       "char_id": 9002
+      }
+     ],
+     "random_either": false,
+     "label": ""
+    }
+   ],
+   "section": "secret",
+   "conditions": [
+    [
+     "win",
+     "100101|3"
+    ],
+    [
+     "won_g1_before"
+    ]
+   ],
+   "corrects": "Real, 4 of 4: the race's own +3 and 45 and the story's +5 and 20 take the Race Bonus one by one (9 and 81 at 25%), Ominous Portent goes, and the bond is the Director's."
+  },
+  {
+   "name": "After the Kashiwa Kinen: But I Won't Sing",
+   "id": 1985,
+   "choices": [
+    {
+     "effects": [
+      {
+       "type": "all_stats",
+       "value": "+3"
+      },
+      {
+       "type": "skill_points",
+       "value": "+45"
+      },
+      {
+       "type": "skill_hint",
+       "value": "+1",
+       "skill_id": 202262
+      },
+      {
+       "type": "bond",
+       "value": "+4",
+       "char_id": 9002
+      }
+     ],
+     "random_either": false,
+     "label": ""
+    }
+   ],
+   "section": "secret",
+   "conditions": [
+    [
+     "win",
+     "110901|3"
+    ]
+   ],
+   "corrects": "Real, 4 of 4: the bond is the Director's."
+  }
+ ],
+ "chara:109802": [
+  {
+   "name": "After the February S.: Proof of the Dragon's Ascension",
+   "id": 1983,
+   "choices": [
+    {
+     "effects": [
+      {
+       "type": "mood",
+       "value": "+2"
+      },
+      {
+       "type": "all_stats",
+       "value": "+3"
+      },
+      {
+       "type": "skill_points",
+       "value": "+45"
+      },
+      {
+       "type": "all_stats",
+       "value": "+5"
+      },
+      {
+       "type": "skill_points",
+       "value": "+20"
+      },
+      {
+       "type": "heal_status",
+       "condition_id": 21
+      },
+      {
+       "type": "bond",
+       "value": "+4",
+       "char_id": 9002
+      }
+     ],
+     "random_either": false,
+     "label": ""
+    }
+   ],
+   "section": "secret",
+   "conditions": [
+    [
+     "win",
+     "100101|3"
+    ],
+    [
+     "won_g1_before"
+    ]
+   ],
+   "corrects": "Real, 4 of 4: the race's own +3 and 45 and the story's +5 and 20 take the Race Bonus one by one (9 and 81 at 25%), Ominous Portent goes, and the bond is the Director's."
+  },
+  {
+   "name": "After the Kashiwa Kinen: But I Won't Sing",
+   "id": 1985,
+   "choices": [
+    {
+     "effects": [
+      {
+       "type": "all_stats",
+       "value": "+3"
+      },
+      {
+       "type": "skill_points",
+       "value": "+45"
+      },
+      {
+       "type": "skill_hint",
+       "value": "+1",
+       "skill_id": 202262
+      },
+      {
+       "type": "bond",
+       "value": "+4",
+       "char_id": 9002
+      }
+     ],
+     "random_either": false,
+     "label": ""
+    }
+   ],
+   "section": "secret",
+   "conditions": [
+    [
+     "win",
+     "110901|3"
+    ]
+   ],
+   "corrects": "Real, 4 of 4: the bond is the Director's."
+  }
+ ],
+ "chara:100701": [
+  {
+   "name": "After the Takarazuka Kinen: Keyword 2",
+   "id": 2470,
+   "choices": [
+    {
+     "effects": [
+      {
+       "type": "all_stats",
+       "value": "+3"
+      },
+      {
+       "type": "skill_points",
+       "value": "+45"
+      },
+      {
+       "type": "bond",
+       "value": "+4",
+       "char_id": 9002
+      }
+     ],
+     "random_either": false,
+     "label": ""
+    }
+   ],
+   "section": "secret",
+   "conditions": [
+    [
+     "win",
+     "101201|2"
+    ],
+    [
+     "win",
+     "101201|3"
+    ]
+   ],
+   "corrects": "Real, 2 of 2: no choice to make, and only the race's own pay. The page's two Japanese choices were never offered."
+  }
+ ],
+ "chara:100702": [
+  {
+   "name": "After the Takarazuka Kinen: Keyword 2",
+   "id": 2470,
+   "choices": [
+    {
+     "effects": [
+      {
+       "type": "all_stats",
+       "value": "+3"
+      },
+      {
+       "type": "skill_points",
+       "value": "+45"
+      },
+      {
+       "type": "bond",
+       "value": "+4",
+       "char_id": 9002
+      }
+     ],
+     "random_either": false,
+     "label": ""
+    }
+   ],
+   "section": "secret",
+   "conditions": [
+    [
+     "win",
+     "101201|2"
+    ],
+    [
+     "win",
+     "101201|3"
+    ]
+   ],
+   "corrects": "Real, 2 of 2: no choice to make, and only the race's own pay. The page's two Japanese choices were never offered."
+  }
+ ],
+ "chara:100703": [
+  {
+   "name": "After the Takarazuka Kinen: Keyword 2",
+   "id": 2470,
+   "choices": [
+    {
+     "effects": [
+      {
+       "type": "all_stats",
+       "value": "+3"
+      },
+      {
+       "type": "skill_points",
+       "value": "+45"
+      },
+      {
+       "type": "bond",
+       "value": "+4",
+       "char_id": 9002
+      }
+     ],
+     "random_either": false,
+     "label": ""
+    }
+   ],
+   "section": "secret",
+   "conditions": [
+    [
+     "win",
+     "101201|2"
+    ],
+    [
+     "win",
+     "101201|3"
+    ]
+   ],
+   "corrects": "Real, 2 of 2: no choice to make, and only the race's own pay. The page's two Japanese choices were never offered."
+  }
+ ],
+ "chara:101001": [
+  {
+   "name": "Outlaw?",
+   "id": 4124,
+   "choices": [
+    {
+     "effects": [
+      {
+       "type": "mood",
+       "value": "-1"
+      },
+      {
+       "type": "guts",
+       "value": "-5"
+      }
+     ],
+     "random_either": false,
+     "label": ""
+    }
+   ],
+   "section": "nochoice",
+   "corrects": "Real, 2 of 2: no Slacker. Like every trainee's story of this suffix (519) it takes 5 of one stat and a mood step."
+  }
+ ],
+ "chara:101002": [
+  {
+   "name": "Outlaw?",
+   "id": 4124,
+   "choices": [
+    {
+     "effects": [
+      {
+       "type": "mood",
+       "value": "-1"
+      },
+      {
+       "type": "guts",
+       "value": "-5"
+      }
+     ],
+     "random_either": false,
+     "label": ""
+    }
+   ],
+   "section": "nochoice",
+   "corrects": "Real, 2 of 2: no Slacker. Like every trainee's story of this suffix (519) it takes 5 of one stat and a mood step."
+  }
+ ],
+ "chara:101003": [
+  {
+   "name": "Outlaw?",
+   "id": 4124,
+   "choices": [
+    {
+     "effects": [
+      {
+       "type": "mood",
+       "value": "-1"
+      },
+      {
+       "type": "guts",
+       "value": "-5"
+      }
+     ],
+     "random_either": false,
+     "label": ""
+    }
+   ],
+   "section": "nochoice",
+   "corrects": "Real, 2 of 2: no Slacker. Like every trainee's story of this suffix (519) it takes 5 of one stat and a mood step."
+  }
+ ],
+ "support:20048": [
+  {
+   "name": "\"I Just Can't Quit Food\" —Oguri Cap",
+   "id": 359,
+   "choices": [
+    {
+     "effects": [
+      {
+       "type": "bond",
+       "value": "+15",
+       "char_id": 1006
+      }
+     ],
+     "random_either": false,
+     "label": "気にせずに食べたほうがいい"
+    },
+    {
+     "effects": [
+      {
+       "type": "guts",
+       "value": "+15"
+      },
+      {
+       "type": "bond",
+       "value": "+5",
+       "char_id": 1006
+      }
+     ],
+     "random_either": false,
+     "label": "君がたくさん食べるのは理由があると思う"
+    }
+   ],
+   "section": "arrows",
+   "corrects": "Real, 2 of 2: the second choice costs no energy. The page has -10."
+  }
+ ],
+ "support:30101": [
+  {
+   "name": "Researching the Limits of Running: Rapport",
+   "id": 763,
+   "choices": [
+    {
+     "effects": [
+      {
+       "type": "mood",
+       "value": "+1"
+      },
+      {
+       "type": "energy",
+       "value": "+10"
+      },
+      {
+       "type": "bond",
+       "value": "+5",
+       "char_id": 1032
+      }
+     ],
+     "random_either": false,
+     "label": "いや、これはただの偶然だ！"
+    },
+    {
+     "outcomes": [
+      [
+       {
+        "type": "speed",
+        "value": "+5"
+       },
+       {
+        "type": "stamina",
+        "value": "+5"
+       },
+       {
+        "type": "wisdom",
+        "value": "+5"
+       },
+       {
+        "type": "skill_hint",
+        "value": "+3",
+        "skill_id": 201312
+       },
+       {
+        "type": "skill_hint",
+        "value": "+1",
+        "skill_id": 201162
+       },
+       {
+        "type": "bond",
+        "value": "+5",
+        "char_id": 1032
+       }
+      ],
+      [
+       {
+        "type": "speed",
+        "value": "+5"
+       },
+       {
+        "type": "wisdom",
+        "value": "+5"
+       },
+       {
+        "type": "skill_hint",
+        "value": "+1",
+        "skill_id": 201312
+       },
+       {
+        "type": "bond",
+        "value": "+5",
+        "char_id": 1032
+       }
+      ]
+     ],
+     "random_either": true,
+     "probs": [
+      null,
+      null
+     ],
+     "label": "これ以上は、さすがに怖い……っ"
+    }
+   ],
+   "section": "arrows",
+   "corrects": "Real, 3 of 3: the better outcome gives hint level 3."
+  }
+ ],
+ "support:30115": [
+  {
+   "name": "Giving up Candy's No Big Deal",
+   "id": 781,
+   "choices": [
+    {
+     "effects": [
+      {
+       "type": "skill_points",
+       "value": "+30"
+      },
+      {
+       "type": "bond",
+       "value": "+5",
+       "char_id": 1064
+      }
+     ],
+     "random_either": false,
+     "label": "参加していいのか？"
+    },
+    {
+     "effects": [
+      {
+       "type": "energy",
+       "value": "+30"
+      },
+      {
+       "type": "skill_hint",
+       "value": "+2",
+       "skill_id": 201202
+      },
+      {
+       "type": "bond",
+       "value": "+5",
+       "char_id": 1064
+      },
+      {
+       "type": "chain_end"
+      }
+     ],
+     "random_either": false,
+     "label": "予定があるからまたな"
+    }
+   ],
+   "section": "arrows",
+   "corrects": "Real, 1 of 1: the second choice raises the bond as well (the reply names her as outside the deck). The amount is the first choice's."
   }
  ]
 }

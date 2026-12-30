@@ -1,6 +1,6 @@
 //! Independently generated Global client-core candidate. Missing server logic is
 //! reported explicitly in diagnostics; this module never reads replay outcomes.
-use std::collections::{BTreeSet,HashMap};
+use std::{collections::{BTreeSet,HashMap},sync::Arc};
 use serde_json::{Value,json};
 use crate::{data::{Assets,Master,RaceIn,HorseIn,Tree,ival,sval,f32_of},course::Course,geometry::Geometry,
     math,rng::RaceRandom,modifiers::{Modifiers,Operation},triggers::{self,Condition},netsort};
@@ -13,24 +13,39 @@ struct Detail {
     pre:Condition, condition:Condition, pre_passed:bool, active:bool,
     left:f32, cooldown:f32, uid:u64, number:usize, additional_seen:i32, additional_used:[i32;3],
 }
+/// A part that waits for another part of its own skill (condition is_activate_other_skill_detail).
+fn follows(d:&Detail)->bool {d.condition.iter().flatten().any(|t|t.name=="is_activate_other_skill_detail")}
 #[derive(Clone)]
 struct Skill { id:i32, level:i32, row:std::sync::Arc<HashMap<String,Value>>, enabled:bool, details:Vec<Detail>, cooldown:f32, priority:i64 }
-/// AroundHorse snapshot (Global field layout 0x10..0x30), taken in PreUpdate.
-#[derive(Clone,Copy)]
-struct Around { i:usize, gap:f32, gap_abs:f32, lane:f32, lane_abs:f32, speed_gap:f32, back:bool }
+/// AroundHorse (Global field layout 0x10..0x30), as of PreUpdate.
+struct Around { gap:f32, lane:f32, lane_abs:f32, speed_gap:f32 }
 /// Research toggles for measuring each lane port separately (default on).
+#[cfg(not(feature="research"))]
+const fn flag(_:&str)->bool {true}
+#[cfg(feature="research")]
 fn flag(name:&str)->bool {
     thread_local!(static FLAGS:std::cell::RefCell<HashMap<String,bool>>=Default::default());
     if let Some(v)=FLAGS.with(|f|f.borrow().get(name).copied()) {return v;}
     let v=crate::env::var(name).map_or(true,|v|v!="0");FLAGS.with(|f|f.borrow_mut().insert(name.to_string(),v));v
 }
+/// Opt-in toggles adopted after measurement (on unless `=0`); see RACE_GLOBAL_SOURCE_SEARCH.md.
+const ADOPTED:&[&str]=&["RX_D3A","RX_D3C","RX_D4","RX_D5C","RX_D7","RX_NEARPRE","RX_COMPETE","RX_T21","RX_TEND","RX_SLOPEMUL","RX_T4","RX_RESLOT","RX_SKCD","RX_GOALSPD","RX_GOALKEEP","RX_GOALLANE2","RX_GOALLANE3","RX_GOALLANE4","RX_GOALBLOCK","RX_GOALOT","RX_CT_EXPIRED_PEER","RX_SKILL_GAP_FLOOR","RX_PM_RANGE_LEAD","RX_GLOBAL_EVENT_FIRST","RX_GLOBAL_FINISH_GAP","RX_GLOBAL_TOP_EVENT_ORDER","RX_GLOBAL_PM_RECALC"];
+#[cfg(not(feature="research"))]
+const fn opt(name:&str)->bool {
+    let mut i=0;
+    while i<ADOPTED.len() {
+        let (a,b)=(ADOPTED[i].as_bytes(),name.as_bytes());let mut k=0;
+        while k<a.len() && k<b.len() && a[k]==b[k] {k+=1;}
+        if k==a.len() && k==b.len() {return true;}
+        i+=1;
+    } false
+}
 /// Opt-in research toggles (`RX_D*=1`): C# statement evaluated in double,
 /// rounded to float on assignment or float argument passing.
+#[cfg(feature="research")]
 fn opt(name:&str)->bool {
     thread_local!(static FLAGS:std::cell::RefCell<HashMap<String,bool>>=Default::default());
     if let Some(v)=FLAGS.with(|f|f.borrow().get(name).copied()) {return v;}
-    // Adopted after measurement (on unless `=0`); see RACE_GLOBAL_SOURCE_SEARCH.md.
-    const ADOPTED:&[&str]=&["RX_D3A","RX_D3C","RX_D4","RX_D5C","RX_D7","RX_NEARPRE","RX_COMPETE","RX_T21","RX_TEND","RX_SLOPEMUL","RX_T4","RX_RESLOT","RX_SKCD","RX_GOALSPD","RX_GOALKEEP","RX_GOALLANE2","RX_GOALLANE3","RX_GOALLANE4","RX_GOALBLOCK","RX_GOALOT","RX_CT_EXPIRED_PEER","RX_SKILL_GAP_FLOOR","RX_PM_RANGE_LEAD","RX_GLOBAL_EVENT_FIRST","RX_GLOBAL_FINISH_GAP","RX_GLOBAL_TOP_EVENT_ORDER","RX_GLOBAL_PM_RECALC"];
     let v=match crate::env::var(name) {Ok(v)=>v=="1",Err(_)=>ADOPTED.contains(&name)};
     FLAGS.with(|f|f.borrow_mut().insert(name.to_string(),v));v
 }
@@ -43,10 +58,10 @@ struct Horse {
     position:[f32;3], pos64:[f64;3], speed:f32, cf_speed:f32, cf_hp:f32, cf_pos:[f32;2], self_speed:f32, min_speed:f32, hp:f32, max_hp:f32,
     delay:f32, original_delay:f32, phase:usize, start_dash:bool, finished:bool,
     order:usize, prev_order:usize, guts_order:usize, wiz_order:usize,
-    front:Option<usize>, inside:Option<usize>, outside:Option<usize>, near_count:usize,
+    front:Option<usize>, inside:Option<usize>, outside:Option<usize>,
     front_time:f32, side_time:f32, near_front_time:f32, near_behind_time:f32,
     /// _behindHorseNearLaneContinueTimeArray (Skill.BehindNearParamArray sets).
-    near_behind_set:Vec<f32>, surround:[bool;3], reserved:Vec<i32>,
+    near_behind_set:Vec<f32>, reserved:Vec<i32>,
     corner:i32, corner_end:f32, final_corner:bool, straight:bool, front_type:i32,
     slope:f32, slope_end:f32, called_event:i32,
     /// Upper race-stat clamp: 2000 on Global; JP removed it (RX_JP_STATCAP=1 restores 2000).
@@ -56,10 +71,10 @@ struct Horse {
     temptation_count:i32, temptation_timer:f32, temptation_check:f32, temptation_forced:bool, temptation_end:u8,
     downhill:bool, downhill_check:f32, spurt_result:i32, spurt_start:f32, spurt_speed:f32,
     spurt_calculated:bool, skill_time:f32, target_speed:f32, after_goal:f32, extra_lane:Option<f32>, force_lane:bool, raw_time:f32, scaled_time:f32,
-    around:Vec<Around>, visible:Vec<usize>, in_space:f32, out_space:f32, overtake:Vec<usize>, ot_cool:f32, move_time:f32, move_dir:i32,
+    visible:Vec<usize>, in_space:f32, out_space:f32, overtake:Vec<usize>, ot_cool:f32, move_time:f32, move_dir:i32,
     /// HorseOrderChangeCounterUp: [PhaseStart, PhaseMiddle, PhaseEndAfter, Corner,
     /// CornerPhaseEndAfter, LastSpurt, Distance1, FinalCornerAfter] and per-runner cooldowns.
-    order_up:[i32;8], order_up_cool:Vec<f32>, ot_target_time:f32, fight_count:i32, lane_move:f32,
+    order_up:[i32;8], order_up_cool:Vec<f32>, ot_target_time:f32, no_order_up_time:f32, fight_count:i32, lane_move:f32,
     /// HorseDefeatCalculator inputs: IsHpEmptyOnRace, BlockFrontAccumulateTime, ActiveProper{Distance,GroundType}.
     hp_empty:bool, block_front_acc:f32, apt_distance:i32, apt_ground:i32,
     dbg:[f32;16], activate_count:i32, activate_phase:[i32;4], activate_half:[i32;2], heal_count:i32, keep:crate::position_keep::Keep, cp:Conserve,
@@ -75,6 +90,10 @@ impl Horse {
     // Native IsTemptation is independent of Mode (Senko can draw Null).
     fn tempted(&self)->bool {if crate::once_flag!(opt("RX_TEMPT_ACTIVE")) {self.temptation_active} else {self.temptation_mode!=0}}
     fn stat(&self,i:usize)->f32 {self.mods.apply(i,self.adjusted[i]).clamp(1.0,self.stat_max)}
+    fn pack_entry(&self)->crate::position_keep::Runner {
+        crate::position_keep::Runner {distance:self.distance,order:self.order,style:self.input.running_style,ex:self.ex(),phase:self.phase,
+            wiz:0.0,temptation:if self.tempted() && self.temptation_mode==0 {3} else {self.temptation_mode},speed_skill:false}
+    }
     fn ex(&self)->bool {self.ex || self.mods.apply(20,0.0)!=0.0}
     /// JP servers encode lane/speed in single precision (speed 16.4899997 -> 1649, not 1648).
     fn frame(&self,jp:bool)->Value {
@@ -87,9 +106,12 @@ impl Horse {
         if crate::env::var("RX_FRAMEDBG").is_ok() {v["x"]=json!([self.dbg[5],self.corner,self.lane,self.self_speed,self.dbg[6],self.speed]);v["dbg"]=json!(self.dbg);}
         v }
 }
+/// Counters nothing but a skill condition reads: is there such a condition in this race?
+#[derive(Default)]
+struct Read { near_time:bool, order_up:bool, order_continue:bool, overtake_time:bool }
 /// Parameters that cannot change during a race, resolved once instead of every runner-tick.
 struct Consts<'a> {
-    params:&'a Value, keep:&'a Value, cp:&'a Value, ground_multi:f32, near_sets:Vec<(f32,f32)>,
+    params:&'a Value, keep:&'a Value, cp:&'a Value, ground_multi:f32, near_sets:Vec<(f32,f32)>, race_base:f32,
     /// ConservePower coefficients: by running style, increase mode 1/2, decrease mode 3/4.
     cp_style:[f32;5], cp_rate:[f32;2], cp_dec:[f32;2],
     /// Phase acceleration rows: running styles 1..4, then Oonige.
@@ -100,8 +122,10 @@ impl<'a> Consts<'a> {
         let p=assets.params();let cp=Tree(p.get("ConservePower"));
         let find=|table:&str,key:&str,m:i64,default:f32|cp.arr(table).iter().find(|r|r[key].as_i64()==Some(m)).map_or(default,|r|f32_of(&r["Coef"]));
         let ground=p.arr(if course.ground==1 {"_groundModifierParamTurf"} else {"_groundModifierParamDirt"});
+        let (speed,start,rate)=(p.f("raceBaseSpeedBaseSpeed"),p.f("raceBaseSpeedBaseDistance"),p.f("raceBaseSpeedDistanceRate"));
+        let race_base=if crate::once_flag!(opt("RX_D8")) {(speed as f64-(course.distance as f64-start as f64)/rate as f64) as f32} else {speed-(course.distance-start)/rate};
         let row=|array:&str|std::array::from_fn(|i|p.f(&format!("Speed.{array}.{}",PHASE_NAMES[i])));
-        Self {params:p.0,keep:p.get("PositionKeep"),cp:cp.0,ground_multi:f32_of(&ground[ground_condition as usize-1]["multiHpSub"]),
+        Self {params:p.0,race_base,keep:p.get("PositionKeep"),cp:cp.0,ground_multi:f32_of(&ground[ground_condition as usize-1]["multiHpSub"]),
             near_sets:p.arr("Skill.BehindNearParamArray").iter().map(|r|(f32_of(&r["Distance"]),f32_of(&r["LaneDistance"]))).collect(),
             cp_style:std::array::from_fn(|i|find("ConservePowerRunningStyleCoefArray","RunningStyle",i as i64,1.0)),
             cp_rate:[1,2].map(|m|find("ConservePowerIncreaseCoefArray","Mode",m,0.0)),
@@ -110,12 +134,20 @@ impl<'a> Consts<'a> {
     }
 }
 pub struct Simulator<'a> {
-    k:Consts<'a>,
-    input:RaceIn, master:&'a Master, assets:&'a Assets, course:Course, geometry:Geometry,
+    k:Consts<'a>, read:Read, jp:bool,
+    input:RaceIn, master:&'a Master, assets:&'a Assets, course:Arc<Course>, geometry:Arc<Geometry>,
+    /// Every runner's (distance, lane, speed) when the tick began.
+    at:Vec<(f32,f32,f32)>,
+    /// Runners by distance; runners by whole lane number, and whether they are all level there.
+    order:Vec<usize>, overlap:Vec<usize>, level:bool,
+    /// Position keep's view of the field, filled in when the first runner of a tick asks.
+    pack:Vec<crate::position_keep::Runner>,
     horses:Vec<Horse>, random:RaceRandom, time:f32, events:Vec<Value>,
     unsupported:BTreeSet<String>, distance_diff_max:f32, compete:crate::compete::State, pacemaker:usize, pm_ready:bool, pm_section:i32, pm_not_forward:i32, pm_handed:bool, cur_skill:i32,
     /// JP is_activate_other_skill_detail: bitmask of details fired per (runner, skill); current detail.
     fired:HashMap<(usize,i32),u32>, cur_detail:usize,
+    /// Runners that used a recovery skill on this tick, and on the one before.
+    healed:[Vec<usize>;2],
 }
 impl<'a> Simulator<'a> {
     pub fn new(mut input:RaceIn,master:&'a Master,assets:&'a Assets,trace:bool)->Result<Self,String> {
@@ -137,11 +169,10 @@ impl<'a> Simulator<'a> {
                 return Err("runners require contiguous gates and running styles 1..4".into());
             }
         }
-        let course=Course::load(assets,input.course_set)?;
-        let geometry=Geometry::load(assets,&course,input.region.as_deref()==Some("jp"))?;
+        let (course,geometry)=assets.track(input.course_set)?;
         let k=Consts::new(assets,&course,input.ground_condition);
-        let mut s=Self {k,random:RaceRandom::new(input.seed as i32,trace),input,master,assets,course,geometry,
-            horses:vec![],time:0.0,events:vec![],unsupported:BTreeSet::new(),distance_diff_max:0.0,compete:crate::compete::State::new(0),pacemaker:0,pm_ready:false,pm_section:0,pm_not_forward:0,pm_handed:false,cur_skill:0,fired:HashMap::new(),cur_detail:0};
+        let mut s=Self {k,read:Read::default(),jp:input.region.as_deref()==Some("jp"),random:RaceRandom::new(input.seed as i32,trace),input,master,assets,course,geometry,
+            at:vec![],order:vec![],overlap:vec![],level:false,pack:vec![],horses:vec![],time:0.0,events:vec![],unsupported:BTreeSet::new(),distance_diff_max:0.0,compete:crate::compete::State::new(0),pacemaker:0,pm_ready:false,pm_section:0,pm_not_forward:0,pm_handed:false,cur_skill:0,fired:HashMap::new(),cur_detail:0,healed:Default::default()};
         // Null in the client. Do not invent activation rules or consume guessed draws.
         for mechanic in ["server:CompeteTop","server:CompeteFight","server:ConservePower","server:PaseMaker",
             "client:overtake_lane_search","results:defeat","skills:additional_activation","client:post_goal_targets","events:score",
@@ -151,7 +182,7 @@ impl<'a> Simulator<'a> {
         s.initialize()?;Ok(s)
     }
     fn p(&self)->Tree<'a> {Tree(self.k.params)}
-    fn jp(&self)->bool {self.input.region.as_deref()==Some("jp")}
+    fn jp(&self)->bool {self.jp}
     fn build_details(&mut self,hi:usize,id:i32,row:&std::collections::HashMap<String,Value>)->Vec<Detail> {
         let mut details=vec![];
         for d in 1..=2 {
@@ -193,12 +224,8 @@ impl<'a> Simulator<'a> {
             }
         }
     }
-    fn race_base(&self)->f32 {
-        let p=self.p();
-        if crate::once_flag!(opt("RX_D8")) {return (p.fc(crate::path!("raceBaseSpeedBaseSpeed")) as f64-(self.course.distance as f64-p.fc(crate::path!("raceBaseSpeedBaseDistance")) as f64)/p.fc(crate::path!("raceBaseSpeedDistanceRate")) as f64) as f32;}
-        p.fc(crate::path!("raceBaseSpeedBaseSpeed"))-(self.course.distance-p.fc(crate::path!("raceBaseSpeedBaseDistance")))/p.fc(crate::path!("raceBaseSpeedDistanceRate"))
-    }
-    fn rate(&self,table:&str,id:i32,column:&str)->Result<f32,String> {
+    fn race_base(&self)->f32 {self.k.race_base}
+    fn rate(&self,table:&'static str,id:i32,column:&str)->Result<f32,String> {
         let r=self.master.find(table,"id",id as i64).ok_or_else(||format!("missing {table}:{id}"))?;
         // RX_RATE_DIV: master per-mille rates as int/10000 (0.6f, not 6000f*0.0001f = 0.59999996).
         Ok(match crate::env::var("RX_RATE_DIV").ok().as_deref() {
@@ -248,7 +275,7 @@ impl<'a> Simulator<'a> {
             // field after the full expression. Global server retains the product
             // and additions in double until that store. Premature product rounding
             // shifts career wisdom/speed by one ULP (1fd80833 / 3f359e91).
-            let wide=self.input.region.as_deref()!=Some("jp") && crate::once_flag!(flag("RX_GLOBAL_ADJUSTED_STAT"));
+            let wide=!self.jp && crate::once_flag!(flag("RX_GLOBAL_ADJUSTED_STAT"));
             let adjusted=[
                 adjusted_stat(base[0],course_coef,ground.fc(crate::path!("addSpeed")),add("Speed"),wide,stat_max),
                 adjusted_stat(base[1],1.0,0.0,add("Stamina"),wide,stat_max),
@@ -256,7 +283,7 @@ impl<'a> Simulator<'a> {
                 adjusted_stat(base[3],1.0,0.0,add("Guts"),wide,stat_max),
                 adjusted_stat(base[4],self.rate("race_proper_runningstyle_rate",style_apt,"proper_rate")?,0.0,add("Wiz"),wide,stat_max),
             ];
-            let outside=self.input.region.as_deref()==Some("jp") && c.turn==4
+            let outside=self.jp && c.turn==4
                 && c.master["run_outside"].as_i64()==Some(1)
                 && crate::once_flag!(flag("RX_JP_OUTSIDE_GATE"));
             let lane=initial_lane(i as i32,ival(track,"initial_lane_type"),half,c.lane_max,self.input.horses.len() as i32,outside);
@@ -271,8 +298,8 @@ impl<'a> Simulator<'a> {
             horses.push(Horse {input:h.clone(),base,adjusted,mods:Modifiers::default(),skills:vec![],distance:0.0,prev_distance:0.0,
                 order_continue:[[true;9];2],lane,prev_lane:lane,lane_max:c.lane_max,target_lane:lane,lane_speed:0.0,position:self.geometry.world(0.0,lane),pos64:self.geometry.world64(0.0,lane,crate::env::var("RX_POS64").ok().and_then(|v|v.parse().ok()).unwrap_or(1)),speed:p.fc(crate::path!("StartSpeed")),
                 self_speed:p.fc(crate::path!("StartSpeed")),min_speed:p.fc(crate::path!("StartSpeed")),hp:0.0,max_hp:0.0,delay:0.0,original_delay:0.0,
-                phase:0,start_dash:true,finished:false,order:i,prev_order:i,ot_target_time:0.0,fight_count:0,cf_speed:0.0,cf_hp:0.0,cf_pos:[0.0;2],lane_move:0.0,hp_empty:false,block_front_acc:0.0,apt_distance:distance_apt,apt_ground:ground_apt,order_up:[0;8],order_up_cool:vec![0.0;self.input.horses.len()],guts_order:0,wiz_order:0,
-                front:None,inside:None,outside:None,near_count:0,around:vec![],visible:vec![],in_space:0.0,out_space:0.0,overtake:vec![],ot_cool:0.0,move_time:0.0,move_dir:0,front_time:0.0,side_time:0.0,near_front_time:0.0,near_behind_time:0.0,near_behind_set:vec![],surround:[false;3],reserved:vec![],
+                phase:0,start_dash:true,finished:false,order:i,prev_order:i,ot_target_time:0.0,no_order_up_time:0.0,fight_count:0,cf_speed:0.0,cf_hp:0.0,cf_pos:[0.0;2],lane_move:0.0,hp_empty:false,block_front_acc:0.0,apt_distance:distance_apt,apt_ground:ground_apt,order_up:[0;8],order_up_cool:vec![0.0;self.input.horses.len()],guts_order:0,wiz_order:0,
+                front:None,inside:None,outside:None,visible:vec![],in_space:0.0,out_space:0.0,overtake:vec![],ot_cool:0.0,move_time:0.0,move_dir:0,front_time:0.0,side_time:0.0,near_front_time:0.0,near_behind_time:0.0,near_behind_set:vec![],reserved:vec![],
                 corner:0,corner_end:0.0,final_corner:false,straight:false,front_type:0,slope:0.0,slope_end:0.0,called_event:-1,
                 stat_max,force_in:0.0,ex,style_rate:self.rate("race_proper_runningstyle_rate",style_apt,"proper_rate")?,dist_speed:self.rate("race_proper_distance_rate",distance_apt,"proper_rate_speed")?,
                 dist_power:self.rate("race_proper_distance_rate",distance_apt,"proper_rate_power")?,
@@ -282,7 +309,7 @@ impl<'a> Simulator<'a> {
                 downhill:false,downhill_check:0.0,spurt_result:8,spurt_start:-1.0,spurt_speed:0.0,spurt_calculated:false,skill_time:-1.0,target_speed:0.0,after_goal:0.0,extra_lane:None,force_lane:false,
                 raw_time:-1.0,scaled_time:-1.0,dbg:[0.0;16],activate_count:0,activate_phase:[0;4],activate_half:[0;2],heal_count:0,keep:crate::position_keep::Keep::default(),cp:Conserve {pow:cp_pow,..Default::default()}});
         }
-        self.horses=horses;
+        self.horses=horses;self.order=(0..self.horses.len()).collect();
         self.compete=crate::compete::State::new(self.horses.len());
         // Opening server evidence selects the first gate of the most forward
         // strategy (Oonige before normal Nige). Retain that initial reference;
@@ -327,6 +354,17 @@ impl<'a> Simulator<'a> {
                 }
             }
         }
+        for hi in 0..self.horses.len() {for si in 0..self.horses[hi].skills.len() {
+            self.cur_skill=self.horses[hi].skills[si].id;
+            let mut details=std::mem::take(&mut self.horses[hi].skills[si].details);
+            for d in &mut details {
+                triggers::settle(&mut d.pre,&|n,r|self.query(hi,n,r));triggers::settle(&mut d.condition,&|n,r|self.query(hi,n,r));
+            }
+            self.horses[hi].skills[si].details=details;
+        }}
+        let read=|part:&str|self.horses.iter().flat_map(|h|&h.skills).flat_map(|s|&s.details)
+            .flat_map(|d|d.pre.iter().chain(&d.condition)).flatten().any(|t|t.name.contains(part));
+        self.read=Read {near_time:read("near_lane_time"),order_up:read("change_order_up"),order_continue:read("order_rate_"),overtake_time:read("overtake_target_time")};
         self.skills_pass(0.0,1);self.skills_pass(0.0,0);
         if self.jp() {
             // JP StaminaLimitBreakBuff: two raw samples per runner whose f32(raw stamina * mood)
@@ -361,7 +399,7 @@ impl<'a> Simulator<'a> {
             h.max_hp=(h.stat(1) as f64*p.fc(crate::path!("Hp.HpInitialVal1")) as f64*
                 p.f(&format!("Hp.HpMaxCoef{style}")) as f64+self.course.distance as f64) as f32;
             h.hp=h.max_hp;
-            let jp_secrand=if self.input.region.as_deref()==Some("jp") {crate::env::var("RX_JP_SECRAND").ok().and_then(|v|v.parse::<i32>().ok()).unwrap_or(0)} else {0};
+            let jp_secrand=if self.jp {crate::env::var("RX_JP_SECRAND").ok().and_then(|v|v.parse::<i32>().ok()).unwrap_or(0)} else {0};
             let array=if h.ex() {"PhaseBaseTargetSpeedPerExArray[0]".to_owned()}
                 else {format!("PhaseBaseTargetSpeedPerArray[{}]",h.input.running_style-1)};
             for i in 0..24 {
@@ -373,7 +411,7 @@ impl<'a> Simulator<'a> {
                 // 127 -> 97 (docs/RACE_ULP_PARITY_2026-10-08.md).
                 let add=if phase==2 || phase==3 {
                     let v=(h.stat(0)*p.fc(crate::path!("BasetTargetSpeed.PhaseEndBaseTargetSpeedCoef"))).sqrt();
-                    if self.input.region.as_deref()!=Some("jp") && crate::once_flag!(flag("RX_ULP_PHASE_END_RETURN")) {
+                    if !self.jp && crate::once_flag!(flag("RX_ULP_PHASE_END_RETURN")) {
                         (v as f64*h.dist_speed as f64*p.fc(crate::path!("addSpeedParamCoef")) as f64) as f32
                     } else {v*h.dist_speed*p.fc(crate::path!("addSpeedParamCoef"))}
                 } else {0.0};
@@ -393,7 +431,7 @@ impl<'a> Simulator<'a> {
                 // Global replays fit the section random in double: bounds l*wiz/val (+val1) rounded once,
                 // then the float draw scaled in double and rounded once (30 later / 0 earlier on 673).
                 // RX_SECRAND_WIDE=0 restores float arithmetic; JP is unchanged.
-                let wide=self.input.region.as_deref()!=Some("jp") && crate::once_flag!(flag("RX_SECRAND_WIDE"));
+                let wide=!self.jp && crate::once_flag!(flag("RX_SECRAND_WIDE"));
                 let (w,v2,v1,p1)=(h.stat(4) as f64,p.fc(crate::path!("BasetTargetSpeed.BaseTargetSpeedRandomMinusVal2")) as f64,p.fc(crate::path!("BasetTargetSpeed.BaseTargetSpeedRandomMinusVal1")) as f64,p.fc(crate::path!("BasetTargetSpeed.BaseTargetSpeedRandomPlusVal1")) as f64);
                 let (lo,up)=if wide {((l as f64*w/v2+v1) as f32,(l as f64*w/p1) as f32)}
                     else {(l*(h.stat(4)/p.fc(crate::path!("BasetTargetSpeed.BaseTargetSpeedRandomMinusVal2")))+p.fc(crate::path!("BasetTargetSpeed.BaseTargetSpeedRandomMinusVal1")),
@@ -446,7 +484,7 @@ impl<'a> Simulator<'a> {
             "is_finalcorner"=>boolean(h.final_corner),"is_finalcorner_laterhalf"=>boolean(h.final_corner && c.final_corner().is_some_and(|s|h.distance>=(s.start+s.end)*0.5)),
             // Global: remain_distance = course length - integer-truncated distance (b708d901; 643 -> 644,
             // 0 lost; truncating or rounding the float remainder instead loses 500+).
-            "remain_distance"=>if self.input.region.as_deref()!=Some("jp") && crate::once_flag!(flag("RX_REMAIN_INT")) {c.distance-(h.distance as i32) as f32} else {c.distance-h.distance},"distance_rate"=>{
+            "remain_distance"=>if !self.jp && crate::once_flag!(flag("RX_REMAIN_INT")) {c.distance-(h.distance as i32) as f32} else {c.distance-h.distance},"distance_rate"=>{
                 let threshold=(rhs as f32/100.0*c.distance+0.5) as i32;
                 return Some((h.distance as i32-threshold+rhs) as f32);
             },
@@ -503,7 +541,7 @@ impl<'a> Simulator<'a> {
                 self.horses.iter().filter(|o|o.tempted() && (!opp || team==0 || o.input.team_id==0 || o.input.team_id!=team) &&
                     if infront {o.order<h.order} else {o.order>h.order}).count() as f32
             },
-            "is_surrounded" if crate::once_flag!(flag("RX_SURR"))=>boolean(h.surround.iter().all(|b|*b)),
+            "is_surrounded" if crate::once_flag!(flag("RX_SURR"))=>boolean(self.surrounded(hi)),
             // SkillTriggerRunningStyleTemptationCount (0x35e2c70): opponents
             // (other runner; no shared non-zero team) of the style in temptation.
             "running_style_temptation_opponent_count_nige"|"running_style_temptation_opponent_count_senko"|
@@ -515,7 +553,7 @@ impl<'a> Simulator<'a> {
             },
             "temptation_count"=>h.temptation_count as f32,"blocked_front"=>boolean(h.front.is_some()),
             "is_move_lane"=>if h.move_time<1.0 {0.0} else {(h.move_dir!=0) as i32 as f32+1.0},"blocked_front_continuetime"=>h.front_time as i32 as f32,"blocked_side_continuetime"=>h.side_time as i32 as f32,
-            "near_count"=>h.near_count as f32,"straight_front_type"=>h.front_type as f32,
+            "near_count"=>self.near_count(hi) as f32,"straight_front_type"=>h.front_type as f32,
             "activate_count_all"=>h.activate_count as f32,"activate_count_heal"=>h.heal_count as f32,
             "activate_count_start"=>h.activate_phase[0] as f32,
             "activate_count_middle"=>h.activate_phase[1] as f32,
@@ -533,6 +571,7 @@ impl<'a> Simulator<'a> {
             "change_order_up_lastspurt" if crate::once_flag!(flag("RX_ORDERUP"))=>h.order_up[5] as f32,
             "change_order_up_finalcorner_after" if crate::once_flag!(flag("RX_ORDERUP"))=>h.order_up[7] as f32,
             "overtake_target_time" if crate::once_flag!(flag("RX_OTTIME"))=>h.ot_target_time,
+            "overtake_target_no_order_up_time" if !self.jp()=>h.no_order_up_time,
             // HorseRaceInfo.get_Lane (0x3439900).
             "lane_type" if crate::once_flag!(flag("RX_LANETYPE"))=>if h.lane<=0.2 {0.0} else if h.lane<=0.4 {1.0} else if h.lane<=0.6 {2.0} else {3.0},
             "is_activate_any_skill" if crate::once_flag!(flag("RX_ANYSKILL"))=>h.activate_count as f32,
@@ -541,7 +580,7 @@ impl<'a> Simulator<'a> {
             "change_order_onetime"=>(h.order as i32-h.prev_order as i32) as f32,
             // JP-only tokens (JP client triggers are Null; semantics inferred, RX_JP_TOK=0 disables).
             // JP: another detail of this skill has activated earlier in the race.
-            "is_activate_other_skill_detail" if self.jp() && crate::once_flag!(flag("RX_JP_TOK"))=>boolean(self.fired.get(&(hi,self.cur_skill)).is_some_and(|m|m & !(1u32<<self.cur_detail)!=0)),
+            "is_activate_other_skill_detail" if crate::once_flag!(flag("RX_JP_TOK"))=>boolean(self.fired.get(&(hi,self.cur_skill)).is_some_and(|m|m & !(1u32<<self.cur_detail)!=0)),
             "is_last_straight" if self.jp() && crate::once_flag!(flag("RX_JP_TOK"))=>boolean(h.straight && c.final_corner().is_some_and(|s|h.distance>=s.end)),
             "furlong" if self.jp() && crate::once_flag!(flag("RX_JP_TOK"))=>{
                 // JP replay boundaries use whole-metre rounding: 199.5 m enters furlong 1.
@@ -586,10 +625,13 @@ impl<'a> Simulator<'a> {
             // included, whose SkillManager.GetSkill(owner skill id) is set.
             // The evaluating horse's skills are detached during the pass.
             "same_skill_horse_count"=>self.horses.iter().enumerate().filter(|(i,n)|*i==hi || n.skills.iter().any(|k|k.id==self.cur_skill)).count() as f32,
+            // Catch 'Em Off Guard (202361/202362): another runner used a recovery skill (ability 9) on the tick before.
+            "is_other_character_activate_advantage_skill" if rhs==9=>if self.healed[1].iter().any(|i|*i!=hi) {9.0} else {0.0},
             _=>return None,
         })
     }
     fn skills_pass(&mut self,dt:f32,priority:i64) {
+        if priority==1 {self.healed.swap(0,1);self.healed[0].clear();}
         for hi in 0..self.horses.len() {
             if crate::once_flag!(opt("RX_GOALSKILL")) && self.horses[hi].finished {continue;}
             if priority==0 {self.horses[hi].mods.update_timed(dt);}
@@ -646,8 +688,10 @@ impl<'a> Simulator<'a> {
                     }
                     continue;
                 }
-                if skill_cd && skill.cooldown>0.0 {skill.cooldown=(skill.cooldown-dt).max(0.0);if skill.cooldown>0.0 {continue;}}
+                if skill_cd && skill.cooldown>0.0 {skill.cooldown=(skill.cooldown-dt).max(0.0);if skill.cooldown>0.0 && (self.jp() || !skill.details.iter().any(follows)) {continue;}}
+                let held=skill.cooldown>0.0;
                 for d in &mut skill.details {
+                    if held && !follows(d) {continue;}
                     if d.active && d.left>=0.0 {
                         d.left-=dt;
                         if d.left<=0.0 {
@@ -792,6 +836,14 @@ impl<'a> Simulator<'a> {
                     v.push(pool.remove(k));
                 } v
             },
+            // The runners that recovered on the tick before, target_value of them drawn.
+            23=>{
+                let mut pool:Vec<usize>=self.healed[1].iter().copied().filter(|i|*i!=hi).collect();
+                while pool.len()>tv.max(0) as usize {
+                    let k=self.random.int_max(pool.len() as i32,&||format!("target{hi}:{}:{}",detail.number,a)) as usize;
+                    pool.remove(k);
+                } pool
+            },
             13=>{let mut v=vec![hi];if let Some(i)=self.horses[hi].front {v.push(i);}v},
             14=>[self.horses[hi].inside,self.horses[hi].outside].into_iter().flatten().collect(),
             17=>self.horses.iter().enumerate().filter(|(_,h)|h.input.running_style as i64==tv).map(|(i,_)|i).collect(),
@@ -812,9 +864,8 @@ impl<'a> Simulator<'a> {
             eprintln!("{}",json!({"replay_sha":self.input.replay_sha,"t":self.time,"horse":hi,"skill":id,"ability":a,"targets":targets}));
         }
         let usage=ival(row,&format!("ability_value_usage_{suffix}"));
-        if usage>1 && !((3..=7).contains(&usage) && crate::once_flag!(flag("RX_USAGE"))) && !(matches!(usage,8|9) && crate::once_flag!(flag("RX_USAGE8"))) && !(usage==10 && crate::once_flag!(flag("RX_USAGE10"))) && !(usage==12 && crate::once_flag!(flag("RX_USAGE12"))) && !(usage==13 && crate::once_flag!(flag("RX_USAGE13"))) && !(matches!(usage,22|23) && crate::once_flag!(flag("RX_USAGE22"))) && !(matches!(usage,27|31|32|37|40) && self.jp() && crate::once_flag!(flag("RX_JP_SCEN"))) {self.unsupported.insert(format!("skill_value_usage:{usage}"));}
-        let coef=self.master.rows("skill_level_value").iter().find(|r|ival(r,"ability_type")==kind && ival(r,"level")==level as i64)
-            .map_or(1.0,|r|ival(r,"float_ability_value_coef") as f32*0.0001);
+        if usage>1 && !matches!(usage,2|14) && !((3..=7).contains(&usage) && crate::once_flag!(flag("RX_USAGE"))) && !(matches!(usage,8|9) && crate::once_flag!(flag("RX_USAGE8"))) && !(usage==10 && crate::once_flag!(flag("RX_USAGE10"))) && !(usage==12 && crate::once_flag!(flag("RX_USAGE12"))) && !(usage==13 && crate::once_flag!(flag("RX_USAGE13"))) && !(matches!(usage,22|23) && crate::once_flag!(flag("RX_USAGE22"))) && !(matches!(usage,27|31|32|37|40) && self.jp() && crate::once_flag!(flag("RX_JP_SCEN"))) {self.unsupported.insert(format!("skill_value_usage:{usage}"));}
+        let coef=self.master.level_coef(kind,level as i64).map_or(1.0,|c|c as f32*0.0001);
         match ival(row,&format!("ability_value_level_usage_{suffix}")) {1=>value=coef*value,3=>value=(1.0/coef)*value,_=>()};
         // Global MultiplySingleModeWinCount.GetMultiply (0x35cc390):
         // first strict count threshold, exhaustion returns 1. Saved HorseData
@@ -838,6 +889,19 @@ impl<'a> Simulator<'a> {
         // SkillAbilityValueMultiplyMaximumRawStatus (usage 13, ctor 0x35cc7c0): Max of
         // IRaceParameter.Raw{Speed,Guts,Pow,Stamina,Wiz}; first strict BaseStatusThreshold
         // in Skill.MaximumRawStatusCoefAscArray, exhaustion 1.
+        // MultiplySkillNum (usage 2, the Grand Masters wisdoms): 1% for every other skill of the runner. Solved from the first
+        // frame where 58 recorded finals left the unscaled replay: 7 skills 1.06, 13 1.12, 15 1.14, 16 1.15, 17 1.16, 18 1.17.
+        if usage==2 {value*=1.0+0.01*(self.horses[hi].input.skill_array.len() as f32-1.0);}
+        // MultiplyActivateSpecificTagGroupSkillCount (usage 14, Luck Runs My Way): the runner's fired skills that carry a tag of
+        // Skill.AbilityValueUsageTagGroup1Array (601-615, the passives).
+        if usage==14 {
+            let tags:Vec<i64>=self.p().arr("Skill.AbilityValueUsageTagGroup1Array").iter().filter_map(|v|v.as_i64()).collect();
+            let count=self.fired.keys().filter(|(h,_)|*h==hi).filter(|(_,id)|self.master.find("skill_data","id",*id as i64)
+                .and_then(|r|r["tag_id"].as_str().map(|s|s.split('/').any(|x|x.parse::<i64>().is_ok_and(|x|tags.contains(&x))))).unwrap_or(false)).count() as i64;
+            value*=self.p().arr("Skill.ActivateSpecificTagGroupSkillCountCoefAscArray").iter()
+                .find(|r|count<r["ActivateSpecificTagGroupSkillCountThreshold"].as_i64().unwrap())
+                .map_or(1.0,|r|f32_of(&r["Multiply"]));
+        }
         if usage==13 && crate::once_flag!(flag("RX_USAGE13")) {
             let h=&self.horses[hi].input;
             let max=[h.speed,h.guts,h.pow,h.stamina,h.wiz].into_iter().max().unwrap() as f32;
@@ -922,6 +986,7 @@ impl<'a> Simulator<'a> {
         }
         // SkillDetail.Activate (0x35cf2d0): owner's heal count +1 when a type-9 value is positive.
         if kind==9 && value>0.0 && crate::once_flag!(flag("RX_HEALCNT")) {self.horses[hi].heal_count+=1;}
+        if kind==9 && value>0.0 && !self.healed[0].contains(&hi) {self.healed[0].push(hi);}
         for &i in &targets {
             let h=&mut self.horses[i];let uid=detail.uid;
             let effect=match kind {
@@ -943,7 +1008,7 @@ impl<'a> Simulator<'a> {
                 _=>None,
             };
             if let Some((index,op,once,value))=effect {
-                if is_additional && self.input.region.as_deref()!=Some("jp") && crate::once_flag!(flag("RX_GLOBAL_ADDITIONAL_TIME")) {
+                if is_additional && !self.jp && crate::once_flag!(flag("RX_GLOBAL_ADDITIONAL_TIME")) {
                     h.mods.add_timed(index,value,op,uid,once,detail.left);
                 } else {h.mods.add(index,value,op,uid,once);}
             }
@@ -964,9 +1029,9 @@ impl<'a> Simulator<'a> {
         // (*HpDecBase*rate*ground) is a double expression rounded once.
         // 1073 races: +6 (all hp), none lost or earlier. RX_HP_DEC_LOCAL=0 reverts.
         let hpv=crate::env::var("RX_HPV").ok().and_then(|x|x.parse::<i32>().ok())
-            .unwrap_or(if self.input.region.as_deref()!=Some("jp") && crate::once_flag!(flag("RX_HP_DEC_LOCAL")) {3} else {0});
+            .unwrap_or(if !self.jp && crate::once_flag!(flag("RX_HP_DEC_LOCAL")) {3} else {0});
         let mut v=if hpv>0 {
-            let x=math::pow(speed-base+p.fc(crate::path!("Hp.SpeedGapParam1")),2.0);let (pp,dd,g)=(p.fc(crate::path!("Hp.SpeedGapParam1Pow")),p.fc(crate::path!("Hp.HpDecBase")),self.ground_multi());
+            let x=math::square(speed-base+p.fc(crate::path!("Hp.SpeedGapParam1")));let (pp,dd,g)=(p.fc(crate::path!("Hp.SpeedGapParam1Pow")),p.fc(crate::path!("Hp.HpDecBase")),self.ground_multi());
             let (xd,pd,ddd,rd,gd)=(x as f64,pp as f64,dd as f64,rate as f64,g as f64);
             match hpv {
                 1=>((x/pp*dd) as f64*rd*gd) as f32,
@@ -985,13 +1050,13 @@ impl<'a> Simulator<'a> {
             }
         } else if crate::once_flag!(opt("RX_HPV2")) || crate::once_flag!(opt("RX_HPV2P")) && h.phase>=2 || crate::once_flag!(opt("RX_HPV2Q")) && h.phase<2 {let x=math::pow(speed-base+p.fc(crate::path!("Hp.SpeedGapParam1")),2.0);
             (x as f64/p.fc(crate::path!("Hp.SpeedGapParam1Pow")) as f64*p.fc(crate::path!("Hp.HpDecBase")) as f64*rate as f64*self.ground_multi() as f64) as f32}
-            else {math::pow(speed-base+p.fc(crate::path!("Hp.SpeedGapParam1")),2.0)/p.fc(crate::path!("Hp.SpeedGapParam1Pow"))*
+            else {math::square(speed-base+p.fc(crate::path!("Hp.SpeedGapParam1")))/p.fc(crate::path!("Hp.SpeedGapParam1Pow"))*
             p.fc(crate::path!("Hp.HpDecBase"))*rate*self.ground_multi()};
         if h.phase>=2 {
             // Global: the guts factor is a float local evaluated in double (coef/sqrt+1 rounded
             // once; sqrt keeps its float argument and result), then float * drain.
             // 657 races: +4, none lost or earlier. RX_HP_GUTS_LOCAL=0 reverts.
-            if self.input.region.as_deref()!=Some("jp") && crate::once_flag!(flag("RX_HP_GUTS_LOCAL")) {v*=(p.fc(crate::path!("Hp.HpGutsCoef")) as f64/(h.stat(3)*p.fc(crate::path!("Hp.HpGutsCoefSqrt"))).sqrt() as f64+1.0) as f32;}
+            if !self.jp && crate::once_flag!(flag("RX_HP_GUTS_LOCAL")) {v*=(p.fc(crate::path!("Hp.HpGutsCoef")) as f64/(h.stat(3)*p.fc(crate::path!("Hp.HpGutsCoefSqrt"))).sqrt() as f64+1.0) as f32;}
             else if crate::once_flag!(opt("RX_HPG3")) {v*=(p.fc(crate::path!("Hp.HpGutsCoef")) as f64/((h.stat(3)*p.fc(crate::path!("Hp.HpGutsCoefSqrt"))) as f64).sqrt()+1.0) as f32;}
             else if crate::once_flag!(opt("RX_HPGUTS_D")) {v=(v as f64*(p.fc(crate::path!("Hp.HpGutsCoef")) as f64/(h.stat(3)*p.fc(crate::path!("Hp.HpGutsCoefSqrt"))).sqrt() as f64+1.0)) as f32;}
             else {v*=p.fc(crate::path!("Hp.HpGutsCoef"))/(h.stat(3)*p.fc(crate::path!("Hp.HpGutsCoefSqrt"))).sqrt()+1.0;}
@@ -1069,70 +1134,52 @@ impl<'a> Simulator<'a> {
             if !h.spurt_calculated || h.spurt_start<0.0 {h.spurt_start=start;}
         } h.spurt_calculated=true;
     }
-    fn around(&mut self,hi:usize,dt:f32,at:&[(f32,f32,f32)]) {
-        let p=self.p();let mut around=std::mem::take(&mut self.horses[hi].around);let mut visible=std::mem::take(&mut self.horses[hi].visible);around.clear();visible.clear();
-        let h=&self.horses[hi];let mut front=None;let mut inside=None;let mut outside=None;let mut nearest=f32::MAX;let mut near=0;
-        let mut near_front=false;let mut near_behind=false;
-        // HorseRaceAIBase.UpdateAroundHorsesParam (Global 0x342ff40).
-        let side_gap=p.fc(crate::path!("Block.SideBlockDistanceGap"));let zero_fix=crate::once_flag!(flag("RX_SIDE0"));
-        
+    /// Runners from `back` behind `hi` to `ahead` of it when the tick began, nearest first on each side
+    /// (`order` is still last tick's, by those same distances).
+    fn within(&self,hi:usize,back:f32,ahead:f32)->impl Iterator<Item=usize>+'_ {
+        let (rank,d)=(self.horses[hi].order,self.at[hi].0);
+        self.order[..rank].iter().rev().take_while(move |i|self.at[**i].0-d<=ahead)
+            .chain(self.order[rank+1..].iter().take_while(move |i|self.at[**i].0-d>= -back)).copied()
+    }
+    /// HorseRaceAIBase.UpdateAroundHorsesParam (Global 0x342ff40).
+    fn around(&mut self,hi:usize) {
+        let p=self.p();let mut visible=std::mem::take(&mut self.horses[hi].visible);visible.clear();
+        let h=&self.horses[hi];let mut front=None;let mut inside=None;let mut outside=None;let mut nearest=f32::MAX;
         let mut in_space=h.lane;let mut out_space=h.lane_max-h.lane;
         let vis=h.mods.apply(19,p.fc(crate::path!("visibleDistance"))).max(0.0);
-        let c_near_distancethreshold=p.fc(crate::path!("Near.DistanceThreshold"));
-        let c_near_lanedistancethreshold=p.fc(crate::path!("Near.LaneDistanceThreshold"));
-        let c_block_frontblockdistancegap=p.fc(crate::path!("Block.FrontBlockDistanceGap"));
-        let c_block_frontblocklanegap=p.fc(crate::path!("Block.FrontBlockLaneGap"));
-        let c_block_sideblocklanegap=p.fc(crate::path!("Block.SideBlockLaneGap"));
-        let c_skill_infronthorsenearlanedistance=p.fc(crate::path!("Skill.InfrontHorseNearLaneDistance"));
-        let c_skill_infronthorseneardistance=p.fc(crate::path!("Skill.InfrontHorseNearDistance"));
-        let c_skill_behindhorsenearlanedistance=p.fc(crate::path!("Skill.BehindHorseNearLaneDistance"));
-        let c_skill_behindhorseneardistance=p.fc(crate::path!("Skill.BehindHorseNearDistance"));
-        let (h_distance,h_lane,h_speed)=at[hi];
-        for (i,&(n_distance,n_lane,n_speed)) in at.iter().enumerate() {
-            if i==hi {continue;}
-            let gap=n_distance-h_distance;let lane=n_lane-h_lane;let abs=lane.abs();
-            let back=gap< -side_gap;
-            around.push(Around{i,gap,gap_abs:gap.abs(),lane,lane_abs:abs,speed_gap:h_speed-n_speed,back});
-            if gap.abs()<=c_near_distancethreshold && abs<=c_near_lanedistancethreshold {near+=1;}
-            if gap>0.0 && gap<c_block_frontblockdistancegap && abs<=(1.0-gap/c_block_frontblockdistancegap*0.6)*c_block_frontblocklanegap && gap<nearest {
+        let side_gap=p.fc(crate::path!("Block.SideBlockDistanceGap"));let side_lane=p.fc(crate::path!("Block.SideBlockLaneGap"));
+        let front_gap=p.fc(crate::path!("Block.FrontBlockDistanceGap"));let front_lane=p.fc(crate::path!("Block.FrontBlockLaneGap"));
+        // The client scans in gate order: of equals, the first is in front and the last is at the side.
+        for i in self.within(hi,side_gap,vis.max(side_gap).max(front_gap)) {
+            let (gap,lane)=(self.at[i].0-self.at[hi].0,self.at[i].1-self.at[hi].1);let abs=lane.abs();
+            if gap>0.0 && gap<front_gap && abs<=(1.0-gap/front_gap*0.6)*front_lane && (gap<nearest || gap==nearest && Some(i)<front) {
                 nearest=gap;front=Some(i);
             }
-            // _CheckSideBlock (0x34305e0): a runner at exactly laneGap 0 is no side block.
-            if gap.abs()<side_gap && abs<c_block_sideblocklanegap && (!zero_fix || lane!=0.0) {
-                if lane<0.0 {inside=Some(i);} else {outside=Some(i);}
-            }
-            if !back {
-                if gap.abs()<side_gap {
-                    if lane<0.0 {if abs<in_space {in_space=abs;}} else if lane>0.0 && abs<out_space {out_space=abs;}
+            if gap.abs()<side_gap {
+                // _CheckSideBlock (0x34305e0): a runner at exactly laneGap 0 is no side block.
+                if abs<side_lane && (!crate::once_flag!(flag("RX_SIDE0")) || lane!=0.0) {
+                    if lane<0.0 {inside=inside.max(Some(i));} else {outside=outside.max(Some(i));}
                 }
-                // HorseVisibleCalculator.CheckVisible (0x3445100).
-                if vis>0.0 && gap>=0.0 && gap<=vis &&
-                    abs<=((gap/vis)*f32::from_bits(0x3f238e39)+f32::from_bits(0x3de38e39))*0.5 {visible.push(i);}
+                if lane<0.0 {if abs<in_space {in_space=abs;}} else if lane>0.0 && abs<out_space {out_space=abs;}
             }
-            if abs<=c_skill_infronthorsenearlanedistance && gap>0.0 && gap<=c_skill_infronthorseneardistance {near_front=true;}
-            if abs<=c_skill_behindhorsenearlanedistance && gap<0.0 && -gap<=c_skill_behindhorseneardistance {near_behind=true;}
+            // HorseVisibleCalculator.CheckVisible (0x3445100).
+            if vis>0.0 && gap>=0.0 && gap<=vis &&
+                abs<=((gap/vis)*f32::from_bits(0x3f238e39)+f32::from_bits(0x3de38e39))*0.5 {visible.push(i);}
         }
-        let h=&mut self.horses[hi];h.front=front;h.inside=inside;h.outside=outside;h.near_count=near;
-        // HorseRaceAISimulate.UpdateSurrounded (0x3432cc0): flags 1 and 3 reset
-        // each update; flag 2 (runner ahead) is never cleared by the client.
-        let sp=self.p();
-        let (g1,l1,g2,l2)=(sp.fc(crate::path!("Surrounded.DistanceGapAbs1")),sp.fc(crate::path!("Surrounded.LaneGap1")),sp.fc(crate::path!("Surrounded.DistanceGap2")),sp.fc(crate::path!("Surrounded.LaneGapAbs2")));
-        let h=&mut self.horses[hi];
-        h.surround[0]=false;h.surround[2]=false;if !crate::once_flag!(opt("RX_SURR2KEEP")) {h.surround[1]=false;}
-        for a in &around {
-            if !h.surround[0] && a.gap_abs<=g1 && 0.0<=a.lane && a.lane<=l1 {h.surround[0]=true;}
-            if !h.surround[1] && a.gap>0.0 && a.gap<=g2 && a.lane_abs<=l2 {h.surround[1]=true;}
-            if !h.surround[2] && a.gap<0.0 && -g2<=a.gap && a.lane_abs<=l2 {h.surround[2]=true;}
-        }
-        h.around=around;h.visible=visible;h.in_space=in_space;h.out_space=out_space;
-        if !crate::once_flag!(flag("RX_BLOCKT")) {
-            h.front_time=if front.is_some() {h.front_time+dt} else {0.0};
-            h.side_time=if inside.is_some() || outside.is_some() {h.side_time+dt} else {0.0};
-        }
-        if !crate::once_flag!(flag("RX_NEAR")) {
-            h.near_front_time=if near_front {h.near_front_time+dt} else {0.0};
-            h.near_behind_time=if near_behind {h.near_behind_time+dt} else {0.0};
-        }
+        visible.sort_unstable();
+        let h=&mut self.horses[hi];h.front=front;h.inside=inside;h.outside=outside;h.visible=visible;h.in_space=in_space;h.out_space=out_space;
+    }
+    /// HorseRaceAISimulate.UpdateSurrounded (0x3432cc0): someone level outside, ahead and behind.
+    fn surrounded(&self,hi:usize)->bool {
+        let p=self.p();
+        let (g1,l1,g2,l2)=(p.fc(crate::path!("Surrounded.DistanceGapAbs1")),p.fc(crate::path!("Surrounded.LaneGap1")),p.fc(crate::path!("Surrounded.DistanceGap2")),p.fc(crate::path!("Surrounded.LaneGapAbs2")));
+        let any=|test:&dyn Fn(Around)->bool|(0..self.at.len()).filter_map(|o|around_of(&self.at,hi,o)).any(test);
+        any(&|a|a.gap.abs()<=g1 && 0.0<=a.lane && a.lane<=l1) && any(&|a|a.gap>0.0 && a.gap<=g2 && a.lane_abs<=l2)
+            && any(&|a|a.gap<0.0 && -g2<=a.gap && a.lane_abs<=l2)
+    }
+    fn near_count(&self,hi:usize)->usize {
+        let p=self.p();let (d,l)=(p.fc(crate::path!("Near.DistanceThreshold")),p.fc(crate::path!("Near.LaneDistanceThreshold")));
+        (0..self.at.len()).filter_map(|o|around_of(&self.at,hi,o)).filter(|a|a.gap.abs()<=d && a.lane_abs<=l).count()
     }
     /// HorseRaceInfoSimulate.PostUpdate (0x343e430) / UpdateBehindHorseNearTime
     /// (0x343efc0): only the order-adjacent runner counts; an order change resets.
@@ -1161,15 +1208,20 @@ impl<'a> Simulator<'a> {
             return;
         }
         let runners=(0..self.horses.len()).map(|i|self.compete_runner(i,false)).collect::<Vec<_>>();
-        let params=crate::compete::Params{
+        let mut params=crate::compete::Params{
             fight_exit_inclusive: !self.jp() && crate::once_flag!(flag("RX_CF_EXIT_INCLUSIVE")),
             fight_select_before_history: !self.jp() && crate::once_flag!(flag("RX_CF_TARGET_HISTORY")),
             top_cohort:!self.jp() && crate::once_flag!(flag("RX_CT_COHORT")),top_end_exit:!self.jp() && crate::once_flag!(flag("RX_CT_END_EXIT")),top_requires_lead:crate::env::var("RX_CTLEAD").ok().and_then(|v|v.parse().ok()).unwrap_or(1),..Default::default()};
+        // Nothing to look at while no runner is on the final straight and nobody is, or was, close there.
+        let duels=runners.iter().any(|r|r.final_straight) || self.compete.modes.iter().any(|m|m.fight) || !self.compete.near.is_empty();
+        let stale_duels=duels && crate::once_flag!(flag("RX_CFSTALE"));
+        params.fight_entry=!stale_duels;
         let (mut next,mut changes)=crate::compete::step(&self.compete,&runners,self.course.distance,dt,&params);
         // CompeteFight reads the start-of-tick snapshot (positions/speed before this
         // tick's movement); CompeteTop keeps current values. RX_CFSTALE=0 reverts.
-        if crate::once_flag!(flag("RX_CFSTALE")) {
+        if stale_duels {
             let stale=(0..self.horses.len()).map(|i|self.compete_runner(i,true)).collect::<Vec<_>>();
+            params.fight_entry=true;
             let (fs,_)=crate::compete::step(&self.compete,&stale,self.course.distance,dt,&params);
             changes.retain(|c|!matches!(c,crate::compete::Change::FightEnter(_)|crate::compete::Change::FightExit(_)));
             // Entry uses the snapshot; exit (hp / 5 m separation) keeps current values (RX_CFEXIT=1 makes exit stale too).
@@ -1330,7 +1382,7 @@ impl<'a> Simulator<'a> {
     /// HorseOvertakeTargetCalculator.CheckOvertakeTarget (Global 0x342d9a0).
     fn ot_check(&self,hi:usize,o:usize)->bool {
         let h=&self.horses[hi];
-        let Some(a)=around_of(&h.around,hi,o).copied() else {return false};
+        let Some(a)=around_of(&self.at,hi,o) else {return false};
         if a.gap< -1.0 {return false;}
         let other=&self.horses[o];
         // GetTargetSpeedWithSkill (0x34387f0) applies modifier 5 to the cached AI target; Global 209 -> 256, 75 later / 0 earlier.
@@ -1343,8 +1395,8 @@ impl<'a> Simulator<'a> {
     /// HorseRaceAIBase.UpdateOverTake (0x34311b0) + CollectOvertakeTarget (0x342d670).
     fn update_overtake(&mut self,hi:usize,dt:f32) {
         let mut list=std::mem::take(&mut self.horses[hi].overtake);
-        for k in 0..self.horses[hi].visible.len() {let v=self.horses[hi].visible[k];if self.ot_check(hi,v) && !list.contains(&v) {list.push(v);}}
         list.retain(|&o|self.ot_check(hi,o));
+        for &v in &self.horses[hi].visible {if !list.contains(&v) && self.ot_check(hi,v) {list.push(v);}}
         // GetBlockHorse is appended unconditionally after RemoveAll.
         if let Some(f)=self.horses[hi].front {if !list.contains(&f) {list.push(f);}}
         let cool=self.p().fc(crate::path!("overTakeCoolDownTime"));let h=&mut self.horses[hi];
@@ -1366,10 +1418,12 @@ impl<'a> Simulator<'a> {
         let range=f32::from_bits(0x3de38e39);
         loop {
             let mut best=self.horses[x].lane;let mut next=None;
-            for a in &self.horses[x].around {
-                if a.gap>=0.0 && a.gap<=3.0 && (if inward {a.lane<0.0} else {a.lane>0.0}) && a.lane_abs<range {
-                    let l=self.horses[a.i].lane;
-                    if if inward {l<best} else {best<l} {best=l;next=Some(a.i);}
+            let from=self.at[x];
+            for i in self.within(x,0.0,3.0) {
+                let lane=self.at[i].1-from.1;
+                if (if inward {lane<0.0} else {lane>0.0}) && lane.abs()<range {
+                    let l=self.horses[i].lane;
+                    if (if inward {l<best} else {best<l}) || l==best && next>Some(i) {best=l;next=Some(i);}
                 }
             }
             match next {Some(n)=>x=n,None=>return x}
@@ -1383,27 +1437,26 @@ impl<'a> Simulator<'a> {
     fn ot_search(&self,hi:usize,fixed:f32)->f32 {
         let p=self.p();let h=&self.horses[hi];
         let c1=f32::from_bits(0x3d638e3a);let c2=f32::from_bits(0x3d638e39);let w=f32::from_bits(0x3d360b62);
-        let mut cands=vec![];let mut min_dist=f32::MAX;
-        for &t in &h.overtake {
-            let td=self.horses[t].distance;if td<min_dist {min_dist=td;}
-            let a=self.ot_chain(t,true);let b=self.ot_chain(t,false);
-            let inl=self.horses[a].lane-c1;let outl=self.horses[b].lane+c1;
-            if 0.0<=inl && !self.ot_exist(hi,h.distance,self.horses[a].distance+0.5,inl-w,inl+w) {cands.push(inl);}
-            if outl<=h.lane_max && !self.ot_exist(hi,h.distance,self.horses[b].distance+0.5,outl-w,outl+w) {cands.push(outl);}
-        }
-        if h.phase<2 && self.enable_in(hi) && h.lane>c2 {
-            if !self.ot_exist(hi,h.distance,min_dist+3.0,(h.lane-w)-c2,(h.lane+w)-c2) {cands.push(h.lane-c2);}
-        } else if !self.ot_exist(hi,h.distance,min_dist+3.0,h.lane-w,h.lane+w) {cands.push(h.lane);}
         let (m_in,m_out)=(h.mods.apply(16,0.0)!=0.0,h.mods.apply(17,0.0)!=0.0);
-        let mut chosen=h.lane;let mut best=f32::MAX;
-        for c in cands {
+        let mut chosen=h.lane;let mut best=f32::MAX;let mut min_dist=f32::MAX;
+        let mut consider=|c:f32| {
             let d=h.lane-c;
             let phase=if h.phase==0 {if d>0.0 {100.0} else {1.0}} else if h.phase<2 {1.0}
                 else if d>0.0 {p.fc(crate::path!("overTakeOutLaneCoefEnd"))} else {p.fc(crate::path!("overTakeInLaneCoefEnd"))};
             let skill=if m_in!=m_out && ((m_in && d>0.0) || (m_out && d<0.0)) {1.5} else {1.0};
             let cost=(phase*d*skill).abs();
             if cost<best && self.ot_enable(hi,c) {best=cost;chosen=c;}
+        };
+        for &t in &h.overtake {
+            let td=self.horses[t].distance;if td<min_dist {min_dist=td;}
+            let a=self.ot_chain(t,true);let b=self.ot_chain(t,false);
+            let inl=self.horses[a].lane-c1;let outl=self.horses[b].lane+c1;
+            if 0.0<=inl && !self.ot_exist(hi,h.distance,self.horses[a].distance+0.5,inl-w,inl+w) {consider(inl);}
+            if outl<=h.lane_max && !self.ot_exist(hi,h.distance,self.horses[b].distance+0.5,outl-w,outl+w) {consider(outl);}
         }
+        if h.phase<2 && self.enable_in(hi) && h.lane>c2 {
+            if !self.ot_exist(hi,h.distance,min_dist+3.0,(h.lane-w)-c2,(h.lane+w)-c2) {consider(h.lane-c2);}
+        } else if !self.ot_exist(hi,h.distance,min_dist+3.0,h.lane-w,h.lane+w) {consider(h.lane);}
         if let Some(extra)=h.extra_lane {
             if chosen<h.lane || extra<=chosen || !self.ot_enable(hi,extra) {chosen} else {extra}
         } else if !math::approximately(fixed,0.0) {
@@ -1461,7 +1514,7 @@ impl<'a> Simulator<'a> {
                     if let Some(lane)=inside_lane {
                         let gap=p.fc(crate::path!("Block.SideBlockLaneGap"));
                         // Client tests the in-blocker's tick-start laneGapAbs < gap - 1/72.
-                        let snap=h.inside.and_then(|i|around_of(&h.around,hi,i)).map_or((lane-h.lane).abs(),|a|a.lane_abs);
+                        let snap=h.inside.and_then(|i|around_of(&self.at,hi,i)).map_or((lane-h.lane).abs(),|a|a.lane_abs);
                         let room=if fix {snap<gap-f32::from_bits(0x3c638e39)} else {(lane-h.lane).abs()>gap-0.013888888992369175};
                         if room {
                             h.target_lane=(lane+gap).min(h.lane+0.05);
@@ -1541,7 +1594,7 @@ impl<'a> Simulator<'a> {
             // float32 result; sqrt retains its float32 argument and result.
             // JP UpdateMinSpeed (0x3c2d180) uses sqrtss, mulss and addss.
             // Global's replay-supported double expression remains regional.
-            let v=if self.input.region.as_deref()==Some("jp") && crate::once_flag!(flag("RX_JP_MIN_FLOAT")) {
+            let v=if self.jp && crate::once_flag!(flag("RX_JP_MIN_FLOAT")) {
                 default_min+(h.stat(3)*p.fc(crate::path!("Speed.MinSpeedGutsCoefSqrt"))).sqrt()*p.fc(crate::path!("Speed.MinSpeedGutsCoef"))
             } else {(default_min as f64+(h.stat(3)*p.fc(crate::path!("Speed.MinSpeedGutsCoefSqrt"))).sqrt() as f64*
                 p.fc(crate::path!("Speed.MinSpeedGutsCoef")) as f64) as f32};
@@ -1563,7 +1616,7 @@ impl<'a> Simulator<'a> {
                 let max=match self.horses[hi].front.filter(|_|crate::once_flag!(opt("RX_GOALBLOCK"))) {
                     Some(i)=>{
                         let (h,front)=(&self.horses[hi],&self.horses[i]);let p=self.p();
-                        let g=around_of(&h.around,hi,i).map_or(front.distance-h.distance,|a|a.gap);
+                        let g=around_of(&self.at,hi,i).map_or(front.distance-h.distance,|a|a.gap);
                         let t=(g/p.fc(crate::path!("Block.FrontBlockDistanceGap"))).clamp(0.0,1.0);
                         let (mx,mn)=(p.fc(crate::path!("Block.FrontBlockMaxSpeedRateMax")),p.fc(crate::path!("Block.FrontBlockMaxSpeedRateMin")));
                         (front.speed*((mx-mn)*t+mn)).max(h.min_speed)
@@ -1605,14 +1658,12 @@ impl<'a> Simulator<'a> {
             h.finished || h.keep.idle(&Tree(keep),distance,24,h.distance,tempted,dt)
         };
         if !keep_idle {
+            if self.pack.is_empty() {self.pack.extend(self.horses.iter().map(Horse::pack_entry));}
             // wiz and speed_skill are read from the owner's entry only.
-            let runners=self.horses.iter().enumerate().map(|(i,h)|crate::position_keep::Runner {
-                distance:h.distance,order:h.order,style:h.input.running_style,ex:h.ex(),phase:h.phase,
-                wiz:if i==hi {h.stat(4)} else {0.0},temptation:if h.tempted() && h.temptation_mode==0 {3} else {h.temptation_mode},
-                speed_skill:i==hi && (h.mods.apply(6,0.0)>0.0 || h.mods.apply(5,0.0)>0.0),
-            }).collect::<Vec<_>>();
+            let h=&self.horses[hi];let own=&mut self.pack[hi];
+            own.wiz=h.stat(4);own.speed_skill=h.mods.apply(6,0.0)>0.0 || h.mods.apply(5,0.0)>0.0;
             self.horses[hi].keep.update(&Tree(self.k.keep),self.course.distance as i32,24,
-                &runners,hi,self.pacemaker,&mut self.random,dt,!(crate::once_flag!(opt("RX_PMFIRST")) && !self.pm_ready));
+                &self.pack,hi,self.pacemaker,&mut self.random,dt,!(crate::once_flag!(opt("RX_PMFIRST")) && !self.pm_ready));
         }
         if crate::once_flag!(flag("RX_CP")) && !self.horses[hi].finished && !self.horses[hi].cp.released {
             // Inferred accumulation (284 verified durations; see RACE_GLOBAL_SOURCE_SEARCH.md):
@@ -1827,7 +1878,7 @@ impl<'a> Simulator<'a> {
                 // RaceUtil.CalcMaxSpeedBlock (0x362c5e0): the AroundHorse snapshot
                 // gap (PreUpdate), Clamp01(gap/blockGap); D5B evaluates the rate
                 // expression in double, D5C in float.
-                let g=around_of(&h.around,hi,i).map_or(front.distance-h.distance,|a|a.gap);
+                let g=around_of(&self.at,hi,i).map_or(front.distance-h.distance,|a|a.gap);
                 let t=(g/p.fc(crate::path!("Block.FrontBlockDistanceGap"))).clamp(0.0,1.0);
                 let (mx,mn)=(p.fc(crate::path!("Block.FrontBlockMaxSpeedRateMax")),p.fc(crate::path!("Block.FrontBlockMaxSpeedRateMin")));
                 // Global: the rate is a float local evaluated in double ((max-min)*t+min rounded
@@ -1895,7 +1946,7 @@ impl<'a> Simulator<'a> {
             // that path differs by one ULP in 430 corpus opening samples.
             // JP server: single precision movement*(|delay|/dt) (1530 races later, 0 earlier
             // vs the Global double path). RX_JP_GATE=0/2 keep the alternatives as probes.
-            movement=match if self.input.region.as_deref()==Some("jp") {crate::env::var("RX_JP_GATE").ok().and_then(|v|v.parse::<i32>().ok()).unwrap_or(1)} else {0} {
+            movement=match if self.jp {crate::env::var("RX_JP_GATE").ok().and_then(|v|v.parse::<i32>().ok()).unwrap_or(1)} else {0} {
                 1=>movement*(h.delay.abs()/dt),
                 2=>movement*h.delay.abs()/dt,
                 _=>crate::math::gate_movement(movement,h.delay,dt),
@@ -1935,8 +1986,7 @@ impl<'a> Simulator<'a> {
         let cap=movement*self.geometry.distance_to_world;
         h.dbg[6]=movement;h.dbg[7]=h.position[0];h.dbg[8]=h.position[1];h.dbg[9]=h.position[2];h.dbg[10]=position[0];h.dbg[11]=position[1];h.dbg[12]=position[2];h.dbg[13]=self.geometry.distance_to_world;h.dbg[14]=h.distance;h.dbg[15]=h.lane;
         // Diagnostic: RX_FLIPCAP="runner,time" inverts the cap decision on that one tick.
-        static FLIP:std::sync::OnceLock<Option<(usize,f32)>>=std::sync::OnceLock::new();
-        let flip=FLIP.get_or_init(|| crate::env::var("RX_FLIPCAP").ok().and_then(|v|{let (a,b)=v.split_once(',')?;Some((a.parse().ok()?,b.parse().ok()?))}))
+        let flip=crate::env::var("RX_FLIPCAP").ok().and_then(|v|{let (a,b)=v.split_once(',')?;Some((a.parse::<usize>().ok()?,b.parse::<f32>().ok()?))})
             .is_some_and(|(fh,ft)|fh==hi && (self.time-ft).abs()<0.005);
         if crate::env::var("RX_WVLOG").ok().and_then(|v|v.parse::<usize>().ok())==Some(hi) {let v=self.geometry.world_variants(h.distance,h.lane);
             let bits:Vec<String>=v.iter().map(|p|format!("{:+}/{:+}",p[0].to_bits() as i64-v[0][0].to_bits() as i64,p[2].to_bits() as i64-v[0][2].to_bits() as i64)).collect();eprintln!("WV {:.4} x={:e} z={:e} {}",self.time,v[0][0],v[0][2],bits.join(" "));}
@@ -1971,10 +2021,9 @@ impl<'a> Simulator<'a> {
     }
     fn course_events(&mut self) {
         let jp=self.jp();
-        for (ei,e) in self.course.events.iter().enumerate() {
-            for h in &mut self.horses {
-                if ei as i32<=h.called_event || h.distance<e.distance {continue;}
-                h.called_event=ei as i32;
+        for h in &mut self.horses {
+            while let Some(e)=self.course.events.get((h.called_event+1) as usize).filter(|e|h.distance>=e.distance) {
+                h.called_event+=1;
                 match (e.kind,e.values.as_slice()) {
                     (0,[number,..])=>{
                         h.corner=*number;h.straight=false;
@@ -2007,9 +2056,9 @@ impl<'a> Simulator<'a> {
     }
     fn tick(&mut self,dt:f32) {
         // Nothing moves during the neighbour scan: read positions from one compact table.
-        let at=self.horses.iter().map(|h|(h.distance,h.lane,h.speed)).collect::<Vec<_>>();
+        let mut at=std::mem::take(&mut self.at);at.clear();at.extend(self.horses.iter().map(|h|(h.distance,h.lane,h.speed)));self.at=at;
         for hi in 0..self.horses.len() {
-            self.around(hi,dt,&at);let h=&mut self.horses[hi];if !crate::once_flag!(flag("RX_PO")) {h.prev_order=h.order;}
+            self.around(hi);let h=&mut self.horses[hi];if !crate::once_flag!(flag("RX_PO")) {h.prev_order=h.order;}
             if h.finished {h.after_goal+=dt;}
             if h.distance>h.corner_end {h.corner=0;}
         }
@@ -2144,11 +2193,15 @@ impl<'a> Simulator<'a> {
             }
         }
         self.skills_pass(dt,1);self.skills_pass(dt,0);
+        self.pack.clear();
         for hi in 0..self.horses.len() {
             self.update_horse(hi,dt);
+            if !self.pack.is_empty() {self.pack[hi]=self.horses[hi].pack_entry();}
+            // overtake_target_no_order_up_time (Certain Victory): seconds with someone to overtake and no place gained.
+            let h=&mut self.horses[hi];h.no_order_up_time=if h.overtake.is_empty() || h.order<h.prev_order {0.0} else {h.no_order_up_time+dt};
             // HorseRaceInfoSimulate.UpdateOvertakeTargetTime (0x343e960), inside the runner's
             // Update: += dt if the first runner (index order) behind that lists self; else 0.
-            if dt>0.0 && crate::once_flag!(flag("RX_OTTIME")) {
+            if dt>0.0 && self.read.overtake_time && crate::once_flag!(flag("RX_OTTIME")) {
                 let o=self.horses[hi].order;
                 let hit=self.horses.iter().any(|n|o<n.order && n.overtake.contains(&hi));
                 let h=&mut self.horses[hi];h.ot_target_time=if hit {h.ot_target_time+dt} else {0.0};
@@ -2169,25 +2222,30 @@ impl<'a> Simulator<'a> {
             h.front_time=if h.front.is_some() {h.front_time+dt} else {0.0};
             h.side_time=if h.inside.is_some() || h.outside.is_some() {h.side_time+dt} else {0.0};
         }}
-        let mut overlap=(0..self.horses.len()).collect::<Vec<_>>();
-        netsort::sort(&mut overlap,&|a,b|(self.horses[*a].lane as i32-self.horses[*b].lane as i32)*10000);
-        for pair in overlap.windows(2) {
+        // Nearly always all keys are equal, and that sort always gives the same arrangement.
+        let level=self.horses.iter().all(|h|h.lane as i32==self.horses[0].lane as i32);
+        if !(level && self.level) {
+            let mut overlap=std::mem::take(&mut self.overlap);overlap.clear();overlap.extend(0..self.horses.len());
+            netsort::sort(&mut overlap,&|a,b|(self.horses[*a].lane as i32-self.horses[*b].lane as i32)*10000);
+            self.overlap=overlap;self.level=level;
+        }
+        for pair in self.overlap.windows(2) {
             let a=pair[0];let b=pair[1];
             if (self.horses[b].distance-self.horses[a].distance).abs()<0.4 && (self.horses[b].lane-self.horses[a].lane).abs()<1.0/45.0 {
                 self.horses[b].lane=self.horses[a].lane+1.0/45.0;self.horses[b].force_lane=true;
             }
         }
-        let mut order=(0..self.horses.len()).collect::<Vec<_>>();
+        let mut order=std::mem::take(&mut self.order);
         order.sort_by(|a,b|self.horses[*b].distance.total_cmp(&self.horses[*a].distance).then(a.cmp(b)));
         // RaceHorseManagerSimulate.UpdateHorse: UpdateOverlap -> CompeteTop/Fight (server).
         if dt>0.0 && crate::once_flag!(opt("RX_COMPETE")) {self.compete_step(dt);}
-        if dt>0.0 && crate::once_flag!(flag("RX_NEAR")) && crate::once_flag!(opt("RX_NEARPRE")) {self.near_times(dt);}
+        if dt>0.0 && self.read.near_time && crate::once_flag!(opt("RX_NEARPRE")) {self.near_times(dt);}
         // HorseOrderCalculator.UpdateHorseOrder (0x342c2d0): PrevOrder = old CurOrder.
         let po=crate::once_flag!(flag("RX_PO"));
         for (i,hi) in order.iter().copied().enumerate() {let h=&mut self.horses[hi];if po {h.prev_order=h.order;}h.order=i;}
         // RaceHorseManagerBase.CalcHorseOrder (0x3447440) -> UpdateOrderChangeCount per runner:
         // HorseOrderChangeCounterBase.Update (0x342cb00) + Up.CheckChange (0x342d190).
-        if crate::once_flag!(flag("RX_ORDERUP")) {
+        if self.read.order_up && crate::once_flag!(flag("RX_ORDERUP")) {
             let cool=self.p().fc(crate::path!("overTakeCountCoolDownTime"));
             for hi in 0..self.horses.len() {
                 let h=&self.horses[hi];if h.finished {continue;}
@@ -2206,13 +2264,15 @@ impl<'a> Simulator<'a> {
                 if h.final_corner {h.order_up[7]+=1;}
             }
         }
-        let unfinished=self.horses.iter().filter(|h|!h.finished).map(|h|h.distance).collect::<Vec<_>>();
-        if let (Some(max),Some(min))=(unfinished.iter().copied().reduce(f32::max),unfinished.iter().copied().reduce(f32::min)) {
-            self.distance_diff_max=self.distance_diff_max.max(max-min);
+        // `order` is by distance: the first and last runner still racing span the field.
+        let racing=|i:&&usize|!self.horses[**i].finished;
+        if let (Some(first),Some(last))=(order.iter().find(racing),order.iter().rev().find(racing)) {
+            self.distance_diff_max=self.distance_diff_max.max(self.horses[*first].distance-self.horses[*last].distance);
         }
+        self.order=order;
         // HorseRaceInfoSimulate.UpdateOrder{In,Out}Continue (0x343e070/0x343e250): from 5 s,
         // flag i (rate (i+1)*10) clears for good once CurOrder+1 > / < (int)(rate/100*N+0.5).
-        if dt>0.0 && self.time>=5.0 && crate::once_flag!(flag("RX_ORDCONT")) {
+        if dt>0.0 && self.time>=5.0 && self.read.order_continue && crate::once_flag!(flag("RX_ORDCONT")) {
             let n=self.horses.len() as f32;
             for h in &mut self.horses {
                 for i in 0..9 {
@@ -2222,7 +2282,7 @@ impl<'a> Simulator<'a> {
                 }
             }
         }
-        if dt>0.0 && crate::once_flag!(flag("RX_NEAR")) && !crate::once_flag!(opt("RX_NEARPRE")) {self.near_times(dt);}
+        if dt>0.0 && self.read.near_time && !crate::once_flag!(opt("RX_NEARPRE")) {self.near_times(dt);}
         if dt>0.0 {self.course_events();self.pm_ready=true;}
     }
     fn record(&self)->Value {
@@ -2365,10 +2425,11 @@ impl<'a> Simulator<'a> {
 
 /// JP StandaloneSimulator.HorseInitialLaneCalculator.CalcInitialLane
 /// (0x2533690). The ordinary branch is identical to the Global calculator.
-/// `around` lists every other runner in gate order, so runner `o` sits at a known place.
-fn around_of(around:&[Around],hi:usize,o:usize)->Option<&Around> {
+/// Runner `o` as `hi` saw it when the tick began.
+fn around_of(at:&[(f32,f32,f32)],hi:usize,o:usize)->Option<Around> {
     if o==hi {return None;}
-    let a=around.get(if o<hi {o} else {o-1});debug_assert!(a.is_none_or(|a|a.i==o));a
+    let (h,n)=(at.get(hi)?,at.get(o)?);let lane=n.1-h.1;
+    Some(Around {gap:n.0-h.0,lane,lane_abs:lane.abs(),speed_gap:h.2-n.2})
 }
 pub fn initial_lane(gate:i32,lane_type:i64,half:bool,lane_max:f32,runners:i32,outside:bool)->f32 {
     let mut lane=if outside {lane_max-(runners-gate) as f32*(1.0/18.0)} else {gate as f32*(1.0/18.0)};

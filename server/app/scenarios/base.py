@@ -112,9 +112,9 @@ class Scenario:
     # table -- a scenario that plays its own beats on those turns instead.
     plays_calendar_stories: bool = True
 
-    # Summer camp still lists Rest 701 and Infirmary 801, both disabled,
-    # next to Rest & Recreation 304. URA's camp drops them.
-    camp_lists_rest: bool = False
+    # Summer camp still lists Rest 701 and Infirmary 801, both disabled, next
+    # to Rest & Recreation 304: every real camp screen of careers 1-5 does.
+    camp_lists_rest: bool = True
 
     # The camp's merged rest & recreation command_group_id (URA 304; Design
     # Your Island's island rest 3606), echoed as command_result.command_id.
@@ -256,6 +256,10 @@ class Scenario:
         """% added to each deck card's chance of its next chain event per turn."""
         return 0
 
+    def support_event_gain_pct(self, full_state: dict, source_card_id) -> int:
+        """% added to a support card's event gains (stats, SP, energy)."""
+        return 0
+
     # The per-turn chance of a RANDOM support event (None: the shared rate).
     support_random_chance = None
     # A support event can also follow a partner outing's own story.
@@ -369,22 +373,9 @@ class Scenario:
         same two runs)."""
         return None
 
-    def scale_training_preview(self, full_state: dict, chara_info: dict,
-                               command_id, params: list) -> list:
-        """Last-pass adjustment of ONE facility's params_inc_dec_info_array.
-
-        `params` is the finished preview the client will render -- target_type
-        1-5 stats, 10 energy (a NEGATIVE cost for a training), 30 skill points.
-        Returning it unchanged is URA, which has nothing that scales a facility.
-
-        This is deliberately the LAST word rather than an input to the formula:
-        exec_command applies exactly what the preview shows (see
-        _preview_gains_for), so a scenario that adjusts the number here gets the
-        award for free and the button and the pay-out cannot disagree. It is
-        also the only place both halves of Trackblazer's Ankle Weights can be
-        expressed together -- +50% gain and +20% energy cost are one item.
-        """
-        return params
+    # Master's scripted rivals (single_mode_rival, per trainee per race) run in
+    # this scenario's career races. Not in Trackblazer.
+    has_scripted_rivals = True
 
     def race_field(self, chara_info, program_id, count) -> list | None:
         """The scenario's own opponents for this career race (`count` of them),
@@ -444,8 +435,7 @@ class Scenario:
 
     def facility_levelup_event(self, command_id) -> tuple:
         """(event_id, story_id) for the 'Training Level Up!' banner after this
-        facility levelled. URA uses ONE id for all five (1024/400000005, from a
-        real capture); Grand Live has one per facility. Story 400000005 is the
+        facility levelled, one id per facility in every career. Story 400000005 is the
         same everywhere -- only the event_id, which is what the client keys its
         presentation off, differs."""
         return (1024, 400000005)
@@ -778,8 +768,7 @@ class Scenario:
     # capture 20260907_204921, every response from 0004 on, with 102 flipping
     # at 0046 (202002) and 103 at 0084 (101007).
     #
-    # Empty for URA, whose rows already ride its captured /start template, and
-    # for every scenario with no corpus to copy: inventing rows the real wire
+    # Empty for every scenario with no corpus to copy: inventing rows the real wire
     # does not carry is its own bug (see single_mode_events._REAL_NPC_TARGETS).
     locked_npc_rows: tuple = ()
 
@@ -828,7 +817,7 @@ class Scenario:
 
     # RACE REWARD TABLES THAT ARE THIS SCENARIO'S OWN. None means the shared
     # ones in single_mode_team (_POST_RACE_TABLE's SP rows, _FINALS_REWARD_
-    # BASE). post_race_sp is {placement bucket: (G1, G2/G3, other) SP};
+    # BASE). post_race_sp is {placement bucket: (G1, G2/G3, other, debut) SP};
     # finals_reward_base is {finals round: (per-stat, SP)}. Both are BASE
     # values, before Race Bonus.
     post_race_sp: dict | None = None

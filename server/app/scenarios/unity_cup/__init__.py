@@ -85,23 +85,14 @@ class UnityCup(Scenario):
     # he is target 102, which this scenario never has.
     has_director_ending = False
 
-    # Happy Meek's marker, her duels and her URA Finals round-3 slot. She is
-    # chara 2001 and likewise absent.
+    # Happy Meek's marker, her duels and her duel-scaled URA Finals slot: none
+    # of them here (her target 101 is in no evaluation row).
     has_versus_npc = False
 
-    # ...but this scenario has its OWN pair in that slot: Bitter Glasse (chara
-    # 2002) and Little Cocon (chara 2003), the Unity Cup's final challenge.
-    #
-    # master.mdb gives each the same three-row shape it gives Meek -- a weak
-    # 9xx row and two stronger ones -- and 2002101/2003101 are the strongest,
-    # exactly as 2001902 is hers. (Their 3004xxx/3006xxx rows are a different
-    # job: those are the two NAMED runners inside Team Zenith's fifteen, and
-    # the team race already seats them -- see impl.boss_npc_ids.)
-    #
-    # They have no card_data row, so the client can only render them through
-    # their own npc race_dress_id (200201 / 200301), the same constraint that
-    # governs Meek.
-    finals_rival_npc_ids = (2002101, 2003101)
+    # She does run in the URA final itself, as an ordinary runner of the field:
+    # her weak row, in 27 of 27 recorded finals, whether Team Zenith was beaten
+    # or not. Never Bitter Glasse or Little Cocon (2002xxx / 2003xxx).
+    finals_rival_npc_ids = (2001900,)
 
     # THE URA FINALE'S OWN CUTSCENES, and they are NOT URA's. This scenario
     # runs the same three finale programs but wraps each in the 101001-101006
@@ -167,7 +158,7 @@ class UnityCup(Scenario):
         impl.ensure_roster(st, chara_info.get("turn"), chara_info)
         members = {m["target_id"]: m for m in impl.active_members(st)}
         return [p for p in hinting if p not in members
-                or preview.member_mark(st, chara_info, members[p]) is None]
+                or preview.member_mark(st, chara_info, members[p], command_id, partners) is None]
 
     def partner_placements(self, full_state, chara_info, turn, occupied=None, standing=None):
         """The scouted teammates' facility portraits.
@@ -185,6 +176,20 @@ class UnityCup(Scenario):
 
     def levels_facilities_by_training(self) -> bool:
         return False
+
+    # Riko Kashimoto (106) trains here in the Director's place, and "Kashimoto's
+    # Compliments" is her appraisal: after every training with her (real: 44 of
+    # 46), by her bond AFTER that training. Real: 201001 at bond 2-39, 201002 at
+    # 41-68, 201003 at 72-86 (111 sightings), paying 2 / 3 / 4 skill points; the
+    # fourth is master's own next row, never recorded.
+    npc_targets = frozenset({impl.RIKO_NPC_TARGET})
+    sp_appraisers = frozenset({impl.RIKO_NPC_TARGET})
+
+    def appraisal_events(self):
+        return {
+            impl.RIKO_NPC_TARGET: [(90, 201004, 5), (70, 201003, 4), (40, 201002, 3), (0, 201001, 2)],
+            103: [(90, 1010, 5), (70, 1009, 4), (40, 1008, 3), (0, 1007, 2)],
+        }
 
     def training_award_bonus(self, full_state, chara_info, command_id) -> list:
         return preview.training_award_bonus(full_state, chara_info, command_id)
@@ -362,21 +367,18 @@ class UnityCup(Scenario):
         """Per-run facts frozen into the finished veteran record at graduation,
         before the NEXT career's reset() clears them.
 
-        The final team_rank is the one that matters: race_single_mode_team_status
-        turns it into the trainee's graduation stat bonus, and it is the number
-        any future mission/epithet condition about Unity Cup would ask for."""
+        race_single_mode_team_status (+50/30/20/10 by team rank) is not applied
+        anywhere: no real reply shows it, not even the finale's race stats."""
         st = impl.state(full_state)
         title_id = impl.team_title(st)
         races = list(st.get("races") or ())
         return {
             "unity_cup_team_rank": int(st.get("team_rank") or 30),
             "unity_cup_races": [dict(r) for r in races],
-            "unity_cup_final_stat_bonus":
-                impl.final_rank_stat_bonus(int(st.get("team_rank") or 30)),
-            # ---- epithet facts (152-155, 163; 162 comes from race_history) ----
+            # ---- epithet facts (152-155, 163; 162 is unity_cup_won too) ----
             # team_titles is a LIST of every title the team held, not just the
-            # last: the title is 1 + races done (impl.team_title), so it only
-            # ever climbs, and epithet 154 asks whether "Superstardom" was ever
+            # last: the title only ever climbs (impl.team_title), and epithet
+            # 154 asks whether "Superstardom" was ever
             # OBTAINED. Serving the whole ladder up to where it stopped is what
             # makes that an honest yes.
             "team_titles": [impl.team_title_name(i)

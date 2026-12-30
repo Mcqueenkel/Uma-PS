@@ -1,6 +1,6 @@
 """GRAND MASTERS (scenario 5) -- the scenario's own master.mdb tables, read once.
 
-docs/JP_GRAND_MASTERS_SCENARIO.md §3-§4 say what each table and code means:
+What each table holds (impl.py's docstring says what the § numbers are):
 
     single_mode_venus_spirit_group    spirit_id -> (goddess, type, the five slot groups)
     single_mode_venus_spirit_effect   effect group -> (effect_type, values)

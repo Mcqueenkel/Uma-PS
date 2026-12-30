@@ -203,13 +203,15 @@ class Breeders(Scenario):
         from ...handlers import single_mode_team as smt
         rows = smt._route_goal_rows(tuple(chara_info.get("route_race_id_array") or ()))
         goal = next((r for r in rows if r[0] == turn), None)
+        if goal is None and rows and race_ctx.get("is_goal"):
+            goal = min(rows)            # the debut run a turn early is goal 1 too (smt._is_goal_race)
         if goal is None:
             return
         need = int(goal[3] or 0)
         rank = int(result_rank or 99)
         if need and rank > need:
             return
-        sort = impl.RI.goal_sort_id(chara_info, turn)
+        sort = impl.RI.goal_sort_id(chara_info, goal[0])
         if turn == impl.FINAL_TURN:
             chara_info["state"] = 3
             st["goal_due"] = {"bc": True, "turn": turn}

@@ -42,13 +42,8 @@ WHAT IS DELIBERATELY NOT HERE
   203826/203828/203830/203832/203833/203834). Each series shares one story
   across its ids, so they are a family with a trigger of its own -- not yet
   identified -- rather than distinct random stories. Still unserved.
-* 203025, now IDENTIFIED: its title (text_data 181/400004013) is "Rival
-  Bested!", so it is the Rival Race victory cutscene, not the race-fatigue beat
-  it was guessed to be. Its reward matches impl.rival_win_reward measured on
-  the capture -- +5 to two stats, or a skill hint (0094 +5 power +5 wiz, 0230
-  a hint, 0300 +5 stamina +5 power). Still not served here, because it belongs
-  to a race RESULT and not to a turn: Scenario.on_race_result already pays the
-  reward, but nothing shows the player the event that explains it.
+* 203025 "Rival Bested!" belongs to a race RESULT and not to a turn:
+  Scenario.on_race_result queues it with its reward.
 * (Resolved) the year-end tiers: see YEAR_END_BEST -- the wiki's two-tier
   gate is implemented, MANT's slightly different bond cut-offs noted there.
 """
@@ -104,36 +99,22 @@ SEASONAL_GROUPS: dict = {
 }
 SEASONAL_TIMING = 1
 
-# The year-end objectives. Each turn serves an announcement and a follow-up, and
-# each has a MET and a MISSED arm -- a failure branch URA has no equivalent of.
-# The pairs share their story ids (203007 and 203010 both carry short story
-# 400004401), so the branch is in the reward, not the cutscene.
-#
-# The follow-up is titled "Best X Year Umamusume!", and the capture serves it
-# for an ordinarily CLEARED objective -- so it is the met arm's second beat, not
-# a separate top tier gated on anything. What each beat pays is in
-# GOAL_MET_EFFECTS below.
+# The year-end objectives: an announcement, then the follow-up a cleared year
+# earned (year_end_tier). Master holds six sets of these ids, one per route, three
+# years each, sharing their stories: announcements 203001-018, unique-level-only
+# follow-ups 203028-045, "Best X Year Umamusume!" 203050-067. Real: the long route
+# (10004) plays set 4 (34 of 34 recordings; 1,329 bot logs), the middle route
+# (10003) set 3 (411 of 411 bot logs), all three kinds alike. The other four are
+# INFERRED from master's route order. A MISSED year has no event of its own: the
+# career ends on event 1.
+YEAR_END_SET = {10001: 0, 10002: 1, 10003: 2, 10004: 3, 10006: 4, 10000: 4, 10007: 5}
+YEAR_END_ANNOUNCE, YEAR_END_UNIQUE, YEAR_END_BEST_STORY = 203001, 203028, 203050
+GOAL_TIMING = 3
+
 # The scenario's own skill and its gold upgrade -- group 21006, rarities 1 and 2.
 _GLITTERING_STAR = 210062
 _RADIANT_STAR = 210061
 
-
-GOAL_BEATS: dict = {
-    24: {"met": (203010, 203059), "missed": (203007, 203056)},
-    48: {"met": (203011, 203060), "missed": (203008, 203057)},
-    72: {"met": (203012, 203061), "missed": (203009, 203058)},
-}
-GOAL_TIMING = 3
-
-# THE "missed" IDS ARE ALSO A MET VARIANT. In the bot corpus 203007/203008/
-# 203009 are served in 486 careers that go on to turn 78 and get their "Best X
-# Year" follow-up (203056-203058) -- a failed objective ends the career -- and
-# they pay exactly what the met arm pays: +5/+6/+7 all stats on 486/486,
-# 486/486 and 484/486 careers, then one stat +10 / +5 all / +10 all on the
-# follow-up (432/448/442 careers). The 1159-career 203010 arm is the same
-# numbers. What selects the variant is not known, so a cleared year draws it at
-# the corpus ratio, seeded per career and year.
-ALT_ARM_SHARE = 486 / (486 + 1159)
 
 # WHAT CLEARING AN OBJECTIVE PAYS, measured off the capture request by request.
 # Each year is a two-event chain and BOTH halves pay; the amounts differ per
@@ -199,13 +180,15 @@ GOAL_MET_EFFECTS: dict = {
 # tier lists no fan condition. This used to grant Best -- and the unique
 # level -- to every cleared objective.
 #
+# The bot logs bear the bond gates out: junior Best at 15+ Akikawa bond in
+# 1,115 of 1,115 and nothing at 14 or less in 118 of 118; the fallback only below
+# the Etsuko gate (13 of 13). Grade points and dirt fans are not in those logs.
+#
 # (akikawa, etsuko, grade points, fans turf, fans dirt) per year-end turn.
 YEAR_END_BEST = {24: (15, 20, 100, 0, 0), 48: (30, 40, 450, 60000, 40000),
                  72: (50, 60, 480, 120000, 80000)}
 YEAR_END_FALLBACK = {24: (15, 5000, 5000), 48: (30, 60000, 40000),
                      72: (50, 120000, 80000)}
-# Same variant group as the capture's 203010/203059 pair (group 3 of 6).
-YEAR_END_FALLBACK_EVENT = {24: 203037, 48: 203038, 72: 203039}
 _UNIQUE_ONLY = [{"type": "unique_skill_level", "value": "+1"}]
 
 
@@ -232,10 +215,6 @@ def year_end_tier(full_state: dict, chara_info: dict, turn: int) -> str | None:
         return "fallback"
     return None
 
-
-# A MISSED objective pays nothing. Not a measurement -- the capture cleared all
-# three -- but the level-up is what the guides call the reward for clearing,
-# and the missed arm is the branch that does not get it.
 
 # The career's own closer, served after the third Climax leg's post-race beat.
 ENDING_BEAT = (203202, 1, 3)
@@ -331,7 +310,7 @@ def _event(event_id: int, choices: int, timing: int, ctx, effects=None) -> CE.Ev
         play_timing=int(timing),
         choices=[CE.Choice(effects=list(effects or []))
                  for _ in range(max(1, choices))] if choices else [],
-        chara_id=ctx.player_chara,
+        chara_id=0,                     # nobody's, as in every recording
         once_key=f"trackblazer:{event_id}",
         priority=CE.PRIO_SCENARIO,
     )
@@ -388,7 +367,9 @@ def trackblazer_fixed_beats(ctx: CE.Ctx) -> list:
 #   ids sharing a window splitting it between them.
 #   ONCE PER CAREER, no id ever repeats.
 #   THEY PAY. Every id pays one fixed thing (turn_hits/choices in the JSON);
-#   the 31 two-choice ones offer a skill hint as choice 2.
+#   the 31 two-choice ones offer a skill hint as choice 2. Stats, energy and mood
+#   agree on 30,014 logged servings of all 135 ids; five skill point amounts were
+#   corrected from the real totals (203535/570/583 +20, 203566 +24, 203592 +12).
 #
 # The draw follows the corpus directly: on turn T a pool event fires with the
 # measured P(T) (careers that saw one / careers that reached T), and which one
@@ -495,7 +476,7 @@ def trackblazer_goal_beats(ctx: CE.Ctx) -> list:
     directly) is what keeps the announcement, the follow-up and any later reader
     agreeing about a year the player has already been shown the result of."""
     out = []
-    for turn, arms in GOAL_BEATS.items():
+    for year, turn in enumerate(impl.OBJECTIVE_TURNS):
         # STRICT on ctx.turn, unlike every other beat here. An objective turn is
         # a race turn, and the loose match would let the exec_command of the
         # turn BEFORE it (advanced_turn == 24 / 48 / 72) announce the year's
@@ -503,21 +484,16 @@ def trackblazer_goal_beats(ctx: CE.Ctx) -> list:
         # had been run.
         if int(ctx.turn or 0) != turn:
             continue
-        met = impl.objective_met(ctx.full_state, ctx.chara_info, turn)
-        announce, follow = arms["met"] if met else arms["missed"]
-        if met and random.Random("tbgoal:%s:%s" % (CE.career_salt(ctx.full_state), turn)
-                                 ).random() < ALT_ARM_SHARE:
-            announce, follow = arms["missed"]
-        pay = GOAL_MET_EFFECTS.get(turn, {}) if met else {}
-        out.append(_event(announce, 1, GOAL_TIMING, ctx,
-                          effects=pay.get("announce")))
-        if not met:
-            out.append(_event(follow, 1, GOAL_TIMING, ctx))
+        if not impl.objective_met(ctx.full_state, ctx.chara_info, turn):
             continue
+        route = 3 * YEAR_END_SET.get(int(ctx.chara_info.get("route_id") or 0), 3) + year
+        pay = GOAL_MET_EFFECTS.get(turn, {})
+        out.append(_event(YEAR_END_ANNOUNCE + route, 1, GOAL_TIMING, ctx,
+                          effects=pay.get("announce")))
         tier = year_end_tier(ctx.full_state, ctx.chara_info, turn)
         if tier == "best":
-            out.append(_event(follow, 1, GOAL_TIMING, ctx, effects=pay.get("follow")))
+            out.append(_event(YEAR_END_BEST_STORY + route, 1, GOAL_TIMING, ctx, effects=pay.get("follow")))
         elif tier == "fallback":
-            out.append(_event(YEAR_END_FALLBACK_EVENT[turn], 1, GOAL_TIMING, ctx,
+            out.append(_event(YEAR_END_UNIQUE + route, 1, GOAL_TIMING, ctx,
                               effects=_UNIQUE_ONLY))
     return out

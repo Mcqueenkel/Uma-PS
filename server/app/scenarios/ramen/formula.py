@@ -130,10 +130,13 @@ CONDITIONAL_TRAINING = (tf.EFFECT_TRAINING_IF_NOT_PREFERRED, tf.EFFECT_TRAINING_
                         tf.EFFECT_TRAINING_IF_CURRENT_ENERGY)
 
 
+@master_data.context_cache(maxsize=4096)
+def _conditional_types(sid: int, level: int) -> tuple:
+    return tuple(effect for effect in CONDITIONAL_TRAINING if tf.unique_params(sid, effect, level))
+
+
 def conditional_training(chara_info: dict, sid: int, bond: int, level: int, *, not_preferred: bool,
                          cards_in_facility: int, facility_level: int) -> float:
-    if not any(tf.unique_params(sid, effect, level) for effect in CONDITIONAL_TRAINING):
-        return 0.0  # most cards have no such unique
     by_pos, all_bonds = deck(chara_info), bonds(chara_info)
     return sum(tf._unique_conditional_training_bonus(
         sid, effect, level, not_preferred=not_preferred, bond=bond,
@@ -141,7 +144,36 @@ def conditional_training(chara_info: dict, sid: int, bond: int, level: int, *, n
         max_vital=int(chara_info.get("max_vital") or 0),
         deck_bond_sum=sum(all_bonds.get(p, 0) for p in by_pos),
         cards_in_facility=cards_in_facility, facility_level=facility_level)
-        for effect in CONDITIONAL_TRAINING)
+        for effect in _conditional_types(sid, level))
+
+
+@master_data.context_cache(maxsize=65536)
+def _own_effects(sid: int, bond: int, level: int, types: tuple) -> tuple:
+    """The card's value (base + unique) for each effect type; () when its unique also counts the run's
+    skills, facility levels or deck (unique_effect's chara_info half)."""
+    if any(tf.unique_params(sid, t, level) for t in (tf.EFFECT_PER_OWNED_SKILL, tf.EFFECT_FACILITY_LEVEL_SUM,
+                                                     tf.EFFECT_TRAINING_IF_DECK_TYPE_COUNT)):
+        return ()
+    return tuple(card_effect(sid, t, level) + unique_effect(sid, t, bond, level) for t in types)
+
+
+def rainbow_extras(chara_info: dict, sid: int, level: int, card_levels=None) -> float:
+    """The friendship % a rainbow card adds beyond its own effect: 106's stacks (Twin Turbo, from
+    the caller's "stacks") and 107's low-energy bonus."""
+    return (tf._friendship_stack_bonus(sid, level, ((card_levels or {}).get("stacks") or {}).get(sid, 0))
+            + tf._low_energy_friendship_bonus(sid, level, int(chara_info.get("vital") or 0)))
+
+
+def friendship_grants(chara_info: dict, cards, card_levels=None) -> tuple:
+    """(training %, mood %) the facility's 113 cards add while a friendship training happens in it:
+    30127 mood +60, JP 30182 training +15 (tf.friendship_granted; Light Hello's energy kind is in
+    the energy code)."""
+    training = mood = 0.0
+    for sid, _b in cards:
+        lv = int((card_levels or {}).get(sid) or max_level(sid))
+        training += tf.friendship_granted(sid, lv, tf.EFFECT_TRAINING)
+        mood += tf.friendship_granted(sid, lv, tf.EFFECT_MOOD)
+    return training, mood
 
 
 def deck_type_count(chara_info: dict) -> int:
@@ -230,37 +262,41 @@ def home_raw(chara_info: dict, command_id: int, level: int, partners,
         return {}
     training = mood_up = 0.0
     friendship = 1.0
+    any_rainbow = False
     bonus = {tt: 0.0 for tt in base}
     cards = facility_cards(chara_info, partners)
     deck_ids = list(deck(chara_info).values()) if cards else []
+    types = (tf.EFFECT_TRAINING, tf.EFFECT_MOOD,
+             *(tf.EFFECT_SKILL_POINT if tt == TARGET_SP else tf.EFFECT_STAT_BONUS_BASE + tt - 1 for tt in bonus))
     for sid, bond in cards:
         lv = int((card_levels or {}).get(sid) or max_level(sid))
-
-        def eff(t, _sid=sid, _bond=bond, _lv=lv):
-            return card_effect(_sid, t, _lv) + unique_effect(_sid, t, _bond, _lv, chara_info)
-
-        training += eff(tf.EFFECT_TRAINING)
-        mood_up += eff(tf.EFFECT_MOOD)
-        for tt in bonus:
-            etype = tf.EFFECT_SKILL_POINT if tt == TARGET_SP else tf.EFFECT_STAT_BONUS_BASE + tt - 1
-            bonus[tt] += eff(etype)
+        own = _own_effects(sid, bond, lv, types) or [
+            card_effect(sid, t, lv) + unique_effect(sid, t, bond, lv, chara_info) for t in types]
+        training += own[0]
+        mood_up += own[1]
+        for tt, value in zip(bonus, own[2:]):
+            bonus[tt] += value
         # 120: this card's bonus from the deck's composition.
-        deck_stats, deck_sp = tf.deck_type_stat_bonus(sid, bond, deck_ids, lv)
-        for tt in bonus:
-            bonus[tt] += deck_sp if tt == TARGET_SP else deck_stats[tt - 1]
+        if tf.unique_params(sid, tf.EFFECT_DECK_TYPE_STAT_BONUS, lv):
+            deck_stats, deck_sp = tf.deck_type_stat_bonus(sid, bond, deck_ids, lv)
+            for tt in bonus:
+                bonus[tt] += deck_sp if tt == TARGET_SP else deck_stats[tt - 1]
         kind, cmd, _r, _c = card_meta(sid)
-        training += conditional_training(
-            chara_info, sid, bond, lv, not_preferred=cmd != base_cmd, cards_in_facility=len(cards),
-            facility_level=5 if command_id in SUMMER_TO_BASE else max(1, min(5, int(level or 1))))
+        if _conditional_types(sid, lv):  # most cards have no such unique
+            training += conditional_training(
+                chara_info, sid, bond, lv, not_preferred=cmd != base_cmd, cards_in_facility=len(cards),
+                facility_level=5 if command_id in SUMMER_TO_BASE else max(1, min(5, int(level or 1))))
         rainbow = (friend_fn(sid, kind, cmd, bond) if friend_fn is not None
                    else kind == 1 and cmd == base_cmd and bond >= FRIENDSHIP_BOND)
         if rainbow:
+            any_rainbow = True
             # a unique friendship bonus multiplies the base one (20062: 1.2 × 1.1)
             friendship *= ((1 + card_effect(sid, tf.EFFECT_FRIENDSHIP, lv) / 100)
                            * (1 + (unique_effect(sid, tf.EFFECT_FRIENDSHIP, bond, lv, chara_info)
-                                   + tf._friendship_stack_bonus(sid, lv, ((card_levels or {}).get("stacks") or {}).get(sid, 0))
-                                   + tf._low_energy_friendship_bonus(
-                                       sid, lv, int(chara_info.get("vital") or 0))) / 100))
+                                   + rainbow_extras(chara_info, sid, lv, card_levels)) / 100))
+    if any_rainbow:
+        t, m = friendship_grants(chara_info, cards, card_levels)
+        training, mood_up = training + t, mood_up + m
     bodies = len(cards) + npc_bodies(partners)
     motivation = int(chara_info.get("motivation") or 3)
     mood = 1 + MOOD.get(motivation, 0) * (1 + mood_up / 100) / 100
@@ -276,9 +312,8 @@ def home_raw(chara_info: dict, command_id: int, level: int, partners,
 
 
 def capped(raw: float) -> int:
-    """floor, then the 100-per-training cap. The epsilon keeps a product that
-    lands exactly on an integer from flooring one below it."""
-    return min(PREVIEW_CAP, int(math.floor(raw + 1e-9)))
+    """The shared rounding (floor(x + 4e-4), tf.floor_gain), then the 100-per-training cap."""
+    return min(PREVIEW_CAP, tf.floor_gain(raw))
 
 
 def displayed(chara_info: dict, target_type: int, gain: int) -> int:
@@ -290,6 +325,28 @@ def displayed(chara_info: dict, target_type: int, gain: int) -> int:
     cap_key = "max_wiz" if stat == "wiz" else f"max_{stat}"
     return tf._apply_stat_cap(gain, int(chara_info.get(stat) or 0),
                               int(chara_info.get(cap_key) or 9999))
+
+
+def energy_down_factors(chara_info: dict, partners, card_levels=None, rainbow: bool = False) -> list:
+    """Every energy-cost-down source in a facility as its own multiplier (the Japanese careers' rule:
+    Onsen's captured costs need separate factors): a card's type 28 with its unique half summed in
+    (30021, 30036, 20021: +5, as the shared energy_cost sums it; no recording holds them), its
+    bond-gated half (30276: +5 at bond 60) and Light Hello's 113 cut while a friendship training
+    happens here (`rainbow`, by the scenario's own test; real: 393 Grand Live facilities)."""
+    out = []
+    for sid, bond in facility_cards(chara_info, partners):
+        lv = int((card_levels or {}).get(sid) or max_level(sid))
+        base = (card_effect(sid, tf.EFFECT_ENERGY_COST_DOWN, lv)
+                + tf.unique_effect(sid, tf.EFFECT_ENERGY_COST_DOWN, level=lv))
+        if base > 0:
+            out.append(1 - base / 100)
+        gated = tf.bond_gated_effect(sid, tf.EFFECT_ENERGY_COST_DOWN, bond, lv)
+        if gated > 0:
+            out.append(1 - gated / 100)
+        cut = tf.friendship_energy_down(sid, lv) if rainbow else 0
+        if cut > 0:
+            out.append(1 - cut / 100)
+    return out
 
 
 def facility_energy(base_energy: int, command_id: int, cards, card_levels=None) -> int:

@@ -26,7 +26,8 @@ import copy
 import logging
 import random
 
-from ... import event_engine, master_data, training_formula
+from ... import event_engine, master_data, rating_formula, training_formula
+from ..grand_live.preview import _is_rainbow_training
 from . import impl as unity_cup
 
 log = logging.getLogger("uma-server")
@@ -36,7 +37,6 @@ PREVIEW_KEY = "unity_cup_partner_preview"
 # WHO SHOWS UP, and who actually raises their gauge. Both measured off
 # captures/bot/20260905_152744_icarus, over 201 turns and four roster sizes.
 #
-#   present  84% / 97% / 92% / 87% of the roster at 4 / 6 / 10 / 13 scouts
 #   guides   51% of present deck members (559/1095), 46% of present scouts
 #            (652/1403) -- the same coin either way, so ONE constant
 #
@@ -49,13 +49,13 @@ PREVIEW_KEY = "unity_cup_partner_preview"
 # The old model rolled 2-5 placements TOTAL across all five facilities. That is
 # roughly a fifth of what the game does, and it is why the flame almost never
 # appeared on anybody (user-reported 2026-09-05).
-AWAY_CHANCE = 0.10          # a teammate who sits the turn out entirely
 # Of those present, who raises their gauge here. Over 72 real careers a deck card's
 # hint frequency scales it (0 / 30 / 40% -> 49 / 65 / 67%); scouts stay at 50%. A full
 # gauge flips the SAME coin: heads is the burst (49%), tails is nothing that turn.
 GUIDE_CHANCE = 0.50
-# Heads after the first burst: the second one, else a flame. (deck 188/887, scouts 56/436)
-EXTREME_CHANCE, EXTREME_CHANCE_SCOUT = 0.21, 0.13
+# Heads after the first burst: the second one, else a flame. In a friendship training 42% (106 of
+# 250 real ones, deck and scouts alike), anywhere else 15% for a card (55 of 378), 6% for a scout (13 of 218).
+EXTREME_CHANCE, EXTREME_CHANCE_SCOUT, EXTREME_CHANCE_FRIENDSHIP = 0.15, 0.06, 0.42
 
 # The client draws at most five bodies in a facility -- the same cap
 # single_mode_team._MAX_FACILITY_PARTNERS applies to cards, NPCs and Grand
@@ -84,6 +84,7 @@ def scout_placements(full_state: dict, chara_info: dict, turn,
     the two must agree body for body."""
     if turn is None:
         return {}
+    from ...handlers import single_mode_team as smt
     st = unity_cup.state(full_state)
     unity_cup.ensure_roster(st, turn, chara_info)
     members = [m for m in unity_cup.active_members(st)
@@ -95,32 +96,13 @@ def scout_placements(full_state: dict, chara_info: dict, turn,
     for member in sorted(members, key=lambda m: int(m["target_id"])):
         rng = random.Random(
             "%s:place:%s:%s" % (st.get("seed", 0), turn, member["target_id"]))
-        if rng.random() < AWAY_CHANCE:   # a full gauge sits out as often (14% of 265)
-            continue
-        stat = unity_cup.member_soul_type(member)
-        preferred = next((c for c, v in unity_cup.COMMAND_STAT.items() if v == stat),
-                         unity_cup.TRAINING_COMMAND_IDS[0])
-        rest = [c for c in unity_cup.TRAINING_COMMAND_IDS if c != preferred]
-        rng.shuffle(rest)
-        order = ([preferred] + rest) if rng.random() < 0.45 else (rest + [preferred])
-        for cmd in order:
-            if taken.get(cmd, 0) < MAX_PER_FACILITY:
-                taken[cmd] = taken.get(cmd, 0) + 1
-                out.setdefault(cmd, []).append(member["target_id"])
-                break
-        else:
-            # EVERY facility already full. Standing this teammate down is a
-            # second, invisible away-roll on top of AWAY_CHANCE, and the
-            # capture says there is no such thing: across 265 real turns,
-            # exactly 0.903 of the state-1 roster is placed each turn, which is
-            # the 10% away roll and nothing else. The teammates who fall
-            # through here are the LAST ones in target_id order, so the drop is
-            # not even random -- the same few never train, never fill a gauge
-            # and never burst. Put her in the emptiest facility instead: the
-            # cap is what the client can DRAW, and one extra body over it is a
-            # far smaller divergence than a teammate who sits out the career.
-            cmd = min(unity_cup.TRAINING_COMMAND_IDS,
-                      key=lambda c: (taken.get(c, 0), c))
+        # The support cards' own odds: 100 for each facility with room, 50 for
+        # sitting the turn out (31 at camp). Real: 337 of 4,084 away (9% / 7%
+        # at camp), 19% of the rest in the facility of their own type.
+        room = [c for c in unity_cup.TRAINING_COMMAND_IDS if taken.get(c, 0) < MAX_PER_FACILITY]
+        away = smt._CAMP_AWAY_WEIGHT if smt._is_camp_turn(turn) else smt._AWAY_WEIGHT
+        cmd = rng.choices(room + [None], [smt._BASE_FACILITY_WEIGHT] * len(room) + [away])[0]
+        if cmd is not None:
             taken[cmd] = taken.get(cmd, 0) + 1
             out.setdefault(cmd, []).append(member["target_id"])
     return out
@@ -129,8 +111,8 @@ def scout_placements(full_state: dict, chara_info: dict, turn,
 GUIDE = "guide"
 
 
-def member_mark(st: dict, chara_info: dict, member: dict):
-    """What this teammate shows in the facility she stands in this turn: None, GUIDE
+def member_mark(st: dict, chara_info: dict, member: dict, command_id, partners):
+    """What this teammate shows in the facility she and `partners` stand in this turn: None, GUIDE
     (the gauge flame), or the burst tier she would fire. Deterministic for the same
     reason placement is."""
     from ...handlers import single_mode_team as smt
@@ -145,7 +127,8 @@ def member_mark(st: dict, chara_info: dict, member: dict):
     if rng.random() >= chance:
         return None
     tier = unity_cup.burst_ready(member)
-    extreme = EXTREME_CHANCE if target <= DECK_TARGET_MAX else EXTREME_CHANCE_SCOUT
+    extreme = (EXTREME_CHANCE_FRIENDSHIP if _is_rainbow_training(chara_info, partners, command_id)
+               else EXTREME_CHANCE if target <= DECK_TARGET_MAX else EXTREME_CHANCE_SCOUT)
     if tier is None or (tier == unity_cup.SOUL_SP_EXPLODED and rng.random() >= extreme):
         return GUIDE
     return tier
@@ -193,7 +176,7 @@ def command_info(full_state: dict, chara_info: dict, home_commands):
                 if t in by_target]
         guide, soul, sp_soul, taking = [], [], [], []
         for member in here:
-            tier = member_mark(st, chara_info, member)
+            tier = member_mark(st, chara_info, member, cmd, entry["training_partner_array"])
             if tier == unity_cup.SOUL_EXPLODED:
                 soul.append(member["target_id"])
                 taking.append(member)
@@ -210,7 +193,7 @@ def command_info(full_state: dict, chara_info: dict, home_commands):
             "guide_event_partner_array": guide,
             "soul_event_partner_array": soul,
             "sp_soul_event_partner_array": sp_soul,
-            "params_inc_dec_info_array": _bonus_params(cmd, taking, entry, soul, sp_soul),
+            "params_inc_dec_info_array": _bonus_params(cmd, taking, entry, soul, sp_soul, chara_info),
         })
         # ONLY the participants are banked. A teammate who is merely standing
         # here banks no growth and no gauge -- which is exactly why her
@@ -313,11 +296,10 @@ def _special_training_gains(stat: str, flames: int) -> dict:
         wiz, speed, sp = _SPECIAL_WIZ[flames]
         return {"wiz": wiz, "speed": speed, "skill_point": sp}
     primary, secondary, sp = _SPECIAL_MAIN[flames]
-    other = unity_cup.SECONDARY_STAT.get(stat)
-    return {stat: primary, other: secondary, "skill_point": sp}
+    return {stat: primary, **dict.fromkeys(unity_cup.SECONDARY_STAT[stat], secondary), "skill_point": sp}
 
 
-def _bonus_params(command_id: int, here: list, entry, soul=(), sp_soul=()) -> list:
+def _bonus_params(command_id: int, here: list, entry, soul=(), sp_soul=(), chara_info=None) -> list:
     """The BONUS-ONLY breakdown this facility's teammates contribute, in
     home_info's own target_type encoding.
 
@@ -365,6 +347,16 @@ def _bonus_params(command_id: int, here: list, entry, soul=(), sp_soul=()) -> li
         if stat == "wiz":
             energy += _WIZ_BURST_ENERGY
 
+    # On top of the facility's own row: halved past 1,200 and clipped at the cap from where that
+    # row ends (real: 80 of 81), and energy only as far as there is room (all rows: 14,904 of 14,905).
+    own = {p["target_type"]: p["value"] for p in (entry or {}).get("params_inc_dec_info_array") or ()}
+    ci = chara_info or {}
+    for key, kind in unity_cup.TARGET_TYPE.items():
+        if gains.get(key):
+            gains[key] = training_formula._apply_stat_cap(
+                gains[key], int(ci.get(key) or 0) + own.get(kind, 0), int(ci.get("max_" + key) or 9999))
+    energy = min(energy, max(0, int(ci.get("max_vital") or 100) - int(ci.get("vital") or 0)
+                             - own.get(TARGET_TYPE_ENERGY, 0)))
     params = [{"target_type": unity_cup.TARGET_TYPE[key], "value": int(value)}
               for key, value in gains.items()
               if key in unity_cup.TARGET_TYPE and value]
@@ -393,7 +385,7 @@ def training_failure_override(full_state: dict, chara_info: dict, command_id,
     ids = set(partner_ids)
     for member in unity_cup.active_members(st):
         if member["target_id"] in ids and \
-                member_mark(st, chara_info, member) == unity_cup.SOUL_SP_EXPLODED:
+                member_mark(st, chara_info, member, command_id, partner_ids) == unity_cup.SOUL_SP_EXPLODED:
             return 0
     return None
 
@@ -442,9 +434,11 @@ def award_training_gains(full_state: dict, chara_info: dict, payload: dict) -> N
 
     st = unity_cup.state(full_state)
     rng = random.Random(f"{st.get('seed', 0)}:award:{payload.get('current_turn')}:{command_id}")
-    soul_tips, sp_soul_tips = [], []
+    flames, soul_tips, sp_soul_tips = [], [], []
     shown = next((c for c in cache.get("commands") or () if c.get("command_id") in (command_id, base)), {})
     partners = 0
+    growth = unity_cup.trainee_growth(chara_info)
+    level = 5 if command_id in unity_cup.CAMP_BASE else unity_cup.facility_levels_shown(st)[str(base)]
     for target_id in target_ids:
         member = unity_cup.member_by_target(st, target_id)
         if member is None:
@@ -454,7 +448,7 @@ def award_training_gains(full_state: dict, chara_info: dict, payload: dict) -> N
                 else unity_cup.SOUL_EXPLODED if target_id in (shown.get("soul_event_partner_array") or ())
                 else None)
         if tier is not None:
-            gains = unity_cup.fire_burst(member, tier)
+            gains = unity_cup.fire_burst(member, tier, growth)
             log.info("unity cup: teammate %s burst tier %s -> %s",
                      member["chara_id"], tier, gains)
             # Counted for the career, not for the turn: "Team Zenith Declares
@@ -470,11 +464,13 @@ def award_training_gains(full_state: dict, chara_info: dict, payload: dict) -> N
                     {"training_partner_id": member["target_id"],
                      "skill_tips_array": tips})
         else:
+            flames.append(member)
             capped: list = []
-            unity_cup.grow_member(member, base, rng, capped)
+            unity_cup.grow_member(member, base, level, growth, rng, capped)
             unity_cup.record_capped(st, member["target_id"], capped)
             unity_cup.advance_soul(member, rng)
-        st["guide_count"] = int(st.get("guide_count") or 0) + 1
+            # a flame, not a burst (real: 461 of 461 trainings)
+            st["guide_count"] = int(st.get("guide_count") or 0) + 1
 
     # THIS training was a Unity Training: teammates stood on it and were just
     # paid. Counted once for the facility, with the number of teammates on it
@@ -495,17 +491,16 @@ def award_training_gains(full_state: dict, chara_info: dict, payload: dict) -> N
     # command_result is consumed by the very next build_team_data_set (it is
     # popped there): it belongs to THIS response only, the same way the client
     # renders the hint cards once off the training result screen.
-    if soul_tips or sp_soul_tips:
-        st["command_result"] = {"skill_tips_array": None,
+    tips = _flame_skill_tips(flames, rng, chara_info)
+    if tips or soul_tips or sp_soul_tips:
+        st["command_result"] = {"skill_tips_array": tips or None,
                                 "soul_skill_tips_array": soul_tips or None,
                                 "sp_soul_skill_tips_array": sp_soul_tips or None}
 
 
 # A burst hands the trainee a skill hint, and it comes out of THE BURSTING
 # TEAMMATE'S SUPPORT CARD HINT POOL -- her R card when she is not in the deck
-# (user-stated 2026-09-06, and GameTora's post-update rules say the same). The
-# old version drew a group id out of member["skills"], which is the teammate's
-# RACE skill list, so the tip pointed at whatever she happened to run with.
+# (user-stated 2026-09-06, and GameTora's post-update rules say the same).
 #
 # LEVEL = the card's Hint Lv. Bonus + 2, so never below 2, and one higher again
 # for a scenario-linked card.
@@ -523,18 +518,38 @@ _EXTREME_TIP_BASE_LEVEL = 1
 _MAX_TIP_LEVEL = 5
 
 
-def _member_card(member: dict) -> int:
-    """The support card a teammate's hints come from: her deck card if she is
-    in the deck, otherwise the R card her scout row names."""
-    return int(member.get("support_card_id")
-               or unity_cup.scout_support_card(member.get("scout_id")) or 0)
-
-
-def _hint_bonus(support_card_id: int) -> int:
-    if not support_card_id:
+def _hint_bonus(member: dict, chara_info: dict) -> int:
+    """Her deck card's Hint Lv. Bonus at the card's own level. A scout's R card adds none (real: 32
+    of 32 burst hints)."""
+    if int(member["target_id"]) > DECK_TARGET_MAX:
         return 0
+    from ...handlers import single_mode_team as smt
+    card = unity_cup.member_card(member)
     return int(round(training_formula.master_effect(
-        support_card_id, training_formula.EFFECT_HINT_LEVEL)))
+        card, training_formula.EFFECT_HINT_LEVEL, smt._deck_support_card_levels(chara_info).get(card))))
+
+
+def _flame_skill_tips(flames: list, rng: random.Random, chara_info: dict) -> list:
+    """The hint of a teammate with a plain flame. She shows no '!', but her card rolls its ordinary hint
+    chance and the hint is applied on the spot, with no event: 117 of 932 real trainings, never two at
+    once, 43 of 43 out of a flame's own card. A '!' card still plays its event (35 of 35)."""
+    from ...handlers import single_mode_team as smt
+    levels = smt._deck_support_card_levels(chara_info)
+    learned = {s.get("skill_id") for s in chara_info.get("skill_array") or ()}
+    hits = []
+    for member in flames:
+        card = unity_cup.member_card(member)
+        if rng.random() < (smt._skill_hint_chance(card, levels.get(card)) if member["target_id"] <= DECK_TARGET_MAX
+                           else smt._HINT_BASE_CHANCE):
+            hits.append(member)
+    if not hits:
+        return []
+    member = rng.choice(hits)
+    # The '!' pool, but its stat group pays nothing here (0 seen, 11 expected).
+    pool = [g for g in event_engine.card_hint_groups(unity_cup.member_card(member))
+            if g[0] == "stat" or event_engine.card_hint_open(chara_info, g[1], learned)]
+    kind, skill_id = rng.choice(pool) if pool else ("stat", None)
+    return [_grant(chara_info, skill_id, 1 + _hint_bonus(member, chara_info))] if kind == "skill" else []
 
 
 def _is_scenario_linked(member: dict) -> bool:
@@ -563,29 +578,24 @@ def _tip_level(chara_info: dict, skill_id: int) -> int:
 
 
 def _aptitude_hint(chara_info: dict, rng: random.Random, learned: set):
-    """The documented fallback when a card's pool is spent: "a random hint based
-    on your trainee's A aptitudes".
-
-    APPROXIMATE -- the trainee's own learnable pool, whites only, is the stand-in
-    for that aptitude-keyed pool. Nothing in master.mdb maps an aptitude to a
-    skill list directly, and no capture pins the real one down."""
-    card_id = int((chara_info or {}).get("card_id") or 0)
-    if not card_id:
-        return None
+    """A teammate whose card has no hint left (Haru Urara's R card has none at all): any white skill
+    tagged for a running style or distance the trainee has at A or better (9 of 9 real ones, out of 42)."""
     rows = master_data.query(
-        "SELECT s.id FROM available_skill_set a JOIN skill_data s "
-        "ON s.id = a.skill_id WHERE a.available_skill_set_id=? AND s.rarity=1",
-        (card_id,))
-    pool = [int(r["id"]) for r in rows if int(r["id"]) not in learned]
-    return pool[rng.randrange(len(pool))] if pool else None
+        "SELECT id, tag_id FROM skill_data WHERE rarity=1 AND is_general_skill=1 AND disable_singlemode=0 "
+        "AND id IN (SELECT hint_value_1 FROM single_mode_hint_gain WHERE hint_gain_type=0)")
+    wanted = {str(tag) for tag, column in rating_formula._APTITUDE_TAGS.items()
+              if int(chara_info.get(column) or 0) >= 7}
+    pool = [r["id"] for r in rows if wanted & set(str(r["tag_id"]).split("/"))
+            and event_engine.card_hint_open(chara_info, r["id"], learned)]
+    return rng.choice(pool) if pool else None
 
 
 def _burst_skill_tips(member: dict, rng: random.Random, chara_info: dict,
                       stat: str, extreme: bool) -> list:
     """The tips ONE bursting teammate hands over, applied to chara_info as they
     are built so the hint is really granted and not merely displayed."""
-    card_id = _member_card(member)
-    bonus = _hint_bonus(card_id)
+    card_id = unity_cup.member_card(member)
+    bonus = _hint_bonus(member, chara_info)
     learned = {s.get("skill_id") for s in (chara_info or {}).get("skill_array") or ()}
     tips = []
 
@@ -617,9 +627,10 @@ def _burst_skill_tips(member: dict, rng: random.Random, chara_info: dict,
 
 
 def _grant(chara_info: dict, skill_id: int, level: int) -> dict:
-    """Raise the hint and return the {group_id, rarity, level} the client draws."""
-    level = max(1, int(level))
+    """Raise the hint and return the {group_id, rarity, level} the client draws: the levels GAINED
+    (real: 403 of 403), not the new total."""
+    before = _tip_level(chara_info, skill_id)
     event_engine._apply_skill_hint(chara_info, skill_id, level)
     group_id, rarity = master_data.skill_tip_key(skill_id)
     return {"group_id": group_id, "rarity": rarity,
-            "level": _tip_level(chara_info, skill_id) or level}
+            "level": _tip_level(chara_info, skill_id) - before}

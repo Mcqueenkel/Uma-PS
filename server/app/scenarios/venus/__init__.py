@@ -1,4 +1,4 @@
-"""GRAND MASTERS (scenario 5, JP only) -- グランドマスターズ -継ぐ者達へ- ("Venus").
+"""GRAND MASTERS (scenario 5) -- グランドマスターズ -継ぐ者達へ- ("Venus").
 
 Built on the URA base (base.Scenario's defaults ARE URA); this class is the
 whole seam between the scenario and the shared career code, which only ever
@@ -14,11 +14,9 @@ WHAT LIVES WHERE
                   venus_spirit_history
     producers.py  the event calendar and its resolvers
 
-docs/JP_GRAND_MASTERS_SCENARIO.md is the spec: every rule, number and event
-here is traced there to the real server's captures, master.mdb or the client.
-
-JP ONLY BY CONSTRUCTION: Global's master.mdb has no single_mode_venus_*
-tables, so the released-and-implemented intersection never advertises it there.
+Runs on Global too (its master.mdb has the five single_mode_venus_* tables). The
+§ numbers in these files are sections of the JP notes they were written from,
+which are not in this repo.
 """
 
 from __future__ import annotations
@@ -112,11 +110,12 @@ class Venus(Scenario):
         event (queued by award_training_gains) is all that follows (§9.2)."""
         return int(partner or 0) in M.GODDESSES
 
-    def race_field(self, chara_info, program_id, count):
+    def race_field_for(self, viewer_id, chara_info, program_id, count):
         if not M.is_special_program(program_id):
             return None
-        # race_field is handed no full_state; the draw only needs a seed.
-        return impl.race_field({}, chara_info, int(program_id or 0), count)
+        # The career's own seed: a retry meets the same runners (real: 29 of 29 retries).
+        from ...handlers import single_mode_team as smt
+        return impl.race_field(smt.state_store.get_state(viewer_id) or {}, chara_info, int(program_id), count)
 
     def facility_levelup_event(self, command_id) -> tuple:
         return (producers.LEVEL_UP[0], producers.LEVEL_UP[2])
@@ -143,7 +142,7 @@ class Venus(Scenario):
     def command_info(self, full_state, chara_info, home_commands):
         if not isinstance(chara_info, dict):
             return None, False
-        from ...handlers import single_mode_team as smt
+        smt = impl._smt()
         changed = impl.refresh_preview(full_state, chara_info,
                                        {"command_info_array": home_commands or []},
                                        smt._support_card_levels(full_state))
@@ -151,7 +150,7 @@ class Venus(Scenario):
 
     def settle(self, full_state, chara_info, endpoint=""):
         """The table empties with the first command after a wisdom is used."""
-        from ...handlers import single_mode_team as smt
+        smt = impl._smt()
         st = impl.state(full_state)
         if not st.get("cleared_turn"):
             return False
@@ -191,15 +190,21 @@ class Venus(Scenario):
         st = impl.state(full_state)
         sp = st["sprace"]
         rsi = scenario = reward = None
-        if call in ("venus_race_entry", "venus_race_start") or (
+        if live_ps == 12 or call in ("venus_race_entry", "venus_race_start") or (
                 call == "load" and live_ps in (13, 14)):
             rsi = sp.get("race_start_info")
         if call == "venus_race_start":
             scenario = sp.get("race_scenario")
         if call == "venus_race_end":
             reward = sp.get("race_reward_info")
+        if call == "load":      # a reload says [] and "" where every other reply says null (583 of 583)
+            rsi, scenario = rsi or [], scenario or ""
         venus = impl.data_set(full_state, chara_info, home,
                               race_start_info=rsi, race_scenario=scenario, race_reward_info=reward)
+        # A reply that still concludes turn 2 goes out as turn 2 (the same hold decides
+        # that right after this), where the goddesses have not appeared yet.
+        if impl.turn_of(chara_info) == 3 and smt._turn_end_hold(data, dict(full_state), self.turn_end_timings):
+            venus["venus_chara_info_array"] = []
         data["venus_data_set"] = venus
         for holder in (data.get("single_mode_start_common"), data.get("single_mode_load_common")):
             if isinstance(holder, dict):
@@ -240,7 +245,7 @@ class Venus(Scenario):
 
     # ------------------------------------------------------------- training --
     def training_gains(self, full_state, chara_info, command_id, facility_level, camp, partners):
-        from ...handlers import single_mode_team as smt
+        smt = impl._smt()
         st = impl.state(full_state)
         turn = impl.served_turn(full_state, chara_info)
         served = formula.BASE_TO_SUMMER.get(command_id, command_id) if camp else command_id
@@ -252,8 +257,9 @@ class Venus(Scenario):
 
     def award_training_gains(self, full_state, chara_info, payload) -> None:
         """A successful action (§3.3, §6): a training gets its fragment now
-        and 2 level points; an outing / rest owes its knowledge event; the
+        and its level points; an outing / rest owes its knowledge event; the
         Godolphin wisdom's hint payout is queued for the trained facility."""
+        from ...handlers import single_mode_team as smt
         st = impl.state(full_state)
         turn = int(payload.get("current_turn") or impl.turn_of(chara_info))
         ctype = int(payload.get("command_type") or 0)
@@ -262,15 +268,16 @@ class Venus(Scenario):
         offer = impl.offer_for(st, turn, ctype, cmd)
         if ctype == 1:
             if cmd not in formula.SUMMER_TO_BASE and turn not in impl.SUMMER_TURNS:
-                st["points"][str(base)] = int(st["points"].get(str(base), 0)) + impl.POINTS_TRAINING
+                st["level_points"][str(base)] = int(st["level_points"].get(str(base), 0)) + impl.POINTS_TRAINING
             if offer:
                 impl.add_fragment(full_state, *offer)
             partners = impl.preview_partners(st, turn, cmd)
             if impl.wisdom_on(st, turn, M.GODOLPHIN):
                 st["godolphin"] = {"turn": turn, "command_id": cmd, "partners": partners}
             k = impl.link_card(chara_info)
-            if k and k[0] in partners and \
-                    impl.rng_for(full_state, "card003-roll", turn).random() < producers.CARD_TRAINING_CHANCE:
+            if k and k[0] in partners and smt._pal_card_entry(full_state, M.LINK_CARD).get("met") and (
+                    M.PURE_PASSION in (chara_info.get("chara_effect_id_array") or ())
+                    or impl.rng_for(full_state, "card003-roll", turn).random() < producers.CARD_TRAINING_CHANCE):
                 st["card003_due"] = turn
             return
         if ctype in (3, 7) and offer:
@@ -291,6 +298,7 @@ class Venus(Scenario):
             st["final"] = {"won": won, "turn": turn, "due": True,
                            "sort_id": impl.RI.goal_sort_id(chara_info, turn)}
             return
+        st["retries"] += bool(race_ctx.get("continue_used"))
         offer = impl.offer_for(st, turn, 4, 401)
         if offer:
             sid, count = offer
@@ -310,12 +318,13 @@ class Venus(Scenario):
         rate = impl.hint_rate(st)
         if not rate:
             return hinting
-        from ...handlers import single_mode_team as smt
+        smt = impl._smt()
         out = list(hinting)
+        levels = smt._deck_support_card_levels(chara_info)      # the card's own level, as the first roll
         for pos in normal:
             if pos in out:
                 continue
-            chance = smt._skill_hint_chance(by_pos[pos]) * rate / 100
+            chance = smt._skill_hint_chance(by_pos[pos], levels.get(by_pos[pos])) * rate / 100
             if impl.rng_for(full_state, "hint", turn, command_id, pos).random() < chance:
                 out.append(pos)
         return out
@@ -336,6 +345,13 @@ class Venus(Scenario):
         """The same effect on the per-card roll: x1.2 at Lv1 .. x1.9 at Lv5. 66 real careers:
         7.7% per pending card and turn at Lv0, 12.8% / 15.2% at Lv2 / Lv3 (2026-12-15)."""
         return impl.chain_rate(impl.state(full_state))
+
+    def support_event_gain_pct(self, full_state, source_card_id) -> int:
+        """Byerley's level: +10/15/20/23/25% on a support card's event gains (effect 8; 84 of 90 real payouts
+        exact with it, 60 without), not on a friend or group card's (the goddess card's own stories: 30 of 75
+        with, 66 without; 30067's one recorded story pays base)."""
+        from ...handlers import pal_cards
+        return 0 if pal_cards.is_pal_or_group(int(source_card_id or 0)) else impl.support_event_gain(impl.state(full_state))
 
     support_random_chance = 0.06       # 4.9% of turns after the chain roll (202 events, 66 real careers)
     support_event_after_outing = True  # 18.7% of goddess outings also play a chain event (same careers)

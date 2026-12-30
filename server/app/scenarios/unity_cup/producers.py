@@ -62,8 +62,7 @@ BEATS: dict = {
     5:  [(201027, 400002403, 0, 6, 0, 0),
          (201161, 400002221, 0, 6, 1, 0)],
     6:  [(201158, 400002219, 0, 6, 1, 0)],
-    7:  [(201001, 400002100, 0, 6, 1, 0),
-         (201159, 400002220, 0, 6, 1, 0)],
+    7:  [(201159, 400002220, 0, 6, 1, 0)],
     # "A Quirky Correspondent?" -- the reporter's unlock, shared with Grand
     # Live (see that scenario's table for the master.mdb derivation). 137 of the
     # 147 scenario-2 careers in captures/bot_logs ack 101007, every one of them
@@ -72,8 +71,7 @@ BEATS: dict = {
     18: [(201028, 400002404, 0, 6, 1, 0)],
     21: [(201093, 400002116, 0, 10, 0, 0)],
     24: [(201029, 400002405, 0, 10, 1, 0)],
-    33: [(201002, 400002101, 0, 6, 1, 0),
-         (201095, 400002116, 0, 10, 0, 0)],
+    33: [(201095, 400002116, 0, 10, 0, 0)],
     36: [(201034, 400002409, 0, 10, 1, 0)],
     41: [(201039, 400002414, 0, 6, 0, 0)],
     43: [(201040, 400002415, 0, 6, 0, 0)],
@@ -83,8 +81,7 @@ BEATS: dict = {
     49: [(201046, 400002421, 0, 6, 0, 0)],
     50: [(201047, 400002422, 0, 6, 1, 0)],
     54: [(201048, 400002423, 0, 3, 0, 0)],
-    57: [(201003, 400002102, 0, 6, 1, 0),
-         (201098, 400002116, 0, 10, 0, 0)],
+    57: [(201098, 400002116, 0, 10, 0, 0)],
     # The ORDINARY fourth-round gate. 201165 is its elite-team variant and is
     # swapped in below, exactly the way 201163 replaces the finals gate --
     # see ROUND_FOUR_GATE.
@@ -431,7 +428,7 @@ def unity_cup_random_pool(ctx: CE.Ctx) -> list:
     return [CE.Event(
         event_id=event_id, story_id=story_id, play_timing=RANDOM_POOL_TIMING,
         choices=[CE.Choice(effects=list(effects))],
-        chara_id=chara_id or None,
+        chara_id=chara_id,
         once_key="unity_cup_pool:%d" % event_id,
         priority=CE.PRIO_SCENARIO,
     )]
@@ -638,7 +635,7 @@ def unity_cup_beats(ctx: CE.Ctx) -> list:
             # A choice-less cutscene must ship an EMPTY choice_array.
             choices=([CE.Choice(effects=list(BEAT_EFFECTS.get(event_id, ())))]
                      if choice_count else []),
-            chara_id=chara_id or None,
+            chara_id=chara_id,
             once_key=f"unity_cup_beat:{event_id}",
             priority=CE.PRIO_SCENARIO,
         ))
@@ -657,7 +654,7 @@ def unity_cup_beats(ctx: CE.Ctx) -> list:
                 event_id=late[0], story_id=late[1],
                 play_timing=AFTER_TRAINING_TIMING,
                 choices=[CE.Choice(effects=[])] if late[4] else [],
-                chara_id=late[2] or None,
+                chara_id=late[2],
                 once_key=f"unity_cup_beat:{late[0]}",
                 priority=CE.PRIO_SCENARIO,
             ))

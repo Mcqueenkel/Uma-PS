@@ -142,8 +142,8 @@ def home_params(chara_info: dict, sport: int, level: int, partners, card_levels=
             v = RF.displayed(chara_info, tt, RF.capped(raw[tt]))
             if v:
                 out.append({"target_type": tt, "value": v})
-    out.append({"target_type": 10, "value": RF.energy_after_cost_down(chara_info, partners, energy, card_levels)
-                if hasattr(RF, "energy_after_cost_down") else energy})
+    cards = [(sid, bond, None) for sid, bond in RF.facility_cards(chara_info, partners)]
+    out.append({"target_type": 10, "value": RF.facility_energy(energy, sport, cards, card_levels)})
     return out
 
 

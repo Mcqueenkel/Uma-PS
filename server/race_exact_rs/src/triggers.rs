@@ -8,6 +8,14 @@ pub struct Trigger {
     pub prev_count:i32, pub this_count:i32,
     /// Reading it changes nothing and always yields a value, so it may be skipped once its group failed.
     pub pure:bool,
+    /// The same value all race long (see `settle`).
+    pub fixed:bool,
+}
+fn is_fixed(name:&str)->bool {
+    matches!(name,"always"|"course_distance"|"ground_type"|"track_id"|"rotation"|"distance_type"|"is_basis_distance"|"ground_condition"|
+        "weather"|"season"|"motivation"|"running_style"|"post_number"|"popularity"|"time"|"grade"|"is_dirtgrade"|
+        "base_speed"|"base_stamina"|"base_power"|"base_guts"|"base_wiz"|"is_exist_chara_id"|"same_skill_horse_count") ||
+        name.starts_with("running_style_count_") || name=="running_style_equal_popularity_one"
 }
 /// Conditions `Simulator::query` always answers, without state (see `Trigger::pure`).
 fn is_pure(name:&str)->bool {
@@ -31,7 +39,7 @@ pub fn build(text:&str,c:&Course,r:&mut RaceRandom,tag:&str)->Condition {
         let parsed=["==","!=",">=","<=",">","<"].iter().find_map(|op|token.split_once(op).map(|(n,v)|(n,*op,v)));
         let (n,op,rhs)=parsed.unwrap_or(("invalid","==","0"));
         let v=rhs.parse().unwrap_or(0);
-        let mut t=Trigger {name:n.into(),op:op.into(),rhs:v,windows:vec![],randomized:false,lot:None,previous:false,prev_count:0,this_count:0,pure:is_pure(n)};
+        let mut t=Trigger {name:n.into(),op:op.into(),rhs:v,windows:vec![],randomized:false,lot:None,previous:false,prev_count:0,this_count:0,pure:is_pure(n),fixed:is_fixed(n)};
         match n {
             "corner_random"=>{t.randomized=true;if let Some(s)=c.corner(v) {t.windows.push(lot(r,s.start,s.end,tag));}},
             "is_finalcorner_random"=>{t.randomized=true;if let Some(s)=c.final_corner() {t.windows.push(lot(r,s.start,s.end,tag));}},
@@ -115,6 +123,17 @@ pub fn build(text:&str,c:&Course,r:&mut RaceRandom,tag:&str)->Condition {
 }
 pub fn compare(lhs:f32,op:&str,rhs:f32)->bool {
     match op {"=="=>lhs==rhs,"!="=>lhs!=rhs,">="=>lhs>=rhs,"<="=>lhs<=rhs,">"=>lhs>rhs,"<"=>lhs<rhs,_=>false}
+}
+/// Reads what cannot change during the race once. A true trigger is dropped, and so is a group with a false
+/// one, unless it holds a trigger `evaluate` must go on visiting.
+pub fn settle(c:&mut Condition,query:&impl Fn(&str,i32)->Option<f32>) {
+    for g in c.iter_mut() {
+        for t in g.iter_mut().filter(|t|t.fixed) {
+            if let Some(v)=query(&t.name,t.rhs) {t.lot=Some(compare(v,&t.op,t.rhs as f32));t.pure=true;}
+        }
+        g.retain(|t|t.lot!=Some(true));
+    }
+    c.retain(|g|g.iter().all(|t|t.lot.is_none()) || g.iter().any(|t|!t.pure));
 }
 /// Every trigger with state or a possible None is visited, even after a failed sibling. None identifies a
 /// missing accessor rather than silently satisfying an unsupported predicate.

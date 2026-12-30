@@ -821,8 +821,8 @@ def _overlay_live_data(response: dict, viewer_id, full_state: dict | None = None
     # outright with the live state rather than patching fields in place.
     from .team_stadium import TEAM_STADIUM_STATE_KEY
     team_st = _shared.get(TEAM_STADIUM_STATE_KEY)
-    if isinstance(team_st, dict):
-        data["team_data_array"] = copy.deepcopy(team_st.get("team_data_array") or [])
+    if isinstance(team_st, dict) and team_st.get("team_data_array"):
+        data["team_data_array"] = copy.deepcopy(team_st["team_data_array"])
 
     _overlay_schedules(data, _shared, viewer_id)
 
@@ -832,7 +832,7 @@ def _overlay_schedules(data: dict, full_state: dict, viewer_id) -> None:
     seed: the story event, limited sale, transfer event, legend race and Team
     Trials week. Values checked against real Global logins of December 2026."""
     from .. import patch
-    from . import legend_race, limited_shop, story_event, team_stadium, transfer
+    from . import champions, legend_race, limited_shop, story_event, team_stadium, transfer
     event_id = story_event._active_event_id(patch._servertime()) or 0
     if "story_event_id" in data:
         st = (full_state.get(story_event.EVENT_STATE_KEY) or {}).get(str(event_id))
@@ -843,6 +843,11 @@ def _overlay_schedules(data: dict, full_state: dict, viewer_id) -> None:
     if "limited_shop_info" in data:
         data["limited_shop_info"] = limited_shop.snapshot_info(full_state)
     data["transfer_event_info"] = transfer.transfer_event_info(viewer_id)
+    if "champions_info" in data:
+        # The round is only worked out here; champions/index is what saves it.
+        data["champions_info"] = champions.champions_info(champions._sync(copy.deepcopy(
+            {k: full_state[k] for k in (champions.KEY, champions.RACES_KEY, "coin_info_state", "item_list_state",
+                                        "piece_list_state") if k in full_state})))
     legend = data.get("legend_race_playing_info")
     if isinstance(legend, dict):
         races = legend_race.active_races()
@@ -852,6 +857,11 @@ def _overlay_schedules(data: dict, full_state: dict, viewer_id) -> None:
             {"legend_race_id": r["id"], "is_cleared": int(r["id"] in (st.get("cleared") or ())),
              "is_played": int(r["id"] in (st.get("played") or ()))} for r in races]
     team_st = full_state.get(team_stadium.TEAM_STADIUM_STATE_KEY) or {}
+    if team_st:
+        # The client opens Champions Meeting on this class.
+        data["team_stadium_user"] = {
+            "team_class": team_st.get("team_class", 1), "best_team_class": team_st.get("best_team_class", 1),
+            "team_class_state": 0, "best_point": team_st.get("best_point", 0)}
     if isinstance(data.get("ranking"), dict):
         data["ranking"] = dict(team_stadium._ranking_entry(viewer_id, team_st))
         if not team_st:

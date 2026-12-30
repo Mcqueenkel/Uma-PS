@@ -27,8 +27,9 @@ TWO INDEPENDENT SYSTEMS sharing one display:
 
     BASE STOCK     rolled once when a reset opens, lasts the whole 6-turn
                    window, `limit_turn == 0`, drawn from per-slot pools
-    LIMITED OFFERS appear the turn after a RACE, expire two turns later,
-                   `limit_turn > 0`, drawn from a different pool entirely
+    LIMITED OFFERS appear once a RACE's result event is resolved, stay for the
+                   next three turns, `limit_turn > 0`, drawn from slots of
+                   their own (_OFFERS; the file's `limited_pool` is not read)
 
 They are different pools -- tested per reset and rejected at p ~ 0 for all
 eleven. The clearest case: Stat Scrolls (1201-1205) appear only as limited
@@ -77,27 +78,30 @@ _MODEL_PATH = os.path.join(os.path.dirname(os.path.dirname(
 # master's limit_num 5 is the per-career cap on the ITEM, not the per-offer one.
 _LIMIT_BUY_COUNT = 1
 
-# A limited offer is visible on the turn it appears and the two after it: the
-# capture shows offers with limit_turn 73 and limit_turn 75 side by side in the
-# same lineup, which only works if limit_turn is the LAST valid turn and the
-# window is three turns wide.
-_LIMITED_LIFETIME = 2
+# A limited offer stays until 3 turns after its race: limit_turn (the last
+# valid turn) is race turn + 3 on 215 of 215 real offers.
+_LIMITED_LIFETIME = 3
 
-# The chance a race produces a limited offer, by placement (TRACKBLAZER_SHOP.md
-# section 1): grade-independent, and a Debut never produces one.
-_OFFER_CHANCE_WIN = 0.75
-_OFFER_CHANCE_PLACED = 0.40
-
-# Winning a Rival Race "raises the odds of new shop items appearing" (MANT). No
-# number is published, so the win chance is simply not reduced and a placed
-# finish is lifted to the win rate. KNOB.
-_RIVAL_OFFER_BONUS = _OFFER_CHANCE_WIN - _OFFER_CHANCE_PLACED
-
-# How many items one dropped offer carries, given that it dropped
-# (TRACKBLAZER_SHOP.md section 4, step 2; independent of reset and grade). It
-# used to be one item, always -- the real captures show 1-5 in a single batch.
-_OFFER_COUNT_WIN = {1: 21.3, 2: 34.2, 3: 28.2, 4: 12.9, 5: 3.0, 6: 0.3}
-_OFFER_COUNT_PLACED = {2: 72.5, 3: 25.2, 4: 2.3}
+# WHAT A RACE LEAVES IN THE SHOP: a chance, then ordered slots that each fill on
+# their own chance and draw one item, like the base stock. Real, 226 recorded
+# careers: all 2,519 wins and 527 placings at G1-G3 and 73 OP wins fit these
+# slots in this order, and the 74 commonest win batches come as often as these
+# numbers say (chi-square 72). G1, G2 and G3 are alike, so are the shop windows,
+# and a Rival Race changes nothing (won: offers after 1,139 of 1,504, against 835
+# of 1,088 without a rival). Defeats (0 of 84), maidens and debuts (0 of 92) leave none.
+_MANUALS, _SCROLLS = dict.fromkeys(range(1101, 1106), 1), dict.fromkeys(range(1201, 1206), 1)
+_NOTEPADS = dict.fromkeys(range(1001, 1006), 1)
+_OFFERS = {
+    "win": (0.8, ((0.2, {10001: 1}), (0.1, {8003: 1}), (0.5, {8003: 8, **dict.fromkeys(_MANUALS, 2), 2301: 2}),
+                  (0.4, dict.fromkeys(range(9001, 9005), 1)), (0.3, _SCROLLS), (0.3, _SCROLLS),
+                  (0.5, {11001: 25, 11002: 25, 2001: 15, 2101: 15, 2201: 10, 2202: 10}))),
+    # the last slot's weights are the 216 real draws
+    "placing": (0.4, ((0.1, {10001: 1}), (0.2, {8002: 1}), (1, _MANUALS),
+                      (1, {**dict.fromkeys(_MANUALS, 31.4), **dict.fromkeys(_NOTEPADS, 4.2), 2001: 22, 7001: 16}))),
+    # 46 of 73 wins, 8001 in 21 of them. An OP placing was never seen: its slots at the placing's chance.
+    "op win": (0.63, ((1, _NOTEPADS), (0.46, {8001: 1}))),
+    "op placing": (0.4, ((1, _NOTEPADS), (0.46, {8001: 1}))),
+}
 
 # The pending batch is published with the race's RESULT event, not at
 # race_end: the client lists "items added to the shop" by diffing the
@@ -220,13 +224,20 @@ def refresh(full_state: dict, turn: int) -> bool:
         changed = True
         st["shop_id"] = shop_id
         # The limited offers survive a reset boundary -- they are their own
-        # system, on their own two-turn clock (see the module docstring).
+        # system, on their own clock (see the module docstring).
         limited = [o for o in (st.get("offers") or []) if int(o.get("limit_turn") or 0)]
-        base = []
+        base, sale = [], 0
         if shop_id:
             rng = random.Random((shop_id << 16) ^ int(st.get("seed") or 0)
                                 ^ random.randrange(1 << 30))
             base = _roll_base_stock(st, shop_id, rng)
+            # A sale for the whole window, on the base stock only: windows 2-10
+            # rolled none / 10% / 20% off 612 / 385 / 41 times, whatever the
+            # races, coins or last sale; 1 and 11 never (0 of 314).
+            sale = rng.choices((0, 10, 20), (612, 385, 41))[0] if 2 <= shop_id <= 10 else 0
+            for offer in base:
+                offer["coin_num"] = offer["original_coin_num"] * (100 - sale) // 100
+        st["sale"] = sale
         st["offers"] = base + limited
     live = [o for o in (st.get("offers") or [])
             if not int(o.get("limit_turn") or 0) or int(o["limit_turn"]) >= turn]
@@ -236,35 +247,24 @@ def refresh(full_state: dict, turn: int) -> bool:
     return changed
 
 
-def offer_chance(result_rank: int, is_debut: bool, is_rival_win: bool) -> float:
-    """The measured post-race chance of a limited offer. Grade-independent."""
-    if is_debut:
-        return 0.0
-    if int(result_rank) == 1:
-        return _OFFER_CHANCE_WIN + (_RIVAL_OFFER_BONUS if is_rival_win else 0.0)
-    if 2 <= int(result_rank) <= 5:
-        return _OFFER_CHANCE_PLACED
-    return 0.0
+def offer_kind(result_rank: int, grade) -> str | None:
+    """Which of _OFFERS a race leaves, or None."""
+    rank = int(result_rank or 99)
+    if grade in (800, 900) or rank > 5:
+        return None
+    return ("" if grade in impl._GRADED else "op ") + ("win" if rank == 1 else "placing")
 
 
-def maybe_add_limited_offer(full_state: dict, turn: int, result_rank: int,
-                            is_debut: bool = False,
-                            is_rival_win: bool = False) -> bool:
-    """Roll this race's limited offer. The lineup it draws from is the current
-    reset's `limited_pool`, which is a different pool from any slot's."""
+def maybe_add_limited_offer(full_state: dict, turn: int, result_rank: int, grade) -> bool:
+    """Roll this race's limited offers (see _OFFERS)."""
     st = impl.state(full_state)
-    shop_id = int(st.get("shop_id") or 0)
-    if not shop_id:
+    kind = offer_kind(result_rank, grade)
+    if not kind or not int(st.get("shop_id") or 0):
         return False
-    pool = ((model().get("resets") or {}).get(str(shop_id)) or {}).get("limited_pool") or {}
-    if not pool:
+    chance, slots = _OFFERS[kind]
+    if random.random() >= chance:
         return False
-    rng = random.Random(random.randrange(1 << 30))
-    if rng.random() > offer_chance(result_rank, is_debut, is_rival_win):
-        return False
-    counts = _OFFER_COUNT_WIN if int(result_rank) == 1 else _OFFER_COUNT_PLACED
-    n = rng.choices(list(counts), weights=list(counts.values()))[0]
-    items = [i for i in (_draw(rng, pool) for _ in range(n)) if i is not None]
+    items = [_draw(random, pool) for fill, pool in slots if random.random() < fill]
     if not items:
         return False
     st.setdefault(PENDING_KEY, []).extend(
@@ -296,14 +296,17 @@ def buy(full_state: dict, shop_item_id: int) -> bool:
             continue
         if int(offer.get("item_buy_num") or 0) >= int(offer.get("limit_buy_count") or 1):
             return False
+        key = str(int(offer["item_id"]))
+        items = st.setdefault("items", {})
+        # master's limit_num (5) is what she can hold: never above in 62,124 sightings
+        if int(items.get(key) or 0) >= (_catalogue().get(int(key)) or {}).get("limit", 5):
+            return False
         if not impl.spend_coins(st, int(offer.get("coin_num") or 0)):
             return False
         offer["item_buy_num"] = int(offer.get("item_buy_num") or 0) + 1
         # A bought-out base offer STAYS in the lineup with its counter raised;
         # that is what makes any single snapshot inside a window a complete
         # observation of its base stock.
-        key = str(int(offer["item_id"]))
-        items = st.setdefault("items", {})
         items[key] = int(items.get(key) or 0) + 1
         # LIFETIME PURCHASE COUNT for epithet 181 ("purchased at least 20 items
         # from the Pro Shop"). It cannot be recovered from either neighbour at
@@ -364,7 +367,9 @@ def _apply_instant(effect: dict, chara_info: dict, career_data: dict,
             if entry.get("command_id") == v1:
                 entry["level"] = levels[key]
     elif kind == 3:
-        if v1 == 1:                                      # every support card
+        from ...handlers import conditions
+        if v1 == 1:                                      # every support card; Charming's +2 counts (40 of 40)
+            v3 = conditions.bond_gain(chara_info, v3)
             for c in chara_info.get("support_card_array") or []:
                 _bond(chara_info, c.get("position"), v3)
         else:                                            # one named character

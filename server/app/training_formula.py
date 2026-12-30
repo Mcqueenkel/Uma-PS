@@ -570,8 +570,9 @@ EFFECT_DECK_TYPE_STAT_BONUS = 120
 EFFECT_TRAINING_BOND_UP = 121
 EFFECT_SHARED_NEXT_TURN = 122
 # 116's skill categories -> the skill_data ability_type that defines them
-# (27 target speed, 31 acceleration, 9 HP recovery), self-targeted and positive.
-_SKILL_CATEGORY_ABILITY = {1: 27, 2: 31, 3: 9}
+# (27 target speed or 22 current speed, 31 acceleration, 9 HP recovery),
+# self-targeted and positive.
+_SKILL_CATEGORY_ABILITY = {1: (27, 22), 2: (31,), 3: (9,)}
 
 _EFFECT_LEVEL_COLUMNS = [
     (0, "init"), (5, "limit_lv5"), (10, "limit_lv10"), (15, "limit_lv15"),
@@ -700,7 +701,7 @@ def skill_categories(skill_id) -> frozenset:
             ability = row.get(f"ability_type_{i}_{j}")
             if (ability and (row.get(f"float_ability_value_{i}_{j}") or 0) > 0
                     and row.get(f"target_type_{i}_{j}") == 1):
-                found.update(c for c, a in _SKILL_CATEGORY_ABILITY.items() if a == ability)
+                found.update(c for c, a in _SKILL_CATEGORY_ABILITY.items() if ability in a)
     return frozenset(found)
 
 
@@ -924,7 +925,7 @@ def _low_energy_friendship_bonus(support_card_id, level, current_vital: int) -> 
 
 
 def training_failure_zero_proc(in_facility_card_ids, support_card_levels: dict | None,
-                               rng=random) -> bool:
+                               rng=lambda: random) -> bool:
     """EFFECT_FAILURE_RATE_ZERO_CHANCE (112): value_0 % independent chance,
     PER unlocked card actually placed in the trained facility this turn, to
     zero out this training's fail rate -- gametora-confirmed "20% chance to
@@ -932,8 +933,8 @@ def training_failure_zero_proc(in_facility_card_ids, support_card_levels: dict |
     to in-facility cards only, matching every other unique effect's own-card
     gating (108-111 etc.) rather than deck-wide type 27's failure_rate()
     styling. The real game rolls it when it builds the screen: the button itself
-    reads 0%."""
-    levels = support_card_levels or {}
+    reads 0%. `rng()` gives the stream to draw from; few decks ever need it."""
+    levels, stream = support_card_levels or {}, None
     for sid in in_facility_card_ids or ():
         unique_lv = levels.get(sid)
         if not unique_lv:
@@ -943,23 +944,31 @@ def training_failure_zero_proc(in_facility_card_ids, support_card_levels: dict |
                 continue
             for t, v in ((row.get("type_0"), row.get("value_0")),
                         (row.get("type_1"), row.get("value_1"))):
-                if t == EFFECT_FAILURE_RATE_ZERO_CHANCE and v and rng.random() * 100 < v:
-                    return True
+                if t == EFFECT_FAILURE_RATE_ZERO_CHANCE and v:
+                    stream = stream or rng()
+                    if stream.random() * 100 < v:
+                        return True
     return False
 
 
-def friendship_energy_down(support_card_id, level) -> float:
-    """Unique effect 113 (Light Hello): ENERGY COST DOWN when a friendship
-    training occurs in her facility. value_0 names the granted effect (28), value_0_1 is the amount."""
+def friendship_granted(support_card_id, level, effect_type: int) -> float:
+    """Unique effect 113: `effect_type` granted while a friendship training occurs in the card's
+    facility -- value_0 names the effect, value_0_1 the amount. Energy cost down 30 (30052, Light
+    Hello), mood +60 (30127; JP 30149, 30256), training +15 (JP 30182). The energy kind alone was read."""
     total = 0.0
     for row in _unique_rows(support_card_id):
         if (row.get("lv") or 0) > (level or 0):
             continue
         for prefix in ("value_0", "value_1"):
             t = row.get("type_0" if prefix == "value_0" else "type_1")
-            if t == EFFECT_FRIENDSHIP_ENERGY_DOWN and row.get(prefix) == EFFECT_ENERGY_COST_DOWN:
+            if t == EFFECT_FRIENDSHIP_ENERGY_DOWN and row.get(prefix) == effect_type:
                 total += float(row.get(f"{prefix}_1") or 0)
     return total
+
+
+def friendship_energy_down(support_card_id, level) -> float:
+    """113's energy kind (Light Hello): 30% off when a friendship training occurs in her facility."""
+    return friendship_granted(support_card_id, level, EFFECT_ENERGY_COST_DOWN)
 
 
 def deck_effect_total(support_card_ids, effect_type: int) -> float:
@@ -1054,8 +1063,10 @@ def failure_rate(vital: int, command_id=None, facility_level: int = 1,
     f = (100 - vital) * (x0 - vital) / 40.0 if vital < x0 else 0.0
     f = max(0.0, min(99.0, f))
     if facility_cards is not None:
-        down = sum(max(0.0, master_effect(sid, EFFECT_FAILURE_DOWN, level))
-                   for sid, level in facility_cards if sid)
+        # A card's own unique half counts too (20021, 30021, 30036, 30078).
+        down = f and sum(max(0.0, master_effect(sid, EFFECT_FAILURE_DOWN, level))
+                         + unique_effect(sid, EFFECT_FAILURE_DOWN, level)
+                         for sid, level in facility_cards if sid)
         f *= max(0.0, 1 - down / 100)
     elif deck:
         # Deck FAILURE-RATE DOWN (effect type 27) -- never applied before
@@ -1071,6 +1082,10 @@ def failure_rate(vital: int, command_id=None, facility_level: int = 1,
     conds = conditions or ()
     if 6 in conds:                       # Practice Poor -> flat +2
         fr += 2
+    if 12 in conds:                      # Under the Weather -> flat +2
+        fr += 2
+    if 13 in conds:                      # Shining Brightly -> flat -2 (real: 11 of 11 Grand Masters rows)
+        fr -= 2
     if 11 in conds:                      # Practice Perfect ◎ -> flat -4
         fr -= 4
     elif 10 in conds:                    # Practice Perfect ○ -> flat -2
@@ -1131,7 +1146,7 @@ def training_energy(base_delta: int, command_id, in_facility_cards=(),
     if _facility_index_for(command_id) == 4:      # wisdom
         return base_delta + int(round(sum(
             master_effect(c, EFFECT_WIT_RECOVERY, (levels or {}).get(c))
-            + bond_gated_effect(c, EFFECT_WIT_RECOVERY, bond) for c, bond in entries
+            + bond_gated_effect(c, EFFECT_WIT_RECOVERY, bond, (levels or {}).get(c)) for c, bond in entries
             if bond >= 80 and (CARD_BY_ID.get(str(c)) or {}).get("type") == "wisdom")))
     return base_delta
 
@@ -1171,42 +1186,18 @@ def card_type_index(support_card_id):
 # granted at career start. Read straight from master.mdb (support_card_effect_table
 # type 9-13) -- the authoritative source; cards.json omits/mislabels initial_wiz.
 _INITIAL_STAT_TYPES = {9: "speed", 10: "stamina", 11: "power", 12: "guts", 13: "wiz"}
-_RARITY_BASE_CAP = {1: 20, 2: 25, 3: 30}   # R/SR/SSR base level cap (+5 per limit break)
-_EFFECT_LEVEL_COLS = [
-    ("init", 1), ("limit_lv5", 5), ("limit_lv10", 10), ("limit_lv15", 15),
-    ("limit_lv20", 20), ("limit_lv25", 25), ("limit_lv30", 30), ("limit_lv35", 35),
-    ("limit_lv40", 40), ("limit_lv45", 45), ("limit_lv50", 50),
-]
 
 
 def initial_stat_bonuses(support_card_id, limit_break_count: int = 4) -> dict:
     """The flat starting-stat bonuses a support card grants at career start, as
-    {stat: amount} for whichever of speed/stamina/power/guts/wiz it boosts. Reads
-    support_card_effect_table (types 9-13) at the card's level for its rarity +
-    limit break: the effect value is the last non-(-1) breakpoint at or below that
-    level (the columns step up at limit-break milestones)."""
-    rows = master_data.query(
-        "SELECT rarity, effect_table_id FROM support_card_data WHERE id = ?",
-        (support_card_id,))
-    if not rows:
-        return {}
-    rarity = rows[0]["rarity"]
-    etid = rows[0]["effect_table_id"]
-    level = _RARITY_BASE_CAP.get(rarity, 30) + 5 * max(0, min(4, limit_break_count or 0))
+    {stat: amount} for whichever of speed/stamina/power/guts/wiz it boosts: support_card_effect_table
+    types 9-13 at the level its limit break allows, interpolated between the defined levels like
+    every other effect (master_effect). Real: 30074 at limit break 3 (level 45) starts stamina and
+    power +32, not level 30's +25 -- 600 of 600 starting stats; the last defined level fit 0."""
+    level = level_cap_for(support_card_id, limit_break_count or 0)
     out: dict[str, int] = {}
-    for eff in master_data.query(
-            "SELECT * FROM support_card_effect_table WHERE id = ? AND type IN (9,10,11,12,13)",
-            (etid,)):
-        stat = _INITIAL_STAT_TYPES.get(eff["type"])
-        if stat is None:
-            continue
-        val = 0
-        for col, bp in _EFFECT_LEVEL_COLS:
-            if bp > level:
-                break
-            v = eff[col]
-            if v is not None and v != -1:
-                val = v
+    for effect_type, stat in _INITIAL_STAT_TYPES.items():
+        val = int(master_effect(support_card_id, effect_type, level))
         if val:
             out[stat] = val
     return out
@@ -1222,47 +1213,6 @@ def _pure_passion_friendship(support_card_id, pure_passion_cards=()) -> bool:
     with Pure Passion up rainbows, bond 90 without it does not (user-specified
     2026-09-08)."""
     return bool(pure_passion_cards) and support_card_id in pure_passion_cards
-
-
-def friendship_multiplier(in_facility_cards: list[tuple[int, int]], command_id: int,
-                          scenario_friendship_bonus: int = 0,
-                          pure_passion_cards=(), support_card_levels: dict | None = None) -> float:
-    """The SAME friendship (rainbow) multiplier calculate_training_gain applies
-    internally, exposed standalone so a caller that only needs this number (the
-    Extra Stat Gain badge preview, which must show song_bonus x this exact
-    value to match what training actually applies) never has to duplicate the
-    card-type/bond-threshold logic and risk drifting from it. See
-    calculate_training_gain's extra_stat_bonus docstring for why this matters:
-    the badge under-reported the real gain when it just showed the raw bonus,
-    unscaled, while the actual training already multiplied it (user-reported
-    2026-08-16, right after the raw-bonus badge fix landed)."""
-    fac = _facility_index_for(command_id)
-    if fac is None:
-        return 1.0
-    final_friendship_bonus = 1.0
-    any_friendship = False
-
-    def own(sid, bond):
-        lv = (support_card_levels or {}).get(sid)
-        return ((1 + master_effect(sid, EFFECT_FRIENDSHIP, lv) / 100)
-                * (1 + unique_effect(sid, EFFECT_FRIENDSHIP, level=lv, bond=bond) / 100))
-
-    for sid, bond in in_facility_cards:
-        card = CARD_BY_ID.get(str(sid))
-        if card is None:
-            continue
-        if card.get("type") in ("friend", "group"):
-            if _pure_passion_friendship(sid, pure_passion_cards):
-                final_friendship_bonus *= own(sid, bond)
-                any_friendship = True
-            continue
-        card_type_num = CARD_TYPE_NAMES.index(card["type"]) if card.get("type") in CARD_TYPE_NAMES else -1
-        if card_type_num == fac and bond >= 80:
-            final_friendship_bonus *= own(sid, bond)
-            any_friendship = True
-    if any_friendship and scenario_friendship_bonus:
-        final_friendship_bonus *= 1 + (int(scenario_friendship_bonus) / 100)
-    return final_friendship_bonus
 
 
 def calculate_training_gain(
@@ -1339,28 +1289,12 @@ def calculate_training_gain(
     match). Omitted (None) or missing a card here just skips that card's
     unique bonus -- same as if it hadn't unlocked yet, never an error.
 
-    extra_stat_bonus: {stat_name: +N} of SCENARIO-granted flat bonuses -- today
-    only Grand Live's "Extra Stat Gain" songs (トレーニングの◯上昇量+N).
-    User-confirmed 2026-08-16: unlike a support card's own flat stat bonus
-    (which joins `stat_bonus` and gets the FULL multiplier stack), a song's
-    bonus scales with friendship ONLY -- (base + support_bonus) x full stack,
-    PLUS song_bonus x friendship_only, summed before the single floor. Kept
-    as a separate term (song_stat_bonus/song_sp_bonus below) rather than
-    merged into stat_bonus/sp_bonus for exactly this reason. Empty/None for
-    every other scenario, so URA is unaffected.
-
-    scenario_friendship_bonus: a PERCENT applied to the friendship product, and
-    only when friendship (rainbow) training actually triggered -- today that is
-    Grand Live's Live Bonus. 0 for every other scenario.
-
-    Placement note: the guide flags this as an open question -- the bonus could
-    be (a) one multiplier on the whole friendship product, or (b) added to each
-    card's own friendship bonus before multiplying. With two rainbow cards at
-    35% those differ by ~33% (3.01 vs 4.00), so it matters. (a) is implemented,
-    following the naming evidence the guide leans on: kamigame renders the live
-    bonus as "friendship training GAIN AMOUNT up" (a multiplier on the result),
-    whereas the support-card effect is plainly "friendship bonus". That is
-    philology, not data -- settle it against a capture of a run that has one."""
+    extra_stat_bonus / scenario_friendship_bonus: Grand Live's songs -- {stat_name: +N}
+    ("Extra Stat Gain") and the percent of its active Friendship Bonus songs, which counts
+    only when a rainbow triggers. Neither touches the gains above: the real server serves
+    and pays them as a row of their own, returned here as result["song_bonus"] =
+    N + (gain + N) x percent, halves up (every one of 24,657 real values, SP included).
+    Empty/None and 0 in every other scenario, which then has no such key."""
     fac = _facility_index_for(command_id)
     if fac is None:
         return None
@@ -1487,20 +1421,21 @@ def calculate_training_gain(
                     sid, EFFECT_TRAINING_IF_CARDS_IN_FACILITY, unique_lv,
                     cards_in_facility=count + npc_supporter_count)
 
-    # Kept OUT of stat_bonus/sp_bonus on purpose (user-confirmed 2026-08-16):
-    # a song's Extra Stat Gain bonus scales with friendship ONLY, not with
-    # mood/training_effect/char_count/growth the way a support card's own
-    # flat bonus does -- it needs its own multiplier term below rather than
-    # joining the support-card total that gets the full stack.
-    song_stat_bonus = [int((extra_stat_bonus or {}).get(stat_name, 0) or 0)
-                       for stat_name in STAT_NAMES]
-    song_sp_bonus = int((extra_stat_bonus or {}).get("skill_point", 0) or 0)
+    # 113's other kinds, like Light Hello's energy cut below: while a friendship training happens
+    # in the facility, 30127 adds mood +60 (JP 30182 training +15). Game data; no recording holds them.
+    if any_friendship and support_card_levels:
+        for sid, _bond in in_facility_cards:
+            unique_lv = support_card_levels.get(sid)
+            if unique_lv:
+                total_mood_effect += friendship_granted(sid, unique_lv, EFFECT_MOOD)
+                total_training_effect += friendship_granted(sid, unique_lv, EFFECT_TRAINING)
 
-    # Grand Live's Friendship Bonus: one multiplier on the friendship product,
-    # and ONLY when a rainbow actually triggered -- it is a "friendship training
-    # gain" bonus, so a training with no friendship card gets nothing from it.
-    if any_friendship and scenario_friendship_bonus:
-        final_friendship_bonus *= 1 + (int(scenario_friendship_bonus) / 100)
+    song_pct = int(scenario_friendship_bonus or 0) if any_friendship else 0
+    song_rows = {}
+
+    def song_row(name, gain):
+        flat = int((extra_stat_bonus or {}).get(name, 0) or 0)
+        return flat + ((gain + flat) * song_pct + 50) // 100
 
     final_mood_effect = 1 + (BASE_MOOD_MULTS[motivation] * ((total_mood_effect / 100) + 1) / 100)
     final_training_effect = 1 + (total_training_effect / 100)
@@ -1513,19 +1448,29 @@ def calculate_training_gain(
         if base_stats[i] == 0:
             continue
         base_val = base_stats[i] + stat_bonus[i]
-        raw_val = math.floor(
+        raw_val = floor_gain(
             base_val * final_friendship_bonus * final_mood_effect
             * final_training_effect * final_char_count
             * ((growth[i] / 100) + 1)
-            + song_stat_bonus[i] * final_friendship_bonus
         )
-        result[stat_name] = _apply_stat_cap(raw_val, current_stats.get(stat_name, 0), max_stats.get(stat_name, 9999))
+        # 100 at most per training, before the halving past 1200 (real: a raw 110 shows 50; the
+        # Japanese scenarios measured the same cap)
+        raw_val = min(100, raw_val)
+        current, cap = current_stats.get(stat_name, 0), max_stats.get(stat_name, 9999)
+        result[stat_name] = _apply_stat_cap(raw_val, current, cap)
+        song = song_row(stat_name, raw_val)
+        if song:        # halved past 1200 on top of the gain; a full stat keeps its row at 0
+            song_rows[stat_name] = _apply_stat_cap(song, current + result[stat_name], cap)
 
     sp_raw = base_sp + sp_bonus
-    result["skill_point"] = math.floor(
+    result["skill_point"] = floor_gain(
         final_friendship_bonus * final_mood_effect * final_training_effect * final_char_count * sp_raw
-        + song_sp_bonus * final_friendship_bonus
     )
+    song = song_row("skill_point", result["skill_point"])
+    if song:
+        song_rows["skill_point"] = song
+    if extra_stat_bonus or scenario_friendship_bonus:
+        result["song_bonus"] = song_rows
     # already signed (negative = vital cost); the cards present adjust it
     # 113's cut multiplies in before the one floor: 21 x 0.90 x 0.70 = 13 (64/64 real Grand Live screens)
     result["energy_cost"] = training_energy(
@@ -1533,6 +1478,18 @@ def calculate_training_gain(
         extra_down_pct=friendship_energy_down_pct if any_friendship else 0)
 
     return result
+
+
+# A gain's product floors with this much added: 22.99968 shows 23 (eps >= 3.2e-4), 13.9995135 shows 13
+# (eps < 4.87e-4). Real: every one of 334,524 gain rows of the five Global careers (URA 72,998, Unity Cup
+# 31,639, Grand Live 44,503, Trackblazer 89,056, Grand Masters 96,328); float32, any multiplication
+# order, 3, 4 or 6 decimals do not fit them all. Every career's own gain rounds here; a scenario's
+# bonus on top of it keeps its own floor.
+GAIN_EPSILON = 4e-4
+
+
+def floor_gain(raw: float) -> int:
+    return int(math.floor(raw + GAIN_EPSILON))
 
 
 def _apply_stat_cap(stat_inc: int, current: int, max_stat: int) -> int:
@@ -1544,8 +1501,9 @@ def _apply_stat_cap(stat_inc: int, current: int, max_stat: int) -> int:
     if current >= MAX_STAT_1200_HALVING:
         actual = stat_inc / 2
     elif current + stat_inc > MAX_STAT_1200_HALVING:
+        # the part above 1200 is halved, but never below 1 (as below)
         over = (current + stat_inc) - MAX_STAT_1200_HALVING
-        actual = (MAX_STAT_1200_HALVING - current) + (over / 2)
+        actual = (MAX_STAT_1200_HALVING - current) + max(1, over / 2)
     else:
         actual = stat_inc
 

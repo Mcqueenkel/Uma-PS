@@ -38,11 +38,9 @@ because Global's master.mdb lacks both -- see tools/build_story_branches.py):
       alternative, 3 = one of N arms (or, alone in its slot, a goal an event
       ADDS -- Curren's Tenno Sho (Spring)), 7 = a goal an event adds.
 
-Timing: the one real capture of a branch story (`docs/tachyon switch`) has
-Agnes Tachyon's "Report: A Clear Gaze" on turn 32, the turn after her
-Satsuki Sho goal (31) and two turns before the branch it decides (33/34).
-fire_turn() generalises that: two turns before the branch, but never before
-the goal ahead of it has been run.
+Timing: a branch story that is one of the trainee's chapters plays on its
+chapter turn (see fire_turn); one that is not, two turns before the branch, but
+never before the goal ahead of it has been run.
 """
 from __future__ import annotations
 
@@ -72,8 +70,14 @@ DR_ALTERNATE = 2
 # A lone row with one of these is a goal that only exists once an event adds it.
 _ADDED_GOAL_DR = (3, 7)
 
-# Two turns ahead of the branch, as in the Tachyon capture (turn 32 for 33/34).
+# Two turns ahead of the branch, for a branch story without a chapter turn of its own.
 LEAD_TURNS = 2
+
+# Matikanefukukitaru's two fortunes: the server draws the arm (real: 7 draws of
+# the first came out 1,1,2,2,3,3,1 and 5 of the second 2,2,2,2,3) and serves one
+# choice carrying it as select_index. Other select_index roots have a rule of
+# their own (Agnes Tachyon's mood) or no recording.
+DRAWN_ROOTS = frozenset({501056303, 501056311})
 
 # The shared camp-end beats have a fixed turn, which is what anchors chara 1132's
 # "Summer Camp (Year 2) Ends" (show_clear 4) to her Classic-autumn branch rather
@@ -296,14 +300,17 @@ def branch_stories(chara_id: int, race_set_id: int) -> dict:
         out[story_id] = BranchStory(story_id, choices, by_select, sorts, first)
 
     # Choice roots: any story a condition row gates on a gain_select or
-    # select_index value, plus story_root's own list.
-    roots = {r["story_id"] for r in _data().get("roots") or () if lo <= r["story_id"] <= hi}
-    roots |= {p for p, kids in children.items() if lo <= p <= hi
-              and any(g or s for _c, g, s in kids)}
+    # select_index value, plus story_root's own list. One outside that list has
+    # its first answer only: Ines Fujin's 501031325 came with a single choice
+    # and no goal change in 44 of 44 real careers.
+    listed = {r["story_id"] for r in _data().get("roots") or () if lo <= r["story_id"] <= hi}
+    roots = listed | {p for p, kids in children.items() if lo <= p <= hi
+                      and any(g or s for _c, g, s in kids)}
     for root in sorted(roots):
         kids = children.get(root, ())
         by_select = not any(g for _c, g, _s in kids) and any(s for _c, _g, s in kids)
-        values = sorted({(s if by_select else g) for _c, g, s in kids} - {0})
+        values = sorted({(s if by_select else g) for _c, g, s in kids} - {0}) \
+            if root in listed else [1]
         anchor = anchor_turn(chara_id, race_set_id, root)
         choices = [_pick_arms(chara_id, race_set_id,
                               _descendants(children, root, by_select, v), anchor)
@@ -334,21 +341,34 @@ def added_goal_ids(chara_id: int, race_set_id: int) -> frozenset:
     return frozenset(lone & targeted)
 
 
+@functools.lru_cache(maxsize=256)
+def undecided_groups(race_set_id: int) -> dict:
+    """{sort_id: arms} of the groups made of determine_race 3 rows only: a goal
+    with no default, which joins the list once the goal ahead of it is done
+    (real: absent from 8 of 8 starts of charas 1005 and 1056, added from the
+    turn after the previous goal; see single_mode_team._settle_branch_arms)."""
+    return {sort_id: tuple(group) for sort_id, group in sorted(_groups(race_set_id).items())
+            if len(group) > 1 and all(a.dr == 3 for a in group)}
+
+
 def start_route(chara_id: int, race_set_id: int, ids) -> list:
     """The route a career STARTS on: one arm per branch group, and no goal
-    that an event has yet to add.
+    that is still open or that an event has yet to add.
 
     The arm is master's default (determine_race 1) where the group has one --
     Curren Bouquet starts on the Kyoto Kinen and her event moves her to the
     Nikkei Sho, which is what the client's own production says happens.
     determine_race_for_generate, which this used to key off, marks the arm a
     GENERATED career runs, and disagrees with determine_race 1 in five groups
-    (charas 1109, 1132, 1134, 1135, 1144). Groups with no default row keep the
-    old rule."""
+    (charas 1109, 1132, 1134, 1135, 1144). Groups with no default row are left
+    out, see undecided_groups."""
     ids = [int(i) for i in ids]
     drop = set(added_goal_ids(chara_id, race_set_id))
-    for group in _groups(race_set_id).values():
+    for sort_id, group in _groups(race_set_id).items():
         if len(group) < 2:
+            continue
+        if sort_id in undecided_groups(race_set_id):
+            drop |= {a.id for a in group}
             continue
         pick = (next((a for a in group if a.dr == DR_DEFAULT), None)
                 or next((a for a in group if a.gen == 0), None)
@@ -358,7 +378,12 @@ def start_route(chara_id: int, race_set_id: int, ids) -> list:
 
 
 def fire_turn(race_set_id: int, bs: BranchStory) -> int:
-    """The turn a branch story with no natural trigger is due on."""
+    """The turn a branch story with no natural trigger is due on: its chapter
+    turn where it has one (real: 1005 turn 31, 1009 turn 34, 1032 turn 32, 16 of
+    16 careers), else LEAD_TURNS ahead of the branch."""
+    chapter = dict(chapter_stories(bs.story_id // 1000 % 10000)).get(bs.story_id)
+    if chapter:
+        return chapter
     before = [a.turn for a in route_rows(race_set_id)
               if a.turn < bs.first_turn and a.sort_id not in bs.sort_ids]
     floor = (max(before) + 1) if before else 2
@@ -367,12 +392,16 @@ def fire_turn(race_set_id: int, bs: BranchStory) -> int:
 
 def effects_for_choice(race_set_id: int, bs: BranchStory, index: int) -> list:
     """race_change effects for choice `index` (0-based), naming the exact route
-    row so a same-race group (Ardan's two Tenno Sho rows) lands on the right one."""
+    row so a same-race group (Ardan's two Tenno Sho rows) lands on the right one.
+    A later goal of the same choice that is still open joins when its turn comes
+    (Fuji Kiseki's second goal: real, only after the first was run)."""
     if not 0 <= index < len(bs.choices):
         return []
     by_id = {a.id: a for a in route_rows(race_set_id)}
+    later = undecided_groups(race_set_id)
     return [{"type": "race_change", "race_instance_id": by_id[i].inst, "route_race_id": i}
-            for i in bs.choices[index] if i in by_id]
+            for n, i in enumerate(bs.choices[index])
+            if i in by_id and (n == 0 or by_id[i].sort_id not in later)]
 
 
 # --- CHAPTER BEATS ------------------------------------------------------------
@@ -444,7 +473,8 @@ def gate_met(story_id: int, played, choices) -> bool:
     """Whether `story_id`'s condition set is satisfied. `played` holds the
     stories served this career; `choices` maps a story to the choice picked on
     it (gain_select). An ungated story is always met. A select_index condition
-    (a server-picked story arm) is never met: nothing here picks those."""
+    (an arm the server drew) is never met here: the raffle's Hot Spring Getaway and
+    Matikanefukukitaru's draws are served by their own code."""
     gate = _gates().get(story_id)
     if gate is None:
         return True

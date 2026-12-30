@@ -66,9 +66,7 @@ GROUND TRUTH (captures/, upstream=="real", plus master.mdb):
   off the bond rank itself. Raising love_point IS the feature.
 
 WHAT IS EXTRAPOLATED (flagged, per this codebase's usual posture):
-  * career_love_points above rank 18. No capture exists for an S+/U-rank
-    finish, so the ladder CLAMPS at 18 rather than inventing a payout for
-    the whole second (UG..USS) letter ladder.
+  * career_love_points above rank 28: 19 like every recorded rank from UG up.
   * A lock_type this module cannot evaluate leaves the profile row LOCKED,
     the same way stories._lock_ok refuses what it cannot prove.
 """
@@ -93,10 +91,8 @@ _LOCK_NONE = 0
 _LOCK_BOND = 1          # note_profile lock_value = required bond rank
 _LOCK_OWN_CARD = 2      # note_profile lock_value = a card_id you must own
 
-# Highest career-finish payout any capture shows (rank 17 and 18 both -> 18).
-# See the module docstring: the ladder is clamped here rather than
-# extrapolated into the U-rank letters.
-_CAREER_LOVE_MAX = 18
+# Every rank from UG up pays 19 (ranks 19-28, 19 of 19 finishes).
+_CAREER_LOVE_MAX = 19
 _CAREER_LOVE_BASE = 9   # letter index 1 (G) -> 10
 
 
@@ -135,8 +131,8 @@ def love_cap(chara_id: int) -> int:
 def career_love_points(rank_id: int) -> int:
     """Bond points a completed career pays out, from its final rank id (a
     single_mode_rank row). The letter ladder: G=10 .. B=15, A=16, S=17,
-    SS=18, clamped there -- see the module docstring for the captured fits
-    and why the clamp."""
+    SS=18, UG and everything above 19 (real: 150 of 150 finishes; the caller
+    applies a running bond campaign)."""
     letter_index = (int(rank_id or 0) + 1) // 2          # 17,18 -> 9 (SS)
     if letter_index <= 0:
         return 0

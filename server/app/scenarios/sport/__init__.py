@@ -49,6 +49,7 @@ class Sport(Scenario):
     # chain is 101006 -> 2 or 10 -> the ending (207027 / 207028) -> the deck
     # cards' and the trainee's own endings: no Director or Reporter sendoff.
     uses_fixed_schedule = False
+    camp_lists_rest = False             # no real camp screen recorded yet
     has_versus_npc = False
     debut_reporter_event = 0
     has_director_ending = False

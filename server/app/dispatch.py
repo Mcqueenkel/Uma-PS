@@ -26,7 +26,9 @@ from . import concerts
 from . import config
 from . import event_gallery
 from . import master_data
+from . import region
 from . import scenarios
+from . import skill_evolution
 from . import state as state_store
 from .fixtures import store as fixtures
 from .handlers import conditions
@@ -172,10 +174,9 @@ NOOP_SUCCESS = {
 # screen over the URA career and softlocked. result_code 205 makes the client
 # show a plain error and stay on the setup screen instead.
 # (single_mode_live/start and single_mode_free/start are NOT here any more --
-# Grand Live and Trackblazer are implemented, see HANDLERS above. Everything
+# Grand Live, Trackblazer and Grand Masters are implemented, see HANDLERS above. Everything
 # still listed is a scenario we genuinely don't serve.)
 _UNSUPPORTED_STARTS = ("single_mode_team/start_team",
-                       "single_mode_venus/start",
                        "single_mode_pioneer/start", "single_mode_arc/start",
                        "single_mode_grand_masters/start",
                        "single_mode_project_l/start")
@@ -279,6 +280,7 @@ def _newest_capture(endpoint: str):
 # no proxy, no client mod.
 _UNHANDLED_SEEN: set[str] = set()
 _UNHANDLED_DUMPED: set[str] = set()
+_DEBUG_DUMP = os.environ.get("UMA_DEBUG_DUMP") == "1"
 
 
 def _fallback_response(endpoint: str) -> dict:
@@ -509,7 +511,7 @@ def handle_decoded(endpoint_path: str, payload: dict, presented_sid: bytes | Non
             "device", "device_id", "device_name", "graphics_device_name",
             "ip_address", "platform_os_version", "carrier", "keychain",
             "locale", "button_info", "dmm_viewer_id", "dmm_onetime_token",
-            "steam_id", "steam_session_ticket",
+            "steam_id", "steam_session_ticket", "password",
         }
         interesting = {k: v for k, v in payload.items() if k not in _boilerplate}
         log.debug("REQUEST %s payload=%s", endpoint, interesting)
@@ -637,7 +639,7 @@ def handle_decoded(endpoint_path: str, payload: dict, presented_sid: bytes | Non
             # the scenario off.
             single_mode_team.CURRENT_ENDPOINT.set(endpoint)
             conditions.begin_request()
-            response = handler(payload) if handler is not None else _fallback_response(endpoint)
+            response = handler(payload) if handler is not None else copy.deepcopy(_fallback_response(endpoint))      # the steps below write into it
             custom_support.pin_career(endpoint, payload, response)
             # A one-shot condition guard (JP ポジティブ思考 / 幸運体質) spent
             # during this request is reported here, whichever handler spent it.
@@ -647,6 +649,11 @@ def handle_decoded(endpoint_path: str, payload: dict, presented_sid: bytes | Non
                 data["not_down_parameter_info"] = guards
             response = _apply_version_compat(endpoint, response)
             response = single_mode_team.sync_chara_info(viewer_id, endpoint, response)
+            if region.CURRENT_REGION.get() != "jp":
+                try:
+                    skill_evolution.stamp(viewer_id, endpoint, payload, response)
+                except Exception:
+                    log.exception("skill evolution rows failed; serving without them")
             if endpoint.startswith("single_mode"):
                 # A scenario's song-bearing story (Onsen's endings, Ramen's
                 # 極 festival) unlocks its Concert Theater song on the reply
@@ -683,9 +690,10 @@ def handle_decoded(endpoint_path: str, payload: dict, presented_sid: bytes | Non
     if result_code not in (None, ResultCode.RESULT_CODE_OK):
         log.info("RESULT %s -> %s %s", endpoint, result_code, describe(result_code))
 
-    # TEMP DEBUG: dump single_mode training-screen responses so we can diff the
-    # exact response that crashes the client against a known-good capture.
-    if endpoint.startswith("single_mode") and ("check_event" in endpoint or "exec_command" in endpoint or "get_choice_reward" in endpoint or "load" in endpoint):
+    # Debug dumps into debug_responses/, off unless UMA_DEBUG_DUMP=1 (they grew
+    # by a file per career request with no limit). First: the training-screen
+    # responses, to diff one that crashes the client against a good capture.
+    if _DEBUG_DUMP and endpoint.startswith("single_mode") and ("check_event" in endpoint or "exec_command" in endpoint or "get_choice_reward" in endpoint or "load" in endpoint):
         try:
             import json as _json, os as _os
             _dbg = _os.path.join(_os.path.dirname(_os.path.dirname(_os.path.dirname(__file__))), "debug_responses")
@@ -723,12 +731,12 @@ def handle_decoded(endpoint_path: str, payload: dict, presented_sid: bytes | Non
         except Exception:
             pass
 
-    # TEMP DEBUG: endpoints whose REAL request shape is unverified (no genuine
+    # Second: endpoints whose REAL request shape is unverified (no genuine
     # capture -- multi_race_reserve was never captured at all; gain_skills'
     # one capture has a mislabeled request body, see handle_gain_skills).
     # Dump the FULL raw request+response verbatim (not the chara_info-focused
     # summary above) so the first live use confirms the true field names.
-    if ("multi_race_reserve" in endpoint or "gain_skills" in endpoint
+    if (_DEBUG_DUMP and ("multi_race_reserve" in endpoint or "gain_skills" in endpoint
             or "minigame_end" in endpoint or "gacha/exec" in endpoint
             or "gacha/limit_exchange" in endpoint
             or "jukebox/" in endpoint
@@ -744,7 +752,7 @@ def handle_decoded(endpoint_path: str, payload: dict, presented_sid: bytes | Non
             # back broken. Only legend_race/index was ever captured, so the
             # other eight are dump.cs shapes -- log the real traffic.
             or "legend_race/" in endpoint
-            or "training_challenge/" in endpoint
+            or "training_challenge/" in endpoint)
             # every never-before-seen unhandled endpoint, once per run
             or (endpoint in _UNHANDLED_SEEN and endpoint not in _UNHANDLED_DUMPED)):
         _UNHANDLED_DUMPED.add(endpoint)

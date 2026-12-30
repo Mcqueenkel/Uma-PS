@@ -632,6 +632,19 @@ def _grant_honor_in_state(st: dict, honor_id: int) -> bool:
     return False
 
 
+def new_honors(full_state: dict) -> list:
+    """notifications.new_honor_data_array: the titles earned since honor/index
+    was last opened, by id. Every real Global reply repeats them until then
+    (73,032 career replies; none right after honor/index)."""
+    st = full_state.get(HONOR_STATE_KEY)
+    if not isinstance(st, dict):
+        return []
+    seen = time.strftime("%Y-%m-%d %H:%M:%S",
+                         time.localtime(max(st.get("last_checked_time") or 0, 86400)))
+    return [{"honor_id": int(h), "create_time": t}
+            for h, t in sorted(st["honors"].items(), key=lambda kv: int(kv[0])) if t > seen]
+
+
 def grant_honor(viewer_id, honor_id: int) -> bool:
     """Plain hook for other systems (career finish, missions, admin): earn an
     epithet. Validates against master honor_data; idempotent. Does its own

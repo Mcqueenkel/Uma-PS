@@ -41,9 +41,10 @@ SCENARIO_ID = 1
 # THE TURNS. 'Holding an Event!' is EARLY March of the Classic year (turn 29),
 # not Late (30) -- 15/15 careers ack it on 29. 53 and 65 are new here: those two
 # beats did not exist at all, so a third of URA's scenario chain never played.
-# Keyed on the POST-action turn (ctx.advanced_turn), which is the turn number
-# the client is on when it acks a play_timing 1 beat -- the acked current_turn
-# above is that same number.
+# TWO KINDS (11 of 11 recorded Global careers for each of the 11 beats). The
+# seven in _CLOSING_BEATS close the turn they are keyed on: they play after its
+# race or training, with that reply's own timing (3 / 6). The other four open
+# theirs (play_timing 1), so they are queued by the action before it.
 #
 # NO FAN GATES. The wiki's 50,000 / 100,000 / 240,000 requirements are not what
 # the server does: career_log_20260711_223106 fires 1018 on turn 45 with 31,154
@@ -64,8 +65,12 @@ SCENARIO_ID = 1
 # career_events' docstring: an event served with the wrong count is exactly the
 # failure that file was restructured to prevent.
 SKILL_IRON_WILL = 200441           # 'Iron Will' (text_data cat 47)
+_DIRECTOR_BOND = {"type": "npc_bond", "target_id": 102, "chara_id": 9002, "value": "+5"}
+_CLOSING_BEATS = {1016, 1017, 1018, 1019, 1020, 1021, 1022}
 URA_FIXED_BEATS: dict = {
     # turn: (event_id, short_story_id, effects | None for a choiceless cutscene)
+    # The Reporter's introduction; she trains from the next turn.
+    13: (1016, 400001404, [_DIRECTOR_BOND]),
     29: (1017, 400001405, [{"type": "mood", "value": "+1"}]),
     # 'Summer Plans' (story 400000041) -- the camp announcement, two turns
     # before each summer camp (37-40 and 61-64). Two master rows, 2729 and
@@ -75,10 +80,10 @@ URA_FIXED_BEATS: dict = {
     45: (1018, 400001406, [
         {"type": "wisdom", "value": "+20"},
         {"type": "skill_points", "value": "+20"},
-        # "+3 levels if scenario link is active" -- scenario link is not modelled
-        # anywhere yet, so the base 1 level is granted.
+        # "+3 levels if scenario link is active" -- no recorded career had a link
+        # character, so the base 1 level (11 of 11) is granted to everyone.
         {"type": "skill_hint", "skill_id": SKILL_IRON_WILL, "value": 1}]),
-    48: (1019, 400001407, [{"type": "skill_points", "value": "+30"}]),
+    48: (1019, 400001407, [{"type": "skill_points", "value": "+30"}, _DIRECTOR_BOND]),
     # 'Hot Duo, Cool Snack' (story 400001419, master row id 102004/102006 --
     # the 102xxx band is the one place event_id IS single_mode_story_data.id,
     # confirmed on all six rows of the family). A Happy Meek beat that plays
@@ -88,16 +93,12 @@ URA_FIXED_BEATS: dict = {
     # on 102006, the rest clipped at max_vital. The "no payout" this used to
     # say was read off a digest pairing that dropped the energy column.
     39: (102004, 400001419, [{"type": "energy", "value": "+30"}]),
-    # 1020 and 1021 have no recorded payout anywhere -- master.mdb has the
-    # stories but no reward table for this class (same as the race rewards and
-    # the Director's sendoff), and the bot logs record acks, not effects. Served
-    # with none rather than an invented amount; fill them in when a capture or
-    # the user supplies real values.
+    # 1020 and 1021 pay nothing (22 of 22 recorded).
     53: (1020, 400001408, None),
     59: (1028, 400000041, None),
     63: (102006, 400001419, [{"type": "energy", "value": "+30"}]),
     65: (1021, 400001409, None),
-    72: (1022, 400001410, [{"type": "skill_points", "value": "+30"}]),
+    72: (1022, 400001410, [{"type": "skill_points", "value": "+30"}, {**_DIRECTOR_BOND, "value": "+10"}]),
 }
 
 
@@ -128,16 +129,17 @@ def ura_fixed_beats(ctx: CE.Ctx) -> list:
     # appear in their captures -- serving them in Grand Live put a "URA
     # Finale" announcement in the middle of a Grand Concert run. The
     # scenario= filter above is what keeps them here now.
-    # The turn key stays ctx.advanced_turn (the POST-action turn): the corpus
-    # confirms that IS the turn number the client acks these on. Grand Live's
-    # table keys on ctx.turn instead, because its beats are timed off a
-    # different response kind.
-    entry = URA_FIXED_BEATS.get(ctx.advanced_turn)
-    if not entry:
-        return []
+    # No two of its turns are neighbours, so at most one entry matches.
+    entry = URA_FIXED_BEATS.get(ctx.turn)
+    closing = bool(entry) and entry[0] in _CLOSING_BEATS
+    if not closing:
+        entry = URA_FIXED_BEATS.get(ctx.advanced_turn)
+        if not entry or entry[0] in _CLOSING_BEATS:
+            return []
     event_id, story_id, effects = entry
     return [CE.Event(
-        event_id=event_id, story_id=story_id, play_timing=1,
+        event_id=event_id, story_id=story_id, play_timing=6 if closing else 1,
+        timing_from_endpoint=closing,
         # None = a choiceless cutscene (1020/1021/1027/1028); [] = one
         # acknowledge slot with no payout. Both are wire-measured, see above.
         choices=[] if effects is None else [CE.Choice(effects=list(effects))],
@@ -148,6 +150,18 @@ def ura_fixed_beats(ctx: CE.Ctx) -> list:
         once_key=_fixed_once_key(event_id, story_id),
         priority=CE.PRIO_SCENARIO,
     )]
+
+
+@CE.producer("ura_golden_popularity", priority=CE.PRIO_SCENARIO, scenario=SCENARIO_ID)
+def ura_golden_popularity(ctx: CE.Ctx) -> list:
+    """'Golden Popularity' closes the first race that leaves 50,000 fans, before
+    the Reporter's article adds its own (11 of 11 recorded careers; two that
+    raced to 49,927 and 49,983 got it a race later). It pays nothing."""
+    if (ctx.chara_info.get("fans") or 0) < 50000 or not ctx.race_history \
+            or ctx.race_history[-1].get("turn") != ctx.turn:
+        return []
+    return [CE.Event(event_id=1029, story_id=400001413, play_timing=6, timing_from_endpoint=True,
+                     choices=[CE.Choice(effects=[])], chara_id=0, once_key="ura_fixed:400001413")]
 
 
 # 'SUMMER PLANS' IS NOT URA-ONLY. The camp announcement (1027 before the

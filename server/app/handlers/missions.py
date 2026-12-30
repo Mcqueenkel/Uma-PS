@@ -313,7 +313,7 @@ import functools
 import logging
 
 from .. import master_data
-from .. import patch
+from .. import patch, region
 from .. import state as state_store
 from . import bond, collection, login_bonus, registry, shop, stories, trained_chara
 from .stories import _grant_reward
@@ -561,7 +561,9 @@ def _parse_mdb_datetime(value) -> int | None:
         dt = datetime.datetime.strptime(value.strip(), "%Y/%m/%d %H:%M:%S")
     except ValueError:
         return None
-    return int(dt.timestamp())
+    # Global's dates are UTC, JP's are JST -- never this machine's own zone.
+    hours = 9 if region.CURRENT_REGION.get() == "jp" else 0
+    return int(dt.replace(tzinfo=datetime.timezone(datetime.timedelta(hours=hours))).timestamp())
 
 
 def _is_active(row, now_ts: int) -> bool:
@@ -1054,7 +1056,7 @@ def _exec_count_for(viewer_id, full_state: dict, row) -> int:
     if ctype == _COND_WATCH_SPECIFIC_SONG:
         # "Watch <song>" (cv1=live_id -- confirmed 2026-08-19: grand_live impl's
         # own MAKE_DEBUT_LIVE_ID=1006 matches mission 600603's cv1=1006
-        # exactly, same for GIRLS_LEGEND_U_LIVE_ID=1029/mission 600417). Was
+        # exactly, same for Girls' Legend U: 1029/600417, 1036/600626). Was
         # THIS song ever in a performed setlist (song_ids), not merely
         # learned -- distinct from SpecificSongObtained (100077)'s "owned".
         genuine = _genuine_roster(viewer_id, full_state)

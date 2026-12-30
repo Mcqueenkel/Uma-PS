@@ -11,6 +11,7 @@ pub struct Course {
     pub lane_max: f32, pub master: Value, pub events: Vec<Event>,
     pub corners: Vec<Segment>, pub straights: Vec<Segment>, pub slopes: Vec<Segment>,
     pub first_move: f32, pub empty_in_move: bool,
+    last_corner: Option<Segment>,
 }
 impl Course {
     pub fn load(assets: &Assets, id: i32) -> Result<Self, String> {
@@ -22,7 +23,7 @@ impl Course {
             turn: m["turn"].as_i64().ok_or("course turn")? as i32,
             lane_max: m["float_lane_max"].as_i64().ok_or("course lane maximum")? as f32 * 0.0001,
             master: m.clone(), events: vec![], corners: vec![], straights: vec![], slopes: vec![],
-            first_move: 0.0, empty_in_move: false };
+            first_move: 0.0, empty_in_move: false, last_corner: None };
         let mut pending: Option<(f32, i32)> = None;
         for object in cs["event_asset"]["objects"].as_array().ok_or("course events")? {
             for p in object["fields"]["courseParams"].as_array().ok_or("courseParams")? {
@@ -55,6 +56,7 @@ impl Course {
         } else if let Some(corner) = c.corners.first().filter(|x| x.start > 0.0) {
             c.first_move = corner.start; c.empty_in_move = true;
         }
+        c.last_corner = c.corners.iter().rev().find(|s| s.number > 3 && c.distance-s.start <= 1000.0).cloned();
         // InitCourseEvent sorts the cached event list by distance with List.Sort.
         // Equal-distance event order therefore follows .NET's unstable introsort.
         crate::netsort::sort(&mut c.events, &|a,b| {
@@ -76,6 +78,6 @@ impl Course {
         self.corners.iter().rev().find(|s| s.number == n && n > 0)
     }
     pub fn final_corner(&self) -> Option<&Segment> {
-        self.corners.iter().rev().find(|s| s.number > 3 && self.distance-s.start <= 1000.0)
+        self.last_corner.as_ref()
     }
 }

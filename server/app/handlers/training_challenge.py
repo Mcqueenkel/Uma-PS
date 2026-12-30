@@ -167,7 +167,7 @@ def scenario_values(full, record):
     legs = facts.get("trackblazer_climax_legs") or []
     return {2000: int((full.get("unity_cup") or {}).get("bursts") or 0),
             3000: sum(i.get("result_state") == 2 for i in gl.get("lives_done", []) if i.get("live_type", 0) <= 4),
-            3001: len([i for i in gl.get("songs", []) if i != 1029]),
+            3001: len([i for i in gl.get("songs", []) if i not in (1029, 1036)]),
             4000: sum(r.get("player_rank") == 1 for r in legs),
             4001: int(facts.get("trackblazer_climax_rank") == 1)}
 

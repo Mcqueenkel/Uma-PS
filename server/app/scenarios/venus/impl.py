@@ -1,7 +1,9 @@
-"""GRAND MASTERS (scenario 5, JP only) -- グランドマスターズ -継ぐ者達へ- -- the mechanics.
+"""GRAND MASTERS (scenario 5) -- グランドマスターズ -継ぐ者達へ- -- the mechanics.
 
-docs/JP_GRAND_MASTERS_SCENARIO.md is the spec this implements, section for
-section (7 real careers, the single_mode_venus_* tables, the JP client dump):
+First written from notes on 7 real JP careers, the single_mode_venus_* tables
+and the JP client dump; the § numbers here are sections of those notes, which
+are not in this repo. Everything with a "real" count next to it was measured on
+the Global server's recordings (tools/fidelity/venus.py replays them).
 
     knowledge fragments: the per-command offer, grants, fusion   §3.2-§3.4
     the Goddess' Wisdom and the goddess levels                     §3.5, §4
@@ -10,14 +12,13 @@ section (7 real careers, the single_mode_venus_* tables, the JP client dump):
     the special races and the GM final                             §7, §8
 
 and builds the venus_data_set every career response carries (data_set).
-Rules the captures do not settle are tagged [INFERRED] where they are applied;
-§16 of the guide lists them.
+Rules the captures do not settle are tagged [INFERRED] where they are applied.
 """
 
 from __future__ import annotations
 
-import copy
 import logging
+import math
 import random
 
 from ... import career_events as CE
@@ -32,37 +33,45 @@ FIRST_OFFER_TURN = 3            # fragments start with the tutorial (400005000)
 SUMMER_TURNS = frozenset({37, 38, 39, 40, 61, 62, 63, 64})
 LATE_LEVELUP_TURN = 73          # 205110 up to turn 72, 205111 from 73
 
-# The fragment offer (§3.2) -- fitted over 1,828 offers in 6 careers.
-# A training's type favours the facility's own gain targets plus SP, at about
-# 4:1 against the rest [FIT]; outing / rest / race are uniform.
+# The fragment offer (§3.2). A friendship training always offers one of its facility's own types,
+# evenly (2,063 of 2,073 real); any other training weighs them 3 to 1 against the rest (11,092 real
+# rows: 3.1, the same at every facility level). Outing / rest / race are uniform.
 FAVOURED_TYPES = {101: (1, 3, 6), 105: (2, 4, 6), 102: (2, 3, 6), 103: (1, 3, 4, 6), 106: (1, 5, 6)}
-FAVOURED_WEIGHT = 4
-# x2: a friendship training always (wit only sometimes: 12/21), a goal race
+FAVOURED_WEIGHT = 3
+# x2: a friendship training always (wit only sometimes), a goal race
 # always; outing / rest / an optional race at random [FIT].
-WIT_BOOST_CHANCE = 12 / 21
-BOOST_CHANCE = {3: 0.23, 7: 0.18, 4: 0.36}
-# A fused part keeps the LEFT part's type this often [FIT 143/192; wiki 80:20].
-LEFT_TYPE_CHANCE = 0.75
+WIT_BOOST_CHANCE = 0.46                         # 310/675 real
+BOOST_CHANCE = {3: 0.20, 7: 0.20, 4: 0.20}      # 453/2,313, 445/2,178, 345/1,779 real
+# A fused part keeps the LEFT part's type this often [16,163 of 20,122 real].
+LEFT_TYPE_CHANCE = 0.80
 
-# Facility levels (§6): points per event, a level every 12 [FIT 97.7%].
-POINTS_TRAINING = 2
-POINTS_FRAGMENT = 1
-POINTS_RACE_WIN = 9
-POINTS_RACE_LOSS = 5
-POINTS_PER_LEVEL = 12
+# Facility levels (§6): points per event, a level every 30. A failed or a camp training pays
+# nothing. Replayed over whole real careers: 2,765 of 2,765 facility levels.
+POINTS_TRAINING = 5
+POINTS_FRAGMENT = 3
+POINTS_RACE_WIN = 20
+POINTS_RACE_LOSS = 10
+POINTS_PER_LEVEL = 30
 MAX_LEVEL = 5
 
-# The special races (§7): named runners are single_mode_npc's <chara>900 rows
-# times a per-race factor (captured to +-2%: GUR 0.68, WBC 1.19, SWBC 2.02,
-# GM 2.17); the recurring rivals use their own rows. [FIT; §16 #11]
-RACE_FACTOR = {50001: 0.68, 50002: 1.19, 50003: 2.02, 50004: 2.17}
-RACE_JITTER = 0.03
-NAMED_COUNT = {50001: 6, 50002: 15, 50003: 15, 50004: 12}
-RIVAL_ROWS = {50001: {2002: 2002902},
-              50002: {2002: 2002904, 2003: 2003902},
-              50003: {2002: 2002903, 2001: 2001903, 2003: 2003903},
-              50004: {2002: 2002903, 2001: 2001904, 2003: 2003903}}
-OPTIONAL_RIVALS = {50002: (2003,), 50003: (2003,), 50004: (2003,)}
+# The special races (§7): every runner is its single_mode_npc row x (base + 0..width), per stat, the
+# base in speed / stamina / power / guts / wit order (real: 13,686 of 13,686 runners in 824 fields).
+FIELD_FACTOR = {50001: ((0.65, 0.70, 0.65, 0.65, 0.65), 0.05),
+                50002: ((1.19, 1.19, 1.19, 1.12, 1.155), 0.035),
+                50003: ((2.00,) * 5, 0.05),
+                50004: ((2.15,) * 5, 0.05)}
+GUR_NAMED = 7                   # the rivals included, then mobs; the other races seat only named runners
+# A rival runs when her row is A on the race's ground and distance (real: 824 of 824 fields).
+RIVAL_ROWS = {50001: (2002902, 2003902),
+              50002: (2002904, 2003902),
+              50003: (2001903, 2002903, 2003903),
+              50004: (2001904, 2002903, 2003903)}
+# Where the real pool of named runners before the GM final is not "B or better" (GUR + WBC + SWBC:
+# 476 turf middle, 202 mile, 35 dirt mile, 21 short and 7 long fields): charas who run anyway, charas
+# who never do. The server's own list, in no table of master.mdb.
+POOL_ALSO = {(1, "short"): (1065,), (1, "mile"): (1032,), (2, "mile"): (1052, 1053),
+             (1, "long"): (1026, 1033, 1050, 1063)}
+POOL_NEVER = {(1, "mile"): (1017, 1023, 1034, 1050, 1072), (1, "middle"): (1053,), (2, "mile"): (1034,)}
 BOSS_ROWS = (9040901, 9041901, 9042901)
 # The category tie order (VIP wiki; 24/24 races): turf short > mile > middle >
 # long > dirt short > mile > middle > long.
@@ -88,7 +97,8 @@ def _blank() -> dict:
         "active": {},                # this turn's wisdom: {chara_id, group, turn}
         "uses": [],                  # past tables, one per spirit_use (venus_spirit_history)
         "offers": {"turn": 0, "rows": []},
-        "points": {str(c): 0 for c in formula.TRAINING_COMMANDS},
+        "level_points": {str(c): 0 for c in formula.TRAINING_COMMANDS},
+        "retries": 0,                # races run again with a continue
         "shown_levels": {},          # facility -> the level already announced
         "sprace": {},                # the special race being run
         "races": [],                 # venus_race_history_array
@@ -117,6 +127,8 @@ def state(full_state: dict) -> dict:
     if not _STATE_KEYS <= st.keys():  # an older save: add what it lacks
         for k, v in _blank().items():
             st.setdefault(k, v)
+        for k, v in (st.pop("points", None) or {}).items():   # it counted 12 points a level
+            st["level_points"][k] = int(v) * 5 // 2
     return st
 
 
@@ -194,9 +206,9 @@ def wisdom_ready(st: dict) -> bool:
 
 
 def offers_blocked(st: dict, turn: int) -> bool:
-    """No fragment is offered on turns 1-2, while a wisdom waits to be used,
-    or on the turn one was used (§3.4)."""
-    return (int(turn) < FIRST_OFFER_TURN or wisdom_ready(st)
+    """No fragment is offered on turns 1-2, on the final's turn, while a wisdom
+    waits to be used, or on the turn one was used (§3.4)."""
+    return (int(turn) < FIRST_OFFER_TURN or int(turn) >= M.FINAL_TURN or wisdom_ready(st)
             or int((st.get("active") or {}).get("turn") or 0) == int(turn))
 
 
@@ -213,8 +225,9 @@ def slot_bonus(st: dict) -> dict:
 
 
 def _fuse(full_state: dict, st: dict, target: int) -> None:
-    left, right = slot(st, M.FUSION[target][0]), slot(st, M.FUSION[target][1])
-    if not left or not right or slot(st, target):
+    left = slot(st, M.FUSION[target][0])
+    right = left and slot(st, M.FUSION[target][1])
+    if not right or slot(st, target):
         return
     rng = rng_for(full_state, "fuse", st["fragments_total"], target)
     if target == M.WISDOM_SLOT:
@@ -222,16 +235,14 @@ def _fuse(full_state: dict, st: dict, target: int) -> None:
         if a == b:
             goddess = a
         else:
-            # the colour most of the eight fragments carry; a tie is a coin
-            count: dict = {}
+            # one of the two crystals' goddesses: the one more of the eight fragments
+            # carry, a tie is a coin (1,063 real mixed wisdoms: never the third goddess)
+            count = {a: 0, b: 0}
             for n in M.FRAGMENT_SLOTS:
                 s = slot(st, n)
-                if s:
-                    g = M.goddess_of(s[0])
-                    count[g] = count.get(g, 0) + 1
-            best = max(count.values(), default=0)
-            tied = sorted(g for g, c in count.items() if c == best)
-            goddess = tied[0] if len(tied) == 1 else rng.choice(tied)
+                if s and M.goddess_of(s[0]) in count:
+                    count[M.goddess_of(s[0])] += 1
+            goddess = rng.choice((a, b)) if count[a] == count[b] else max(count, key=count.get)
         st["slots"][str(target)] = [goddess, 0]
         return
     goddess = M.goddess_of(left[0])
@@ -259,7 +270,7 @@ def add_fragment(full_state: dict, sid: int, count: int = 1) -> int:
         landed += 1
         fac = M.TYPE_FACILITY.get(M.type_of(sid))
         if fac:
-            st["points"][str(fac)] = int(st["points"].get(str(fac), 0)) + POINTS_FRAGMENT
+            st["level_points"][str(fac)] = int(st["level_points"].get(str(fac), 0)) + POINTS_FRAGMENT
         for target in (9, 10, 11, 12, 13, 14, 15):
             _fuse(full_state, st, target)
     if landed:
@@ -279,18 +290,20 @@ def spirit_info_array(st: dict) -> list:
 
 # =============================================================== offers ===
 
-def _roll_type(rng: random.Random, command_id: int, ctype: int) -> int:
+def _roll_type(rng: random.Random, command_id: int, ctype: int, friend: bool = False) -> int:
     types = list(range(1, 7))
     if ctype != 1:
         return rng.choice(types)
     fav = FAVOURED_TYPES.get(command_id, ())
+    if friend:
+        return rng.choice(fav)
     return rng.choices(types, weights=[FAVOURED_WEIGHT if t in fav else 1 for t in types])[0]
 
 
 def roll_offers(full_state: dict, chara_info: dict, turn: int, home_commands) -> list:
     """This turn's pre-rolled fragment per command (§3.2), once per turn.
-    Rows are [command_type, command_id, spirit_id, is_boost]; the camp's
-    trainings go out under their base ids, and camp rest has none."""
+    Rows are [command_type, base command_id, spirit_id, is_boost], one per
+    command; command_info_rows serves those the screen has enabled."""
     st = state(full_state)
     if int(st["offers"].get("turn") or 0) == int(turn) and st["offers"].get("rows") is not None:
         return st["offers"]["rows"]
@@ -298,7 +311,6 @@ def roll_offers(full_state: dict, chara_info: dict, turn: int, home_commands) ->
     if not offers_blocked(st, turn):
         rng = rng_for(full_state, "offer", turn)
         seven = fragments_held(st) >= 7
-        camp = int(turn) in SUMMER_TURNS
         goal = _is_goal_turn(chara_info, turn)
         all_friend = wisdom_on(st, turn, M.BYERLEY)
         trainings = {formula.SUMMER_TO_BASE.get(int(c.get("command_id") or 0), int(c.get("command_id") or 0)): c
@@ -307,21 +319,20 @@ def roll_offers(full_state: dict, chara_info: dict, turn: int, home_commands) ->
             if cid not in trainings:
                 continue
             goddess = rng.choice(M.GODDESSES)
-            type_ = _roll_type(rng, cid, 1)
             partners = trainings[cid].get("training_partner_array") or ()
             served = int(trainings[cid].get("command_id") or cid)
             boost = formula.is_friendship_training(chara_info, served, partners, all_friend)
+            type_ = _roll_type(rng, cid, 1, boost)
             if boost and cid == 106:
                 boost = rng.random() < WIT_BOOST_CHANCE
             rows.append([1, cid, M.spirit_id(goddess, type_), int(boost and not seven)])
-        if not camp:
-            for ctype, cid in ((3, 0), (4, 401), (7, 701)):
-                goddess = rng.choice(M.GODDESSES)
-                type_ = _roll_type(rng, cid, ctype)
-                boost = rng.random() < BOOST_CHANCE.get(ctype, 0)
-                if ctype == 4 and goal:
-                    boost = True
-                rows.append([ctype, cid, M.spirit_id(goddess, type_), int(boost and not seven)])
+        for ctype, cid in ((3, 0), (4, 401), (7, 701)):
+            goddess = rng.choice(M.GODDESSES)
+            type_ = _roll_type(rng, cid, ctype)
+            boost = rng.random() < BOOST_CHANCE.get(ctype, 0)
+            if ctype == 4 and goal:
+                boost = True
+            rows.append([ctype, cid, M.spirit_id(goddess, type_), int(boost and not seven)])
     st["offers"] = {"turn": int(turn), "rows": rows}
     return rows
 
@@ -335,7 +346,7 @@ def _is_goal_turn(chara_info: dict, turn: int) -> bool:
 
 def offer_for(st: dict, turn: int, ctype: int, command_id: int):
     """(spirit_id, count) the command taken on `turn` earns, or None."""
-    if int(st["offers"].get("turn") or 0) != int(turn):
+    if int(st["offers"].get("turn") or 0) != int(turn) or offers_blocked(st, turn):
         return None
     cid = formula.SUMMER_TO_BASE.get(int(command_id or 0), int(command_id or 0))
     if ctype == 3:
@@ -346,11 +357,21 @@ def offer_for(st: dict, turn: int, ctype: int, command_id: int):
     return None
 
 
-def command_info_rows(st: dict, turn: int) -> list:
-    if int(st["offers"].get("turn") or 0) != int(turn):
+def command_info_rows(st: dict, turn: int, home_info: dict) -> list:
+    """One row per enabled training, outing (as id 0), race and rest of the screen, under the id
+    it is served with, 601-605 in camp; no x2 once seven fragments are held (8,414 of 8,414 real)."""
+    if int(st["offers"].get("turn") or 0) != int(turn) or offers_blocked(st, turn):
         return []
-    return [{"command_type": r[0], "command_id": r[1], "spirit_id": r[2], "is_boost": r[3]}
-            for r in st["offers"].get("rows") or ()]
+    rows = {(r[0], r[1]): r for r in st["offers"].get("rows") or ()}
+    seven, out = fragments_held(st) >= 7, {}
+    for c in (home_info or {}).get("command_info_array") or ():
+        ctype = int(c.get("command_type") or 0)
+        cid = 0 if ctype == 3 else int(c.get("command_id") or 0)
+        row = rows.get((ctype, formula.SUMMER_TO_BASE.get(cid, cid)))
+        if row and c.get("is_enable"):
+            out[ctype, cid] = {"command_type": ctype, "command_id": cid, "spirit_id": row[2],
+                               "is_boost": 0 if seven else row[3]}
+    return [out[k] for k in sorted(out)]
 
 
 # =============================================================== wisdom ===
@@ -420,7 +441,7 @@ def owed_levels(full_state: dict) -> list:
     st = state(full_state)
     out = []
     for cmd in formula.TRAINING_COMMANDS:
-        target = min(MAX_LEVEL, 1 + int(st["points"].get(str(cmd), 0)) // POINTS_PER_LEVEL)
+        target = min(MAX_LEVEL, 1 + int(st["level_points"].get(str(cmd), 0)) // POINTS_PER_LEVEL)
         have = max(facility_level(full_state, cmd), int(st["shown_levels"].get(str(cmd), 1)))
         for lv in range(have + 1, target + 1):
             out.append((cmd, lv))
@@ -447,7 +468,7 @@ def raise_facility(full_state: dict, chara_info: dict, command_id: int, lv: int)
 def add_race_points(full_state: dict, won: bool) -> None:
     st = state(full_state)
     for cmd in formula.TRAINING_COMMANDS:
-        st["points"][str(cmd)] = int(st["points"].get(str(cmd), 0)) + (
+        st["level_points"][str(cmd)] = int(st["level_points"].get(str(cmd), 0)) + (
             POINTS_RACE_WIN if won else POINTS_RACE_LOSS)
 
 
@@ -464,7 +485,7 @@ def refresh_preview(full_state: dict, chara_info: dict, home_info: dict, card_le
     st = state(full_state)
     turn = served_turn(full_state, chara_info)
     commands = [c for c in (home_info or {}).get("command_info_array") or ()]
-    before = (copy.deepcopy(st["preview"]), copy.deepcopy(st["offers"]))
+    before = (st["preview"], st["offers"])  # both are replaced below, never changed in place: no copy needed
     flags = preview_flags(st, turn)
     fb = slot_bonus(st)
     g = training_pct(st)
@@ -537,14 +558,6 @@ def pick_program(race_group: int, race_history, rng: random.Random) -> int:
     return rng.choice(pool) if pool else 0
 
 
-def race_num(race_group: int, program_id: int) -> int:
-    """venus_race_history_array.race_num = (race - 1) x 5 + k [OPEN, §7.2]:
-    k taken as the distance class 1 short .. 4 long, 5 dirt."""
-    course = M.program_course(program_id) or (1, 2000)
-    k = 5 if course[0] == 2 else ("short", "mile", "middle", "long").index(_category(course[1])) + 1
-    return (SPRACE_INDEX.get(race_group, 1) - 1) * 5 + k
-
-
 def announce(full_state: dict, chara_info: dict, turn: int) -> dict:
     """The announcement resolves: the program, weather and ground are drawn
     and ps 12 follows (§2.3)."""
@@ -575,46 +588,80 @@ def race_condition(st: dict, turn: int):
     return []
 
 
-def _named_rows(chara_ids, suffix: int = 900) -> list:
+def _npc_rows(row_ids) -> list:
     from ... import master_data
-    if not chara_ids:
-        return []
-    marks = ",".join("?" * len(chara_ids))
+    marks = ",".join("?" * len(row_ids))
     return [dict(r) for r in master_data.query(
-        f"SELECT * FROM single_mode_npc WHERE id IN ({marks})",
-        tuple(int(c) * 1000 + suffix for c in chara_ids))]
+        f"SELECT * FROM single_mode_npc WHERE id IN ({marks}) ORDER BY id", tuple(row_ids))]
 
 
-def _npc_row(row_id: int) -> dict | None:
+def _fits(row: dict, ground: int, distance: int, ground_floor: int, distance_floor: int) -> bool:
+    return (int(row["proper_ground_dirt" if ground == 2 else "proper_ground_turf"]) >= ground_floor
+            and int(row[_smt()._distance_col(distance)]) >= distance_floor)
+
+
+def _career_rivals(chara: int) -> set:
+    """The charas a career meets as scripted rivals: they stay out of GUR, WBC and SWBC (real: 0 of
+    743 fields). A condition_type 2 row with a turn does not count (those 26 runners are there)."""
     from ... import master_data
-    r = master_data.query_one("SELECT * FROM single_mode_npc WHERE id=?", (int(row_id),))
-    return dict(r) if r else None
+    return {int(r["rival_chara_id"]) for r in master_data.query(
+        "SELECT rival_chara_id FROM single_mode_rival WHERE chara_id=? AND (condition_type!=2 OR turn=0)", (chara,))}
 
 
-def _named_opponent(row: dict, factor: float, rng: random.Random, index: int) -> dict:
-    """A named runner as the real special races serve one: card_id 0, the
-    chara's own dress, stats = its npc row x the race factor."""
-    smt = _smt()
+def named_pool(race_group: int, program_id: int, chara_info: dict) -> list:
+    """The npc rows a special race draws its named runners from: the charas with a <chara>900 row,
+    in that row for the GM final and in their base row (chara x 10) before it, B or better on the
+    distance and C or better on the ground. ponytail: the real server favours some of them about
+    2.5 to 1; which ones is in no table, so ours draws evenly."""
+    from ... import master_data
+    trainee = int(chara_info.get("card_id") or 0) // 100
+    final = race_group == 50004
+    out = {trainee} if final else {trainee} | _career_rivals(trainee)
+    charas = [int(r["chara_id"]) for r in master_data.query(
+        "SELECT chara_id FROM single_mode_npc WHERE id = chara_id * 1000 + 900 "
+        "AND chara_id BETWEEN 1000 AND 1999 ORDER BY id")]
+    ground, distance = M.program_course(program_id) or (1, 2000)
+    key = (ground, _category(distance))
+    also, never = ((), ()) if final else (POOL_ALSO.get(key, ()), POOL_NEVER.get(key, ()))
+    return [r for r in _npc_rows([c * 1000 + 900 if final else c * 10 for c in charas if c not in out])
+            if r["chara_id"] not in never and (r["chara_id"] in also or _fits(r, ground, distance, 5, 6))]
+
+
+def _runner(opp: dict, row: dict, race_group: int, rng: random.Random) -> dict:
+    """The race's own numbers on a named runner or a mob: rounded up, one of her best styles, and in
+    GUR 1-3 skills short (real: 511 / 486 / 489 named runners)."""
+    base, width = FIELD_FACTOR[race_group]
+    for stat, col, b in zip(("speed", "stamina", "power", "guts", "wiz"),
+                            ("speed", "stamina", "pow", "guts", "wiz"), base):
+        opp[stat] = math.ceil(int(row[col]) * (b + rng.uniform(0, width)))
+    styles = [int(row[f"proper_running_style_{s}"]) for s in ("nige", "senko", "sashi", "oikomi")]
+    opp["running_style"] = rng.choice([i for i, v in enumerate(styles, 1) if v == max(styles)])
+    skills = _smt()._npc_skills(row)
+    if race_group == 50001:
+        keep = max(0, len(skills) - rng.randint(1, 3))
+        skills = [skills[i] for i in sorted(rng.sample(range(len(skills)), keep))]
+    opp["skill_array"] = skills
+    opp["motivation"] = rng.randint(int(row["motivation_min"]), int(row["motivation_max"]))
+    return opp
+
+
+def _named_opponent(row: dict, race_group: int, rng: random.Random) -> dict:
+    """A named runner as the real special races serve one: no card, and the plain
+    dress in GUR, her row's own dress in the other three."""
     chara = int(row["chara_id"])
     out = {
         "viewer_id": 0, "trainer_name": "", "owner_viewer_id": 0,
         "trained_chara_id": int(row["id"]), "single_mode_chara_id": int(row["id"]),
-        "nickname_id": 0, "card_id": 0, "mob_id": 0, "chara_id": chara,
-        "rarity": 3, "talent_level": 1, "skill_array": smt._npc_skills(row),
-        "running_style": smt._npc_running_style(row),
-        "race_dress_id": int(row.get("race_dress_id") or chara * 100 + 1),
+        "nickname_id": 0, "card_id": None, "mob_id": 0, "chara_id": chara,
+        "rarity": 3, "talent_level": 1,
+        "race_dress_id": 1 if race_group == 50001 else int(row.get("race_dress_id") or chara * 100 + 1),
     }
-    for stat, col in (("speed", "speed"), ("stamina", "stamina"), ("power", "pow"),
-                      ("guts", "guts"), ("wiz", "wiz")):
-        out[stat] = max(1, round(int(row[col]) * factor * rng.uniform(1 - RACE_JITTER, 1 + RACE_JITTER)))
     for k in ("proper_distance_short", "proper_distance_mile", "proper_distance_middle",
               "proper_distance_long", "proper_running_style_nige", "proper_running_style_senko",
               "proper_running_style_sashi", "proper_running_style_oikomi",
               "proper_ground_turf", "proper_ground_dirt"):
         out[k] = int(row.get(k) or 1)
-    lo, hi = int(row.get("motivation_min") or 4), int(row.get("motivation_max") or 5)
-    out["motivation"] = rng.randint(min(lo, hi), max(lo, hi))
-    return out
+    return _runner(out, row, race_group, rng)
 
 
 def race_field(full_state: dict, chara_info: dict, program_id: int, count: int) -> list | None:
@@ -623,34 +670,17 @@ def race_field(full_state: dict, chara_info: dict, program_id: int, count: int) 
                   if int(program_id) in {p for p, _g, _d in M.group_programs(g)}), 0)
     if not group or count <= 0:
         return None
-    smt = _smt()
-    rng = random.Random(f"venus-field:{CE.career_salt(full_state)}:{program_id}:{turn_of(chara_info)}")
-    factor = RACE_FACTOR[group]
-    trainee = int(chara_info.get("card_id") or 0) // 100
-    out: list = []
-    if group == 50004:
-        for row_id in BOSS_ROWS:
-            row = _npc_row(row_id)
-            if row:
-                out.append(_named_opponent(row, factor, rng, len(out)))
-    for chara, row_id in RIVAL_ROWS[group].items():
-        if chara in OPTIONAL_RIVALS.get(group, ()) and rng.random() < 0.5:
-            continue
-        row = _npc_row(row_id)
-        if row and chara != trainee:
-            out.append(_named_opponent(row, factor, rng, len(out)))
-    from ... import master_data
-    pool = [int(r["chara_id"]) for r in master_data.query(
-        "SELECT chara_id FROM single_mode_npc WHERE id % 1000 = 900 AND chara_id BETWEEN 1000 AND 1999")]
-    pool = sorted(c for c in set(pool) if c != trainee)
-    rng.shuffle(pool)
-    want = max(0, min(count - len(out), NAMED_COUNT[group]))
-    for row in _named_rows(pool[:want]):
-        out.append(_named_opponent(row, factor, rng, len(out)))
-    rest = count - len(out)
-    if rest > 0:
-        out += smt._mob_opponents(chara_info, rest)
-    return out[:count]
+    rng = rng_for(full_state, "field", program_id, turn_of(chara_info))
+    ground, distance = M.program_course(program_id)
+    rows = _npc_rows(BOSS_ROWS) if group == 50004 else []
+    rows += [r for r in _npc_rows(RIVAL_ROWS[group]) if _fits(r, ground, distance, 7, 7)]
+    pool = named_pool(group, program_id, chara_info)
+    seats = min(count, GUR_NAMED) if group == 50001 else count
+    rows += rng.sample(pool, max(0, min(len(pool), seats - len(rows))))
+    out = [_named_opponent(row, group, rng) for row in rows]
+    mobs = _smt()._mob_opponents(chara_info, count - len(out), program_id=program_id, named_taken=count)
+    by_id = {r["id"]: r for r in _npc_rows([o["trained_chara_id"] for o in mobs])}
+    return (out + [_runner(o, by_id[o["trained_chara_id"]], group, rng) for o in mobs])[:count]
 
 
 def reward_effects(full_state: dict, chara_info: dict, race_group: int, won: bool,
@@ -679,6 +709,9 @@ def reward_effects(full_state: dict, chara_info: dict, race_group: int, won: boo
         rng = rng_for(full_state, "strategy", turn)
         for skill in style_hints(chara_info, running_style, idx, rng):
             effects.append({"type": "skill_hint", "skill_id": skill, "value": "+1"})
+    if idx == 3:
+        from . import producers
+        effects += producers.gold_hint(full_state, producers.CUP_GOLD)
     effects.append({"type": "npc_bond", "target_id": 102, "value": "+5"})
     return effects
 
@@ -733,12 +766,19 @@ def npc_partners(chara_info: dict) -> list:
             if int(r["chara_id"]) not in deck_charas]
 
 
-def command_info_array(st: dict, home_info: dict, turn: int) -> list:
-    """The bonus line, per command in home order (non-training ones empty)."""
+def command_info_array(st: dict, chara_info: dict, home_info: dict, turn: int) -> list:
+    """The bonus line, per command in home order (non-training ones empty). The energy given back
+    shows what it leaves her: 23 energy, a cost of 26 and 5 back end at 2, so 2 (every real screen)."""
     rows = []
     for c in (home_info or {}).get("command_info_array") or ():
         ctype, cid = int(c.get("command_type") or 0), int(c.get("command_id") or 0)
         params = preview_bonus(st, turn, cid) if ctype == 1 else []
+        cost = sum(p["value"] for p in c.get("params_inc_dec_info_array") or () if p["target_type"] == formula.TARGET_ENERGY)
+        left = int(chara_info.get("vital") or 0) + cost
+        for p in params:
+            if p["target_type"] == formula.TARGET_ENERGY:
+                p["value"] = max(0, left + p["value"]) - max(0, left)
+        params = [p for p in params if p["value"]]
         rows.append({"command_type": ctype, "command_id": cid, "params_inc_dec_info_array": params})
     return rows
 
@@ -751,12 +791,13 @@ def data_set(full_state: dict, chara_info: dict, home_info: dict, *,
         "race_start_info": race_start_info,
         "race_scenario": race_scenario,
         # The real Global server fills this on every reply, races included; never null.
-        "command_info_array": command_info_array(st, home_info, turn),
+        "command_info_array": command_info_array(st, chara_info, home_info, turn),
         "evaluation_info_array": evaluation_array(chara_info),
         "spirit_info_array": spirit_info_array(st),
         "venus_spirit_active_effect_info_array": active_rows(st, turn),
-        "venus_chara_info_array": [{"chara_id": g, "venus_level": level(st, g)} for g in M.GODDESSES],
-        "venus_chara_command_info_array": command_info_rows(st, turn),
+        "venus_chara_info_array": [] if turn < FIRST_OFFER_TURN else [       # real: empty on turns 1-2
+            {"chara_id": g, "venus_level": level(st, g)} for g in M.GODDESSES],
+        "venus_chara_command_info_array": command_info_rows(st, turn, home_info),
         "venus_race_condition": race_condition(st, turn),
         "venus_race_history_array": [dict(r) for r in st["races"]],
         "race_reward_info": race_reward_info,

@@ -663,10 +663,40 @@ def _owned_bonus(full_state: dict, event_id: int, now: int) -> tuple[int, int]:
 
     Exact on 67 real Global finishes over events 1021-1023 (62/63, 60/50, 25/147),
     the same whatever was trained or equipped."""
+    best = _best_bonus(full_state, event_id, now)
+    return tuple(sum(b for b, side, _ in best.values() if side == want) for want in (0, 1))
+
+
+def career_lists(viewer_id, full_state: dict, chara_info: dict) -> tuple[list, list]:
+    """(story_event_mission_list, story_event_chara_bonus_list) of a career start or
+    load. Real: the running event's race missions (won, placed), claimed or not, until
+    the event closes, and until its last training day the best owned card per event
+    character, or the borrowed one when that gives more (702 of 702 starts)."""
+    from . import collection
+    now = patch._servertime()
+    event_id = _active_event_id(now)
+    if event_id is None:
+        return [], []
+    races = {r["id"] for r in _event_mission_rows(event_id) if r["mission_type"] == missions._CAREER_MISSION_TYPE
+             and r["condition_type"] in missions._CAREER_MISSION_CONDITIONS}
+    lent = next((c for c in chara_info.get("support_card_array") or () if c.get("position") == 6), {})
+    best = _best_bonus(full_state, event_id, now)
+    rental = _best_bonus({collection.SUPPORT_CARD_KEY: [lent]}, event_id, now) if lent else {}
+    bonus = []
+    for chara in sorted({*best, *rental}):
+        mine, theirs = best.get(chara, (0, 0, 0)), rental.get(chara, (0, 0, 0))
+        value, side, card = max(mine, theirs, key=lambda b: b[0])
+        bonus.append({"chara_id": chara, "card_type": side + 1, "card_id": card, "bonus": value,
+                      "is_rental": int(theirs[0] > mine[0])})
+    return [m for m in event_missions(viewer_id, full_state, event_id) if m["mission_id"] in races], bonus
+
+
+def _best_bonus(full_state: dict, event_id: int, now: int) -> dict:
+    """chara_id -> (bonus, 0 uma / 1 support, card id): the best card owned."""
     from . import collection
     umas = {c["card_id"]: c for c in full_state.get(collection.CARD_LIST_KEY) or ()}
     supports = {c["support_card_id"]: c for c in full_state.get(collection.SUPPORT_CARD_KEY) or ()}
-    best: dict = {}                 # chara_id -> (bonus, 0 uma / 1 support)
+    best: dict = {}
     for side, table in ((0, "story_event_bonus_card"), (1, "story_event_bonus_support_card"),
                         (1, "story_event_bonus_group_support_card")):
         for row in master_data.query(f"SELECT * FROM {table} WHERE story_event_id=? AND start_date<=? AND end_date>=?",
@@ -677,8 +707,8 @@ def _owned_bonus(full_state: dict, event_id: int, now: int) -> tuple[int, int]:
             column = (f'limit_{max(0, min(4, int(owned.get("limit_break_count") or 0)))}' if side
                       else f'rarity_{max(1, min(5, int(owned.get("rarity") or 1)))}')
             if row[column] > best.get(row["chara_id"], (0, 0))[0]:
-                best[row["chara_id"]] = (row[column], side)
-    return tuple(sum(b for b, side in best.values() if side == want) for want in (0, 1))
+                best[row["chara_id"]] = (row[column], side, row["support_card_id"] if side else row["card_id"])
+    return best
 
 
 def _career_coins(total: int) -> tuple[list, list]:

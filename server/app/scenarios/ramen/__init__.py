@@ -46,6 +46,7 @@ class Ramen(Scenario):
     # arrives with 214001 and the Reporter with 214048 (single_mode_events.
     # NPC_UNLOCKS), both on this scenario's own calendar.
     uses_fixed_schedule = False
+    camp_lists_rest = False             # no real camp screen recorded yet
     has_versus_npc = False
     debut_reporter_event = 0
     # The real turn-78 chain is 101006 -> 10 -> 214037 -> 43 -> 6: URA's

@@ -62,8 +62,8 @@ GROUP_TYPE = 3
 
 # Suffix roles. Pal and group cards number their stories differently.
 PAL_FIRST, PAL_RANDOM, PAL_UNLOCK = 2, 3, 4
-PAL_CHAIN = range(5, 9)           # +5..+8, one per outing (show_progress_1 1..4;
-                                  # the New Year +11 is the gauge's 5th step)
+PAL_CHAIN = range(5, 9)           # +5..+8, one per outing (show_progress_1 1..4)
+                                  # the 5th is the card's own story, see _pal_dates
 PAL_FINALE = 11
 # The T78 sendoff: +9 when every date was walked, +10 when not. Never a date --
 # in 60+ JP careers they only ever play at the career's last turn (78, L'Arc
@@ -90,7 +90,12 @@ LINK_FINALE = 121
 # a turn. Served as a turn opener instead, the repeatable event advanced the
 # turn mid-chain, and in the Ramen finals the client hung on the empty home
 # screen after it (live-reported 2026-09-26, "期待していますね♪" on turn 73).
-LINK_WIRE = {30305: {LINK_FIRST: (21245, 6), LINK_UNLOCK: (21253, 1),
+LINK_WIRE = {# Global: Light Hello's SSR (Grand Live), Team Sirius and the Heirs, from the recorded real careers. Light Hello's unlock (+4) went out
+             # as both 10002 (8 times) and 21055 (4), so it stays on the generic envelope.
+             30052: {2: (21053, 6), 3: (21054, 6), 5: (21056, 6), 6: (21057, 6), 7: (21058, 6), 8: (21059, 6), 11: (21061, 1),
+                     830052001: (21060, 6)},
+             30067: {1: (21062, 6)}, 30081: {1: (21043, 6)},
+             30305: {LINK_FIRST: (21245, 6), LINK_UNLOCK: (21253, 1),
                      LINK_RANDOM: (21252, 6), LINK_FINALE: (21251, 1),
                      111: (21246, 6), 112: (21247, 6), 113: (21248, 6),
                      114: (21249, 6), 115: (21250, 6)},
@@ -159,7 +164,7 @@ def wire_ids(card_id: int, sid: int) -> tuple | None:
     if kit.get("wire"):
         return kit["wire"].get(sid - story_base(card_id))
     table = LINK_WIRE.get(card_id)
-    return table.get(sid - story_base(card_id)) if table else None
+    return (table.get(sid - story_base(card_id)) or table.get(sid)) if table else None
 
 # support_card_id -> the Pure Passion condition its group grants (text_data cat
 # 142: 100 "Team Sirius", 101 "Heirs to the Throne", 102 "Progenitors and
@@ -183,7 +188,7 @@ PURE_PASSION_TURNS_MAX = 5
 # card id; every other group card reads the defaults.
 #
 # JP SSR 30137 祖にして導く者 (Grand Masters' goddesses, members 9040/9041/9042),
-# read off 6 real careers (docs/JP_GRAND_MASTERS_SCENARIO.md §9):
+# read off 6 real careers:
 #   * each goddess's first outing is her +5+i story (005/006/007) and nothing
 #     else -- the 8090400xx stories under her chara band are random events;
 #   * once all three are done, outings with the card's own chara (Darley) play
@@ -192,22 +197,28 @@ PURE_PASSION_TURNS_MAX = 5
 #     out knowledge fragments), so it is not the kit's repeatable; +4
 #     (たった2つの預け先) is an ordinary random event;
 #   * Pure Passion ends through the shared 800001001 集中力の区切り (21081),
-#     lasts 2-6 turns, and is never granted by a random training roll;
+#     lasts 2-5 turns, and is never granted by a random training roll;
 #   * the wire ids per story.
 GROUP_KITS = {
     30137: {
         "after_members": (20, 21), "after_partner": 9040,
         "random": None, "finale": None, "random_passion": False,
-        "passion_turns": (2, 6), "passion_end": 800001001,
+        "passion_turns": (2, 5), "passion_end": 800001001,
+        # From the grant to its end story (21081): 679 / 354 / 186 / 174 of 1405 real windows (12 longer).
+        # Not from which training story plays: hers always plays while it is up, half the time when not.
+        "passion_weights": {2: 0.49, 3: 0.25, 4: 0.13, 5: 0.13},
         "passion_end_wire": (21081, 1),
         "reserved": (1, 2, 3, 5, 6, 7, 20, 21, 30, 31, 32), "new_year": 32,
         "wire": {1: (21072, 6), 5: (21075, 6), 6: (21076, 6), 7: (21077, 6),
                  20: (21078, 6), 21: (21079, 6), 32: (21080, 1)},
-        # suffix -> GameTora event id: its names are Japanese while master.mdb may carry
-        # English titles, and then no title lookup finds them (the dates paid nothing).
-        # Checked against the real payouts of 66 careers (2026-12-15).
-        "events": {1: 1508, 2: 1509, 3: 1510, 4: 1511, 5: 1515, 6: 1516, 7: 1517,
-                   20: 1518, 21: 1519, 30: 1512, 31: 1513, 32: 1514},
+        # suffix -> the event's GameTora title: its names are Japanese while master.mdb may carry
+        # English titles, and then no title lookup finds them (the dates paid nothing). Keyed by
+        # title, not GameTora id: the English list's ids are 5 below the Japanese list's, so on
+        # Global the ids found another event or none (9 of 75 real payouts exact, 66 by title).
+        "events": {1: "女神たちの休息", 2: "真似び学ぶ三女神", 3: "三女神の気分転換トレーニング",
+                   4: "たった2つの預け先", 5: "偉大なる者と旅を", 6: "まるで魔法使いのように",
+                   7: "旋風の如き強さは", 20: "三女神から、彼女たちへ", 21: "彼女たちから、あなたたちへ",
+                   30: "果てしなき物語", 31: "いつか大輪に咲く君たちへ", 32: "女神さま、ひとやすみ"},
         # GameTora's +6 energy / +2 stats / +5 bond for the first meeting is not what the
         # game pays: 9 of 9 real ones gave +3 all stats, +10 energy and +10 bond at lv50.
         "effects": {1: [{"type": "energy", "value": "+8"}, {"type": "all_stats", "value": "+3"},
@@ -250,9 +261,9 @@ PURE_PASSION_TURN_WEIGHTS = {2: 0.32, 3: 0.30, 4: 0.23, 5: 0.11, 6: 0.05}
 
 
 def roll_passion_turns(card_id: int) -> int:
-    """Every group card (both measured cards, assumed for 30067/30081)."""
+    """A group card's own measured lengths, else the shared ones."""
     import random
-    turns, weights = zip(*PURE_PASSION_TURN_WEIGHTS.items())
+    turns, weights = zip(*(group_kit(card_id).get("passion_weights") or PURE_PASSION_TURN_WEIGHTS).items())
     return random.choices(turns, weights)[0]
 
 
@@ -517,6 +528,20 @@ def member_chain(card_id: int, member: int) -> tuple:
     return tuple(chain + sorted(extra))
 
 
+@functools.lru_cache(maxsize=64)
+def _pal_dates(card_id: int) -> tuple:
+    """A pal card's dates in order: the chara's +5..+8, then the card's own story
+    that master flags as step 5 of 5 (Light Hello SSR 830052001 "At Rainbow Cove",
+    Tazuna SSR 830021001, Kiryuin SR 820021001, Riko SSR 830036001; the R cards
+    have none). Real Global career: the 5th Light Hello outing served 830052001,
+    and the T78 sendoff was +9 (complete) only there, +10 after four."""
+    own = 800000000 + card_id * 1000
+    return tuple([story_base(card_id) + s for s in PAL_CHAIN if s in _existing_suffixes(card_id)]
+                 + [r["story_id"] for r in master_data.query(
+                     "SELECT DISTINCT story_id, show_progress_1 FROM single_mode_story_data WHERE show_progress_1>0 "
+                     "AND story_id BETWEEN ? AND ? ORDER BY show_progress_1", (own, own + 999))])
+
+
 def outing_story(card_id: int, partner_chara: int, step: int) -> int | None:
     """The story for going out with `partner_chara`. A pal card walks its own
     chain in order (step = how many outings with them already done); a group
@@ -524,8 +549,7 @@ def outing_story(card_id: int, partner_chara: int, step: int) -> int | None:
     if _link_chain(card_id):
         chain = list(_link_chain(card_id))
     elif is_pal(card_id):
-        chain = [story_base(card_id) + s for s in PAL_CHAIN
-                 if s in _existing_suffixes(card_id)]
+        chain = _pal_dates(card_id)
     else:
         chain = member_chain(card_id, partner_chara)
     return chain[step] if step < len(chain) else None
@@ -538,7 +562,7 @@ def outing_chain_len(card_id: int, partner_chara: int | None = None) -> int:
     if _link_chain(card_id):
         return len(_link_chain(card_id))
     if is_pal(card_id):
-        return len([s for s in PAL_CHAIN if s in _existing_suffixes(card_id)])
+        return len(_pal_dates(card_id))
     if partner_chara is not None:
         return len(member_chain(card_id, partner_chara))
     return sum(len(member_chain(card_id, m)) for m in group_members(card_id))

@@ -1,7 +1,8 @@
 """GRAND MASTERS (scenario 5) -- the training numbers: the home preview, its
 energy, and the scenario's bonus line on top of it.
 
-Fitted to the real JP server (docs/JP_GRAND_MASTERS_SCENARIO.md §5):
+Fitted to the real JP server; the Global recordings agree (tools/ps_vs_real.py for
+the preview, tools/fidelity/venus.py for the bonus line: 108,476 of 108,476):
 
     home   = Ramen's formula (ramen.formula.home_raw) on this scenario's own
              per-level base values (base SP 5); the group card 30137 rainbows
@@ -13,7 +14,7 @@ Fitted to the real JP server (docs/JP_GRAND_MASTERS_SCENARIO.md §5):
     bonus  = floor((home + F_t) x (1 + G/100)) - home   (F_t the slots' +N of
              type t, G the goddesses' training effect), halved above 1200 like
              Ramen's bonus                                          801/805
-    energy line = ceil(|shown cost| x Darley's energy-down% / 100)  1,412/1,412
+    energy line = ceil(|shown cost| x Darley's energy-down% / 100)
 """
 
 from __future__ import annotations
@@ -104,17 +105,8 @@ def home_line(chara_info: dict, command_id: int, level: int, partners, card_leve
     return {tt: RF.capped(v) for tt, v in raw.items()}
 
 
-def energy_down_factors(chara_info: dict, partners, card_levels=None) -> list:
-    out = []
-    for sid, bond in RF.facility_cards(chara_info, partners):
-        lv = int((card_levels or {}).get(sid) or RF.max_level(sid))
-        base = RF.card_effect(sid, tf.EFFECT_ENERGY_COST_DOWN, lv)
-        if base > 0:
-            out.append(1 - base / 100)
-        gated = tf.bond_gated_effect(sid, tf.EFFECT_ENERGY_COST_DOWN, bond, lv)
-        if gated > 0:
-            out.append(1 - gated / 100)
-    return out
+def energy_down_factors(chara_info: dict, partners, card_levels=None, rainbow: bool = False) -> list:
+    return RF.energy_down_factors(chara_info, partners, card_levels, rainbow)
 
 
 def base_energy(command_id: int, level: int, level6: bool = False) -> int:
@@ -132,7 +124,8 @@ def energy(chara_info: dict, command_id: int, level: int, partners, card_levels=
     base = base_energy(command_id, level, level6)
     if base < 0:
         mult = 1.0
-        for f in energy_down_factors(chara_info, partners, card_levels):
+        for f in energy_down_factors(chara_info, partners, card_levels,
+                                     is_friendship_training(chara_info, command_id, partners, all_friend)):
             mult *= f
         return -int(math.floor(-base * mult + 1e-9))
     # Wit gives energy, plus each friendship card's wit recovery (type 31) --

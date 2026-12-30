@@ -16,8 +16,6 @@ this ports):
 
 from __future__ import annotations
 
-import math
-
 from ... import training_formula as tf
 from ..ramen import formula as RF
 
@@ -47,7 +45,6 @@ ENERGY = {101: {1: -19, 2: -20, 3: -21, 4: -23, 5: -25}}
 ENERGY_DEFAULT = {1: -20, 2: -21, 3: -22, 4: -24, 5: -26}
 SUMMER_ENERGY = {601: -25, 602: -26, 603: -26, 604: -26, 605: 5}
 WIT_ENERGY = 5
-EPSILON = 5e-4                   # §7a: floor(raw + eps), 1.25e-4 <= eps < 9.5e-4
 
 # FRIENDS-POWER EFFECTS (§7): cook_power_effect_info_array value_2 by power,
 # stepping at the success_odds bands. A server table (not in master); every
@@ -96,7 +93,8 @@ def home_raw(chara_info: dict, command_id: int, level: int, partners, card_level
 
 
 def capped(raw: float) -> int:
-    return min(PREVIEW_CAP, int(math.floor(raw + EPSILON)))
+    # the shared floor(raw + 4e-4) lies in this scenario's own window (§7a: 1.25e-4 <= eps < 9.5e-4)
+    return min(PREVIEW_CAP, tf.floor_gain(raw))
 
 
 def home_gains(chara_info: dict, command_id: int, level: int, partners, card_levels=None) -> dict | None:

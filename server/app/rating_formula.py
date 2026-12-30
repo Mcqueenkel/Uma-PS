@@ -44,7 +44,7 @@ def _build_score_table():
         elif c % 50 == 0:
             idx += 1
         raw += _R1[idx]
-        table[c] = round(raw / 10)
+        table[c] = (raw + 5) // 10
 
     # Phase 2: 1201..2000
     raw = 38413
@@ -57,7 +57,7 @@ def _build_score_table():
         elif c % 10 == 0:
             idx += 1
         raw += _R2[idx]
-        table[c] = round(raw / 10)
+        table[c] = (raw + 5) // 10
 
     # Phase 3: 2001..MAX_STAT_VALUE
     raw = 142796
@@ -69,7 +69,7 @@ def _build_score_table():
             idx = 0
         raw += rate
         idx += 1
-        table[c] = round(raw / 10)
+        table[c] = (raw + 5) // 10
 
     return table
 
@@ -128,42 +128,37 @@ def get_rating(stats) -> int:
 _SKILL_GRADE: dict | None = None
 _SKILL_TAGS: dict = {}
 # skill_data.tag_id -> the trainee's aptitude that weighs the skill's grade.
+# Ground tags (501/502) are not weighed.
 _APTITUDE_TAGS = {101: "proper_running_style_nige", 102: "proper_running_style_senko",
                   103: "proper_running_style_sashi", 104: "proper_running_style_oikomi",
                   201: "proper_distance_short", 202: "proper_distance_mile",
-                  203: "proper_distance_middle", 204: "proper_distance_long",
-                  501: "proper_ground_turf", 502: "proper_ground_dirt"}
+                  203: "proper_distance_middle", 204: "proper_distance_long"}
 
 
-def _aptitude_weight(grade: int) -> float:
-    """S/A x1.1, B/C x0.9, D-F x0.8, G x0.7."""
-    return 1.1 if grade >= 7 else 0.9 if grade >= 5 else 0.8 if grade >= 2 else 0.7
+def _aptitude_weight(grade: int) -> int:
+    """Tenths: S/A x1.1, B/C x0.9, D-F x0.8, G x0.7."""
+    return 11 if grade >= 7 else 9 if grade >= 5 else 8 if grade >= 2 else 7
 
 
 def get_skill_score(skill_array, chara: dict | None = None) -> int:
     """Score contributed by a trainee's skills: master.mdb's
     skill_data.grade_value, summed.
 
-    Skills used to contribute NOTHING to the career score, so buying 25 of them
-    moved the number not at all (#36). Measured against 830 captured
-    trained_chara entries, stats + this sum lands a median ~3% under the real
-    rank_score (ratio 1.128 of the flat sum), so a per-skill multiplier we
-    can't see from master is still missing -- but that is a refinement on top
-    of the right quantity, where before the whole term was absent. Skills the
-    master doesn't know contribute 0 rather than raising.
+    Skills the master doesn't know contribute 0 rather than raising. Without
+    `chara` it is the flat sum, unweighed.
 
-    With `chara` (her aptitudes and rarity) it is the game's own count: a style /
-    distance / surface skill's grade is weighed by that aptitude, and her unique
-    skill counts 170 a level (120 below 3 stars). Within 5 points of the real
-    rank_score on 91% of 873 real trained umas (2026-12-15); the flat sum ran
-    ~370 low."""
+    With `chara` (her aptitudes and rarity) it is the game's own count: a
+    skill's grade is weighed by her best aptitude among its style tags times
+    her best among its distance tags, rounded half up, and her unique skill
+    counts 170 a level (120 below 3 stars). Exact on 968 of 968 real trained
+    umas (tools/fidelity_check.py)."""
     global _SKILL_GRADE
     if _SKILL_GRADE is None:
         from . import master_data
         _SKILL_GRADE = {r["id"]: r["grade_value"] or 0
                         for r in master_data.query("SELECT id, grade_value FROM skill_data")}
         _SKILL_TAGS.update({
-            r["id"]: (r["rarity"] or 0, [_APTITUDE_TAGS[int(t)] for t in str(r["tag_id"] or "").split("/")
+            r["id"]: (r["rarity"] or 0, [int(t) for t in str(r["tag_id"] or "").split("/")
                                          if t.isdigit() and int(t) in _APTITUDE_TAGS])
             for r in master_data.query("SELECT id, rarity, tag_id FROM skill_data")})
     total = 0
@@ -175,8 +170,11 @@ def get_skill_score(skill_array, chara: dict | None = None) -> int:
             if sid < 200000 and rarity >= 3:
                 level = int(s.get("level") or 1) if isinstance(s, dict) else 1
                 grade = (170 if int(chara.get("rarity") or 3) >= 3 else 120) * level
-            elif tags and chara.get(tags[-1]):
-                grade = round(grade * _aptitude_weight(int(chara[tags[-1]])))
+            else:
+                for kind in (1, 2):                  # style tags, distance tags
+                    grades = [int(chara.get(_APTITUDE_TAGS[t]) or 0) for t in tags if t // 100 == kind]
+                    grade *= _aptitude_weight(max(grades)) if any(grades) else 10
+                grade = (grade + 50) // 100
         total += grade
     return total
 

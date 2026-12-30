@@ -37,6 +37,8 @@ pub struct Params {
     pub fight_exit_hp_percent: f32,
     /// Global retains a duel partner at exactly the continuation distance.
     pub fight_exit_inclusive: bool,
+    /// Track closeness and start duels; false: only end them.
+    pub fight_entry: bool,
     /// Select the oldest eligible near partner before checking its duel history.
     pub fight_select_before_history: bool,
     pub fight_speed: [f32; 3], pub fight_accel: [f32; 3],
@@ -61,7 +63,7 @@ impl Default for Params {
             fight_distance: 3.0, fight_lane: 0.25, fight_time: 2.0,
             fight_speed_gap: 0.6, fight_order_percent: 50,
             fight_exit_distance: 5.0, fight_entry_hp_percent: 15.0,
-            fight_exit_hp_percent: 5.0, fight_exit_inclusive: true, fight_select_before_history: true,
+            fight_exit_hp_percent: 5.0, fight_exit_inclusive: true, fight_entry: true, fight_select_before_history: true,
             fight_speed: [200.0, 0.708, 0.0001],
             fight_accel: [160.0, 0.59, 0.0001], top_hp: [1.4, 3.6, 3.5, 7.7],
             top_requires_lead: 1, top_cohort: false, top_end_exit: false,
@@ -80,17 +82,17 @@ pub struct Mode {
 
 /// Square timer table in one allocation; `near[i][j]` reads like nested vectors.
 #[derive(Clone, Debug)]
-pub struct Near { n: usize, v: Vec<Option<f32>> }
+pub struct Near { n: usize, v: Vec<Option<f32>>, any: bool }
 impl Near {
-    pub fn new(n: usize) -> Self { Self { n, v: vec![None; n * n] } }
-    pub fn is_empty(&self) -> bool { self.v.iter().all(|t| t.is_none()) }
+    pub fn new(n: usize) -> Self { Self { n, v: vec![None; n * n], any: false } }
+    pub fn is_empty(&self) -> bool { !self.any }
 }
 impl std::ops::Index<usize> for Near {
     type Output = [Option<f32>];
     fn index(&self, i: usize) -> &Self::Output { &self.v[i * self.n..(i + 1) * self.n] }
 }
 impl std::ops::IndexMut<usize> for Near {
-    fn index_mut(&mut self, i: usize) -> &mut Self::Output { &mut self.v[i * self.n..(i + 1) * self.n] }
+    fn index_mut(&mut self, i: usize) -> &mut Self::Output { self.any = true; &mut self.v[i * self.n..(i + 1) * self.n] }
 }
 
 #[derive(Clone, Debug)]
@@ -150,7 +152,7 @@ pub fn step(old: &State, runners: &[Runner], course_distance: f32, dt: f32,
     assert!(course_distance > 0.0 && dt >= 0.0 && dt.is_finite());
     let mut next = State { modes: old.modes.clone(), top_fired: old.top_fired, near: Near::new(n), enter_seq: vec![] };
     // Every pair needs a runner on the final straight, so the table stays empty before it.
-    let any_final = runners.iter().any(|r| r.final_straight);
+    let any_final = p.fight_entry && runners.iter().any(|r| r.final_straight);
     let mut ready = false;
     let mut changes = Vec::new();
     // EndSection is 1-based: CompeteTop ends on entering the 9th section, at 8/24
@@ -260,15 +262,15 @@ pub fn step(old: &State, runners: &[Runner], course_distance: f32, dt: f32,
     // the lower index. RX_CFMODEL (research) = [target r=min rank, g=first gate, a=all,
     // n=NearList] [rank t=target, e=entrant, b=both, x=either] [s=either direction] [r=group
     // from min-rank partner]; "rt-" was the previous prototype.
-    let model: Vec<char> = crate::env::var("RX_CFMODEL").unwrap_or_else(|_| "nx-".into()).chars().collect();
+    let model = crate::env::var("RX_CFMODEL"); let model = model.as_deref().unwrap_or("nx-").as_bytes();
     let in_rank = |j: usize| runners[j].rank <= top_rank;
     let hp_ok = |i: usize| runners[i].hp >= runners[i].max_hp * p.fight_entry_hp_percent / 100.0;
     // Snapshot eligibility prevents runner iteration from changing entry checks.
-    let target_ok: Vec<bool> = (0..n).map(|j| hp_ok(j) &&
+    let target_ok: Vec<bool> = (0..if ready { n } else { 0 }).map(|j| hp_ok(j) &&
         (old.modes[j].fight || old.modes[j].fight_count == 0) &&
         (!old.modes[j].fight || next.modes[j].fight)).collect();
     let can_enter = |i: usize| old.modes[i].fight_count == 0 && hp_ok(i);
-    let rank_ok = |i: usize, j: usize| match model[1] {'t' => in_rank(j), 'e' => in_rank(i), 'b' => in_rank(i) && in_rank(j), _ => in_rank(i) || in_rank(j)};
+    let rank_ok = |i: usize, j: usize| match model[1] {b't' => in_rank(j), b'e' => in_rank(i), b'b' => in_rank(i) && in_rank(j), _ => in_rank(i) || in_rank(j)};
     let candidate = |i: usize, j: usize| i != j && can_enter(i) && hp_ok(j) && rank_ok(i, j) &&
         next.near[i][j].is_some_and(|t| t >= p.fight_time) &&
         (runners[i].speed - runners[j].speed).abs() <= p.fight_speed_gap;
@@ -279,19 +281,19 @@ pub fn step(old: &State, runners: &[Runner], course_distance: f32, dt: f32,
         // Global replay 88fcfd7e: an expired oldest partner blocks fallback;
         // the later entrant then starts the pair in the recorded event order.
         let qualified: Vec<usize> = (0..n).filter(|&j|
-            if p.fight_select_before_history && model[0] == 'n' && model[2] != 's' {candidate(i,j)}
-            else {q(i, j) || (model[2] == 's' && q(j, i))}).collect();
+            if p.fight_select_before_history && model[0] == b'n' && model[2] != b's' {candidate(i,j)}
+            else {q(i, j) || (model[2] == b's' && q(j, i))}).collect();
         let targets: Vec<usize> = match model[0] {
-            'a' => qualified.clone(),
-            'g' => qualified.first().copied().into_iter().collect(),
+            b'a' => qualified.clone(),
+            b'g' => qualified.first().copied().into_iter().collect(),
             // NearList order: earliest inserted (longest continue time), ties in gate order.
-            'n' => qualified.iter().copied().min_by(|&a, &b| next.near[i][b].unwrap_or(0.0).total_cmp(&next.near[i][a].unwrap_or(0.0)).then(a.cmp(&b))).into_iter().collect(),
+            b'n' => qualified.iter().copied().min_by(|&a, &b| next.near[i][b].unwrap_or(0.0).total_cmp(&next.near[i][a].unwrap_or(0.0)).then(a.cmp(&b))).into_iter().collect(),
             _ => qualified.iter().copied().min_by_key(|&j| (runners[j].rank, j)).into_iter().collect(),
         };
         if crate::env::var("RX_CFPAIR").is_ok() && !targets.is_empty() {eprintln!("CFPAIR {} {:?} {:?} {} | {:?}", i, targets, qualified, runners[i].distance,
             qualified.iter().map(|&j|(j,runners[j].rank,next.modes[j].fight_group,next.modes[j].fight,runners[j].distance-runners[i].distance,runners[j].lane-runners[i].lane,next.near[i][j],next.near[j][i])).collect::<Vec<_>>());}
         // RX_CFGRP=r: group comes from the min-rank qualified partner, not the entry target.
-        let grp_partner = if model.get(3) == Some(&'r') {qualified.iter().copied().min_by_key(|&j| (runners[j].rank, j))} else {None};
+        let grp_partner = if model.get(3) == Some(&b'r') {qualified.iter().copied().min_by_key(|&j| (runners[j].rank, j))} else {None};
         for j in targets {
             if !target_ok[j] {continue;}
             let gj = grp_partner.unwrap_or(j);

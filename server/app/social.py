@@ -795,9 +795,8 @@ def circle_rank(circle_id) -> tuple:
     return (ahead + 1, row["month_point"], row["last_month_point"])
 
 
-# What one donation is worth to the circle. Every donation pays this, and it
-# is the only thing that moves month_point on this server -- so a circle's
-# monthly ranking is exactly "how much did we help each other this month".
+# What one donation is worth to the circle. The rest of month_point is the
+# fans of every finished career (single_mode_team.handle_finish).
 POINT_PER_DONATION = 10
 
 

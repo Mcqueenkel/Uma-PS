@@ -107,8 +107,10 @@ _CONDITION_PROC_CHANCE = {
     UNDER_THE_WEATHER: 0.15,
     MIGRAINE: 0.10,
 }
-# What a proc costs (user-supplied): -10 energy always, and "sometimes" mood.
-# The mood share is a KNOB, not ground truth.
+# What a proc costs in careers 6-15 (user-supplied): -10 energy always, and
+# "sometimes" mood. The mood share is a KNOB, not ground truth. Careers 1-5 as
+# recorded, see single_mode_team._maybe_fire_condition_event: Night Owl -10 energy
+# and now and then a mood step, Skin Troubles only mood.
 CONDITION_PROC_ENERGY = -10
 CONDITION_PROC_MOOD_CHANCE = 0.5
 # ...except where the effect IS the mood drop. Skin Troubles is user-stated as
@@ -248,6 +250,15 @@ def bond_gain(chara_info: dict, base: int, npc: bool = False) -> int:
     gain = base + extra if has(chara_info, cond) else base
     mult = config.get_float("bond_gain_multiplier")
     return gain if mult is None or gain <= 0 else max(0, int(round(gain * mult)))
+
+
+def event_npc_bond(chara_info: dict | None, target_id, base: int) -> int:
+    """What an event really pays the Director (102) or the Reporter (103): Hot
+    Topic adds its +2 here too, and the preview says so (real: 24 of 24 with it,
+    never without). The Japan-only careers have no recording and stay as they were."""
+    hot = (base > 0 and target_id in (102, 103) and has(chara_info or {}, HOT_TOPIC)
+           and int(chara_info.get("scenario_id") or 0) <= 5)
+    return base + HOT_TOPIC_BOND_BONUS if hot else base
 
 
 def sp_discount(chara_info: dict) -> float:

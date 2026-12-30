@@ -339,7 +339,8 @@ def race_horse_rows(result: dict) -> tuple[list[dict], list[int]]:
     # ranks) aren't reverse-engineered; three independent stat-based
     # rankings are structurally valid and non-crashing, which is what
     # matters here.
-    popularity_by_index = _rank_by(lambda i: -horses[i]["speed"])
+    from ..simulation.race_exact_engine import favourite_key
+    popularity_by_index = _rank_by(lambda i: favourite_key(horses[i]))
     stamina_rank_by_index = _rank_by(lambda i: -horses[i]["stamina"])
     power_rank_by_index = _rank_by(lambda i: -horses[i].get("pow", horses[i].get("power", 0)))
 

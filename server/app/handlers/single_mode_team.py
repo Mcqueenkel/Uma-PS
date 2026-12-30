@@ -23,6 +23,7 @@ import copy
 import functools
 import gzip
 import json
+import math
 import os
 import random
 import zlib
@@ -47,14 +48,15 @@ from .. import training_formula
 from ..fixtures import templates as fixtures
 from ..simulation import race_simulator
 from ..simulation.scenario_format import decode_scenario
-from . import (archive_directory, bond, collection, conditions, missions, pal_cards,
-               practice_race, presents, race_fatigue, race_mobs, secret_events,
+from . import (archive_directory, bond, collection, conditions, limited_shop, missions, pal_cards,
+               practice_race, presents, race_fatigue, race_mobs, secret_events, shop,
                single_mode_events, stamina, trained_chara, transfer)
 # Importing scenarios registers every scenario-owned event producer and resolver
 # with career_events, by import side effect (see scenarios/__init__.py). Without
 # it the producer registry is empty and no migrated family fires at all.
 from .. import scenarios
-from ..result_codes import refuse
+from .. import social
+from ..result_codes import ResultCode, refuse
 
 log = logging.getLogger("uma-server")
 
@@ -122,7 +124,8 @@ def _career_support_array(viewer_id, start_chara: dict) -> list[dict]:
     client's deck and the career's disagreed on slot 6 from turn 1."""
     owned = _owned_support(viewer_id)
     out = []
-    friend = (start_chara.get("friend_support_card_info") or {}).get("support_card_id")
+    borrow = start_chara.get("friend_support_card_info") or {}
+    friend = borrow.get("support_card_id")
     for sid in [s for s in (start_chara.get("support_card_ids") or []) if s][:5 if friend else 6]:
         o = owned.get(sid, {})
         out.append({
@@ -133,13 +136,19 @@ def _career_support_array(viewer_id, start_chara: dict) -> list[dict]:
             "owner_viewer_id": 0,
         })
     if friend:
-        o = owned.get(friend, {})
+        # the LENDER's copy, not the player's own (real: owner_viewer_id and the
+        # lent level in 1,182 of 1,182 starts)
+        lender = borrow.get("viewer_id") or 0
+        lent = {e["support_card_id"]: e["user_support_card"]
+                for e in (state_store.get_state(viewer_id) or {}).get(FRIEND_SUPPORT_INJECT_KEY) or []
+                if e.get("viewer_id") == lender}
+        o = lent.get(friend) or (_owned_support(lender) if lender else {}).get(friend) or owned.get(friend, {})
         out.append({
             "position": len(out) + 1,
             "support_card_id": friend,
             "limit_break_count": o.get("limit_break_count", 0),
             "exp": o.get("exp", 0),
-            "owner_viewer_id": 0,
+            "owner_viewer_id": lender,
         })
     return out
 
@@ -212,6 +221,10 @@ def _build_start_chara_info(viewer_id, start_chara: dict, template_ci: dict) -> 
 
     ci["card_id"] = card_id
     ci["single_mode_chara_id"] = SM_CHARA_ID_BASE + (card_id or 0) % 1_000_000
+    # Every per-career seed hashes this (career_seed, _field_rng, the weather):
+    # left at the template's constant, a trainee replayed the same boards, hints
+    # and opponents in every career. Real: 1,182 starts, 1,182 different times.
+    ci["start_time"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     ci["scenario_id"] = start_chara.get("scenario_id", ci.get("scenario_id"))
     ci["talent_level"] = talent_level
 
@@ -251,6 +264,7 @@ def _build_start_chara_info(viewer_id, start_chara: dict, template_ci: dict) -> 
     ci["succession_trained_chara_id_2"] = start_chara.get("succession_trained_chara_id_2", 0) or 0
     ci["support_card_array"] = _career_support_array(viewer_id, start_chara)
 
+    ci["race_running_style"] = _best_running_style(ci)
     ci["turn"] = 1
     ci["playing_state"] = 1
     ci["state"] = 0
@@ -472,6 +486,13 @@ def _seed_dynamic_career(viewer_id, start_chara: dict) -> dict:
 
     data["chara_info"] = chara_info
     _install_own_data_set(data, chara_info)
+    # The veterans a start hands the client are a rented parent's lineage (3 in
+    # each real rental start, [] in the other 1,178); the template's are the
+    # capture account's own.
+    # ponytail: the rented parent alone, her own parents' records are not kept
+    rented = (state_store.get_state(viewer_id) or {}).get(trained_chara.RENTAL_PARENT_KEY) or {}
+    data["add_trained_chara_array"] = [
+        {k: v for k, v in rented.items() if k not in trained_chara.PRIVATE_KEYS}] if rented else []
     # race_history (top-level, NOT nested in chara_info) starts genuinely empty
     # for a fresh career -- the /start template doesn't carry this key at all,
     # so without this, sync_chara_info's blanket key sync (which only touches
@@ -504,7 +525,7 @@ def _seed_dynamic_career(viewer_id, start_chara: dict) -> dict:
                               facility_levels=_facility_levels(data),
                               race_history=data.get("race_history", []),
                               support_card_levels=_support_card_levels(
-                                  state_store.get_state(viewer_id) or {}),
+                                  state_store.get_state(viewer_id) or {}) | _deck_support_card_levels(chara_info),
                               full_state=state_store.get_state(viewer_id) or {})
         # No friendship_stacks here: turn 1 of a brand new career necessarily
         # has zero (FRIENDSHIP_STACK_KEY is wiped by clear_active_career).
@@ -520,6 +541,15 @@ def _seed_dynamic_career(viewer_id, start_chara: dict) -> dict:
     full_state = state_store.get_state(viewer_id) or {}
     full_state[STATE_KEY] = career_state
     full_state[START_CHARA_STATE_KEY] = start_chara or {}
+    # A veteran counts the careers STARTED with her as a parent (real: 14,812 of
+    # 14,814 from one finish to the next).
+    parents = {(start_chara or {}).get("succession_trained_chara_id_%d" % i) for i in (1, 2)}
+    for rec in full_state.get(trained_chara.ROSTER_KEY) or ():
+        if rec.get("trained_chara_id") in parents:
+            rec["succession_num"] = int(rec.get("succession_num") or 0) + 1
+    for h in (home, (smsc or {}).get("home_info")):
+        if isinstance(h, dict):
+            h.update(_continue_counts(full_state))
     # remaining intro chain to resolve via check_event (full chain; the head is
     # already shown in unchecked_event_array). Stored on full_state (not the
     # response data) so it doesn't leak into the wire response.
@@ -555,7 +585,7 @@ def clear_active_career(viewer_id) -> list[str]:
 
 
 def _CAREER_STATE_KEYS() -> tuple:
-    return (STATE_KEY, START_CHARA_STATE_KEY, "training_challenge_run", "_custom_support_pack", "_custom_support_fired", RACE_CTX_KEY, STYLE_CHOICE_KEY,
+    return (STATE_KEY, START_CHARA_STATE_KEY, trained_chara.RENTAL_PARENT_KEY, "training_challenge_run", "_custom_support_pack", "_custom_support_fired", RACE_CTX_KEY, LAST_RACE_KEY, STYLE_CHOICE_KEY,
             RACE_REWARD_KEY, APPRAISAL_CTX_KEY, CAREER_CTX_QUEUE_KEY,
             PAL_STATE_KEY, PAL_EVENT_CTX_KEY, PURE_PASSION_KEY,
             GOAL_MARKED_KEY, GOAL_ANNOUNCED_KEY, GOAL_STORIES_FIRED_KEY,
@@ -578,7 +608,7 @@ def _CAREER_STATE_KEYS() -> tuple:
             event_engine.LAST_TRAINED_KEY,
             event_engine.CHAIN_ENDED_KEY,
             event_engine.CAREER_EVENT_CTX_KEY,
-            HINT_REVEAL_CTX_KEY, REST_CTX_KEY,
+            HINT_REVEAL_CTX_KEY, REST_CTX_KEY, CONTINUES_USED_KEY,
             single_mode_events.FAIL_CTX_KEY,
             CAREER_FAILED_FLAG_KEY,
             single_mode_events.EXTRA_EVENTS_KEY,
@@ -1093,6 +1123,17 @@ def handle_start(payload: dict) -> dict:
                            "%s=%s, not in this account's roster (stale client cache?)",
                            viewer_id, key, pid)
                 return refuse()
+        rental = start_chara.get("rental_succession_trained_chara") or {}
+        rented = None
+        if rental.get("trained_chara_id"):
+            rented = trained_chara.rental_copy(viewer_id, rental)
+            if rented is None:
+                log.warning("single_mode/start refused: viewer %s borrowed parent %s, which its "
+                            "lender does not have", viewer_id, rental.get("trained_chara_id"))
+                return refuse()
+            # ponytail: the rental's money fee is not charged -- succession_rental
+            # does not say how the amounts seen come about
+            start_chara = {**start_chara, "succession_trained_chara_id_2": rented["trained_chara_id"]}
         banned = _banned_deck_cards(start_chara)
         if banned:
             # DECK RULES ARE MASTER DATA (single_mode_restrict_support). The
@@ -1123,6 +1164,10 @@ def handle_start(payload: dict) -> dict:
                 # a desynced/hand-made request. 205 leaves it on the setup
                 # screen with a plain error instead of starting a free run.
                 return refuse()
+            state_store.save_state(viewer_id, full_state)
+        if rented:
+            full_state = state_store.get_state(viewer_id) or {}
+            full_state[trained_chara.RENTAL_PARENT_KEY] = rented
             state_store.save_state(viewer_id, full_state)
         response = _seed_dynamic_career(viewer_id, start_chara)
         full_state = state_store.get_state(viewer_id) or {}
@@ -1165,6 +1210,10 @@ def sync_chara_info(viewer_id, endpoint: str, response: dict) -> dict:
     early for (check_event, race_entry, race_start/end/out, minigame_end,
     continue), which are exactly the ones that leaked."""
     response = _sync_chara_info(viewer_id, endpoint, response)
+    try:
+        _stamp_notifications(viewer_id, endpoint, response)
+    except Exception:
+        log.exception("notifications stamp failed; serving the handler's own")
     if isinstance(endpoint, str) and endpoint.startswith(_career_prefixes()):
         try:
             _hold_facility_levels(viewer_id, endpoint, response)
@@ -1193,6 +1242,10 @@ def sync_chara_info(viewer_id, endpoint: str, response: dict) -> dict:
         except Exception:
             log.exception("scenario data_set attach failed; serving without it")
         _warn_foreign_chara(viewer_id, endpoint, response)
+        try:
+            _list_epithets(viewer_id, response)
+        except Exception:
+            log.exception("in-career epithets failed; serving without them")
         # Every served story some condition set names, whichever producer
         # queued it -- the chapter gates read this (see PLAYED_STORIES_KEY).
         try:
@@ -1223,6 +1276,15 @@ def sync_chara_info(viewer_id, endpoint: str, response: dict) -> dict:
         except Exception:
             log.exception("multi-chara flag stamp failed; serving unstamped")
         try:
+            _stamp_short_cut(viewer_id, response)
+        except Exception:
+            log.exception("short cut stamp failed; serving the producers' story ids")
+        try:
+            if region.CURRENT_REGION.get() == "global":
+                _stamp_global_wire(viewer_id, response)
+        except Exception:
+            log.exception("Global wire stamp failed; serving unstamped")
+        try:
             _trim_start_envelope(endpoint, response)
         except Exception:
             log.exception("start envelope trim failed; serving untrimmed")
@@ -1231,6 +1293,90 @@ def sync_chara_info(viewer_id, endpoint: str, response: dict) -> dict:
         except Exception:
             log.exception("opponent envelope trim failed; serving untrimmed")
     return response
+
+
+def _list_epithets(viewer_id, response: dict) -> None:
+    """chara_info.nickname_id_array: the epithets the career has met so far, on every reply; none is ever
+    taken back, not even by a retry (real: 0 of 721,287). Trackblazer's own 36 join once their
+    "Achievement!" event is acknowledged (real: 53 of 53 recorded ones)."""
+    chara_info = ((response or {}).get("data") or {}).get("chara_info")
+    if not isinstance(chara_info, dict) or region.CURRENT_REGION.get() != "global":
+        return
+    full_state = state_store.get_state(viewer_id) or {}
+    career = (full_state.get(STATE_KEY) or {}).get("data") or {}
+    if (career.get("chara_info") or {}).get("single_mode_chara_id") != chara_info.get("single_mode_chara_id"):
+        return
+    earned = epithets.earned_ids(epithets.build_facts(career, chara_info, full_state))
+    waiting = {e.get("event_id") for e in (response["data"].get("unchecked_event_array") or [])
+               + (full_state.get(single_mode_events.EXTRA_EVENTS_KEY) or [])}
+    told = set(full_state.get(EPITHET_RUN_FIRED_KEY) or ())
+    held = {nid for nid, event_id, _s, _t in epithets.trackblazer_run_epithets()
+            if nid not in told or event_id in waiting}
+    had = career["chara_info"].get("nickname_id_array") or []
+    now = sorted(set(had) | (set(earned) - held))
+    chara_info["nickname_id_array"] = now
+    if now != had:
+        career["chara_info"]["nickname_id_array"] = list(now)
+        state_store.save_state(viewer_id, full_state)
+
+
+def _stamp_notifications(viewer_id, endpoint: str, response: dict) -> None:
+    """data_headers.notifications on Global: the account's unread badges, the
+    same on every reply. A career template's own are the captured account's.
+    The other real badges (trophy, circle, followers, team stadium, guide) have
+    no known rule here and stay absent, which the client reads as zero."""
+    headers = (response or {}).get("data_headers")
+    if (region.CURRENT_REGION.get() != "global" or not isinstance(headers, dict)
+            or endpoint == "tool/start_session"):
+        return
+    from . import user_profile
+    badges = {} if endpoint.startswith("single_mode") else dict(headers.get("notifications") or {})
+    badges.pop("new_honor_data_array", None)
+    new = user_profile.new_honors(state_store.get_state(viewer_id) or {})
+    headers["notifications"] = {**badges, "new_honor_data_array": new} if new else badges
+
+
+def _stamp_global_wire(viewer_id, response: dict) -> None:
+    """What every real Global career reply does and JP's does not. Wire only."""
+    data = (response or {}).get("data") or {}
+    # An event with several choices says select_index 1 on each of them (5,000
+    # of 5,000 since 2026-10-30); the check_event reply names the arm, so the
+    # choice does not give its outcome away. The stored display keeps the
+    # rolled arm for _served_branch.
+    for entry in data.get("unchecked_event_array") or ():
+        arr = (entry.get("event_contents_info") or {}).get("choice_array") or ()
+        if len(arr) > 1:
+            for choice in arr:
+                choice["select_index"] = 1
+    # sub_weather is JP's; no real Global race_start_info has it (0 of 7,830).
+    for part in (data, data.get("venus_data_set")):
+        ((part or {}).get("race_start_info") or {}).pop("sub_weather", None)
+    # Her skills go out by id, the ones a request adds behind them in that one
+    # reply (real: 3,833 of 3,848 purchases with _drop_lower_tiers' places;
+    # 1,275 of 1,275 reloads by id). So the stored list is sorted for the next.
+    skills, by_id = (data.get("chara_info") or {}).get("skill_array") or [], lambda s: s["skill_id"]
+    if skills != sorted(skills, key=by_id):
+        full_state = state_store.get_state(viewer_id) or {}
+        live = ((full_state.get(STATE_KEY) or {}).get("data") or {}).get("chara_info") or {}
+        if live.get("skill_array"):
+            live["skill_array"] = sorted(live["skill_array"], key=by_id)
+            state_store.save_state(viewer_id, full_state)
+    # A reload is read off this second copy, and every field of it equals the
+    # top one (1,275 of 1,275 real). Ours missed what the steps above changed:
+    # the locked NPCs' rows, the held playing_state.
+    common = data.get("single_mode_load_common")
+    if common:
+        common.update({k: copy.deepcopy(data[k]) for k in common if k in data})
+        # It names a race only on a turn that has one, entered or already run
+        # (real: 1,275 of 1,275); the load template carries its own.
+        # ponytail: the race as it was entered; the real one shows her as she is
+        # now. A goddess race (no recording of a reload after one) says null.
+        now = common["chara_info"]
+        if now["playing_state"] not in (2, 3):
+            race = dict((state_store.get_state(viewer_id) or {}).get(LAST_RACE_KEY) or {})
+            ran = any((r["turn"], r["program_id"]) == (now["turn"], race.get("program_id")) for r in common["race_history"])
+            race.pop("sub_weather", None)
+            data["race_start_info"] = common["race_start_info"] = race if ran else None
 
 
 def _carry_locked_npc_rows(response: dict) -> None:
@@ -1273,6 +1419,25 @@ def _carry_locked_npc_rows(response: dict) -> None:
         arr.append({"target_id": target_id, "training_partner_id": target_id,
                     "evaluation": 0, "is_outing": 0, "story_step": 0,
                     "is_appear": 0, "group_outing_info_array": []})
+    if chara_info.get("scenario_id") == 1:
+        # URA: the rows run by target_id and ura_data_set names the same ones in the
+        # same order, only Happy Meek at member_state 1, and the screen's own commands,
+        # the camp's 601-605 and 304 included (7,535 of 7,535 real screens).
+        arr.sort(key=lambda e: e["target_id"])
+        own = data.get("ura_data_set")
+        if isinstance(own, dict):
+            charas = {c["position"]: master_data.support_card_chara(c["support_card_id"])
+                      for c in chara_info.get("support_card_array") or ()} | dict(rows)
+            own["evaluation_info_array"] = [
+                {"target_id": t, "chara_id": charas.get(t) or t, "member_state": int(t == 2001)}
+                for t in (e["target_id"] for e in arr)]
+            shown = (data.get("home_info") or {}).get("command_info_array")
+            duel = {c["command_id"]: c.get("versus_event_partner_id") for c in own.get("command_info_array") or ()}
+            if shown:
+                own["command_info_array"] = [
+                    {"command_type": c["command_type"], "command_id": c["command_id"],
+                     # her duel mark: 2001 or null, never 0 (97,556 null of 99,965 real rows)
+                     "versus_event_partner_id": duel.get(c["command_id"])} for c in shown]
 
 
 def _trim_opponent_envelope(endpoint: str, response: dict) -> None:
@@ -1473,7 +1638,9 @@ def _attach_scenario_data_set(viewer_id, response: dict, endpoint: str = "") -> 
     # and a career that is over never goes back to 1. No exception in 30,000 real replies, all
     # five scenarios. The chain after a concert or a team race used to stay on 5.
     elif (isinstance(ci_hold, dict) and int(ci_hold.get("playing_state") or 1) in (1, 5)
-            and "unchecked_event_array" in data):
+            # gain_skills has no event list of its own, and the saved career may still say 5 (it
+            # ended runs of a bot that reads 5 as "over"); real: 1 in 2,617 of 2,617 running careers.
+            and ("unchecked_event_array" in data or endpoint.endswith("/gain_skills"))):
         over = int(ci_hold.get("state") or 0) in (2, 3)
         if head_now is None:
             ci_hold["playing_state"] = 5 if over else 1
@@ -1488,6 +1655,7 @@ def _attach_scenario_data_set(viewer_id, response: dict, endpoint: str = "") -> 
         run_turn = int(ci_turn.get("turn") or 0)
         served, moved = _served_turn(full_state, ci_turn, held or run_turn)
         ci_turn["turn"] = served
+        moved = _hold_screen(data, full_state, scen, run_turn - served) or moved
         if moved:
             state_store.save_state(viewer_id, full_state)
         # The race schedule belongs to the turn ON SCREEN, so it is built here,
@@ -1598,6 +1766,38 @@ def _served_turn(full_state: dict, chara_info: dict, served: int) -> tuple:
     mark["turn"] = served
     full_state[_TURN_SERVED_KEY] = mark
     return served, True
+
+
+_SCREEN_SERVED_KEY = "screen_served"
+
+
+def _hold_screen(data: dict, full_state: dict, scen, held: int) -> bool:
+    """Serve the played turn's training screen for as long as its number is
+    served. Real Global: partners, levels, hints and is_enable are the screen
+    the player acted on in 7,401 of 7,401 race_out and 2,804 of 2,902
+    exec_command replies on the played turn, the failure rates follow the
+    energy. Served only: the run's own home_info is already the next turn's.
+    Returns whether full_state changed.
+    ponytail: the gains stay too; the real ones follow her new mood, bonds and
+    energy in 485 of those 2,902, on a screen that takes no input."""
+    home, own = data.get("home_info"), data.get(scen.data_set_key)
+    if region.CURRENT_REGION.get() != "global" or not isinstance(home, dict):
+        return False
+    shown = [(home, "command_info_array")] + [
+        (own, key) for key in ("command_info_array", "venus_chara_command_info_array")
+        if isinstance(own, dict) and key in own]
+    mark = [data["chara_info"].get("start_time"), data["chara_info"].get("turn")]
+    last = full_state.get(_SCREEN_SERVED_KEY) or {}
+    if held:
+        if last.get("mark") != mark or len(last["arrays"]) != len(shown):
+            return False
+        for (holder, key), array in zip(shown, last["arrays"]):
+            holder[key] = copy.deepcopy(array)
+        _refresh_failure_rates(data["chara_info"], home, full_state)
+        return False
+    new = {"mark": mark, "arrays": [copy.deepcopy(holder[key]) for holder, key in shown]}
+    full_state[_SCREEN_SERVED_KEY] = new
+    return new != last
 
 
 def _turn_end_hold(data: dict, full_state: dict, timings=_TURN_END_TIMINGS) -> int:
@@ -1759,9 +1959,9 @@ def _sync_chara_info(viewer_id, endpoint: str, response: dict) -> dict:
     ura_data_set backfill + _apply_versus logic above on every response
     without incident). Only those two fields are mirrored into
     single_mode_load_common below, sourced from the ALREADY-patched
-    top-level data (so Happy Meek/Director placement matches); the rest of
-    single_mode_load_common stays untouched until each remaining field is
-    verified safe individually against live testing."""
+    top-level data (so Happy Meek/Director placement matches). On Global
+    _stamp_global_wire copies the other shared fields afterwards (the two
+    copies are equal in 1,275 of 1,275 real replies; not yet seen by a client)."""
     if not endpoint.startswith(_career_prefixes()):
         return response
 
@@ -1781,6 +1981,10 @@ def _sync_chara_info(viewer_id, endpoint: str, response: dict) -> dict:
         # minigame_end/continue build their own state (e.g. minigame_end's
         # playing_state=5 resume signal -- clobbering it back to the persisted
         # 1 left the client softlocked mid-crane-game).
+        if endpoint.rsplit("/", 1)[-1] in ("race_end", "race_out", "check_event"):
+            # The seeds froze another run's duel level (4) and no duel marker,
+            # and the pre-race and ending beats dropped Happy Meek's own row.
+            _apply_versus(response.get("data") or {}, state_store.get_state(viewer_id) or {}, None)
         return response
 
     full_state = state_store.get_state(viewer_id)
@@ -1815,15 +2019,10 @@ def _sync_chara_info(viewer_id, endpoint: str, response: dict) -> dict:
                 data["ura_data_set"] = copy.deepcopy(persisted_uds)
 
         # RETRY BUDGETS travel on home_info, and the client reads them to decide
-        # whether to offer the free / alarm-clock buttons at all. They were only
-        # ever recomputed inside handle_continue, so until the player used a
-        # retry they were whatever the career-start fixture froze -- an
-        # alarm-clock offer that ignored how many clocks the player owned, and a
-        # free-retry count that never came back. Recomputed on every response
-        # that carries home_info, from the live item stock and this race's
-        # spend, so the buttons always match what can actually be paid for.
+        # whether to offer the free / alarm-clock buttons at all. Recomputed on
+        # every response that carries home_info: the free one comes back daily.
         if isinstance(data.get("home_info"), dict):
-            counts = _continue_counts(full_state, full_state.get(RACE_CTX_KEY))
+            counts = _continue_counts(full_state)
             data["home_info"].update(counts)
             if isinstance(persisted_data.get("home_info"), dict):
                 persisted_data["home_info"].update(counts)
@@ -1856,15 +2055,21 @@ def _sync_chara_info(viewer_id, endpoint: str, response: dict) -> dict:
         if "mission_list" in data:
             data["mission_list"] = missions.career_mission_list(viewer_id, full_state)
 
-        # story_event_mission_list is the STORY EVENT board, and in career it is
-        # empty: 157 of 157 real career records across the three
-        # captures/bot/20260905_*_icarus sessions carry []. It was reaching the
-        # wire populated because the seed blob these responses are built from
-        # carries the rows the capture's account happened to have, and nothing
-        # cleared them -- so a career advertised missions for a story event that
-        # is not running and that this server does not implement at all.
+        # The STORY EVENT board and its bonus cards: [] between events, and
+        # never the rows of the account the seed blob was captured on.
         if "story_event_mission_list" in data:
-            data["story_event_mission_list"] = []
+            from . import story_event
+            board, bonus = (story_event.career_lists(viewer_id, full_state, data.get("chara_info") or {})
+                            if region.CURRENT_REGION.get() == "global" else ([], []))
+            data["story_event_mission_list"] = board
+            if "story_event_chara_bonus_list" in data:
+                data["story_event_chara_bonus_list"] = bonus
+
+        for holder in (data, data.get("single_mode_start_common"),
+                       data.get("single_mode_load_common")):
+            if isinstance(holder, dict) and "race_random_program_array" in holder:
+                holder["race_random_program_array"] = (_random_races(data.get("chara_info") or {})
+                                                       or holder["race_random_program_array"])
 
         # race_history goes on the WIRE, so it may only carry the eight fields
         # the client's own struct declares -- see _WIRE_RACE_HISTORY_FIELDS.
@@ -1925,13 +2130,11 @@ def _sync_chara_info(viewer_id, endpoint: str, response: dict) -> dict:
                 smlc["reserved_race_array"] = copy.deepcopy(data["reserved_race_array"])
             if "mission_list" in smlc and "mission_list" in data:
                 smlc["mission_list"] = copy.deepcopy(data["mission_list"])
-            # Same reason as the top-level one above, and safe for the same
-            # reason race_history is: an empty array is what real sends here in
-            # every captured career record, so this cannot be the "raw fixture
-            # noise" the blanket-sync warning is about -- it is the OPPOSITE,
-            # clearing the captured account's rows that leaked through.
-            if "story_event_mission_list" in smlc:
-                smlc["story_event_mission_list"] = []
+            for key in ("story_event_mission_list", "story_event_chara_bonus_list"):
+                if key in smlc:
+                    smlc[key] = copy.deepcopy(data.get(key) or [])
+            if "race_random_program_array" in smlc and "race_random_program_array" in data:
+                smlc["race_random_program_array"] = copy.deepcopy(data["race_random_program_array"])
 
         # LAST, because it edits both copies patched above: put a career that
         # was quit mid-race back into its race instead of in front of it.
@@ -2115,10 +2318,9 @@ def handle_load(payload: dict) -> dict:
     happened, so no state existed, so this returned the near-finished raw
     fixture every time.
 
-    Fix: the fallback now seeds a fresh turn-1 career (same as start would)
-    instead of returning the raw fixture, so simply visiting career mode
-    always gets you a real, in-progress career -- whether or not the client
-    happened to call start first.
+    Fix: with no career the Global server refuses as the real one does; JP
+    still seeds a fresh turn-1 career (same as start would) instead of
+    returning the raw fixture.
 
     Second bug found later (real client testing): this used to return
     career_state directly -- but career_state is built from a /start
@@ -2136,6 +2338,15 @@ def handle_load(payload: dict) -> dict:
     both shapes -- patch in the persisted/fresh chara_info, home_info, etc."""
     viewer_id = payload["viewer_id"]
     full_state = state_store.get_state(viewer_id)
+    running = ((full_state or {}).get(STATE_KEY) or {}).get("data") or {}
+    if region.CURRENT_REGION.get() != "jp":
+        # Real Global: 102 in every career family with no career running, 205 from the families
+        # other than the running career's.
+        if not running:
+            return refuse(ResultCode.SERVER_ERROR)
+        scenario_id = (running.get("chara_info") or {}).get("scenario_id")
+        if (_endpoint_scenario_id() or scenario_id) != scenario_id:
+            return refuse()
     if full_state is None or STATE_KEY not in full_state:
         # SEED IT FOR THE SCENARIO THE CLIENT IS ACTUALLY IN. The only start
         # template in the corpus is the scenario-2 Unity Cup capture, so this
@@ -2200,17 +2411,16 @@ def _served_branch(full_state: dict, event_id, choice_number):
     two rolls is exactly the bug.
 
     The client sends back the chosen option's gain_select_id_index as
-    choice_number (1..N; a one-choice event commits with 0), which is this
-    array's own order."""
+    choice_number (a one-choice event commits with 0): this array's own order,
+    except in Happy Meek's duel."""
     for entry in full_state.get(DISPLAY_EVENT_KEY) or ():
         if not isinstance(entry, dict) or entry.get("event_id") != event_id:
             continue
         arr = (entry.get("event_contents_info") or {}).get("choice_array") or []
-        i = max(1, int(choice_number or 1)) - 1
-        if i >= len(arr):
-            i = 0
-        if i < len(arr) and isinstance(arr[i], dict):
-            return arr[i].get("select_index")
+        arr = [c for c in arr if isinstance(c, dict)]
+        hit = [c for c in arr if c.get("gain_select_id_index") == int(choice_number or 1)] or arr
+        if hit:
+            return hit[0].get("select_index")
     return None
 
 
@@ -2251,17 +2461,20 @@ def _remember_display(full_state: dict, response: dict) -> None:
 # structural skeletons minus the team-only team_data_set. Untested end-to-end
 # against the live client -- flagged for validation.
 RACE_CTX_KEY = "active_race_ctx"
+LAST_RACE_KEY = "last_race_start_info"   # the last race run, for a reload on its turn
 STYLE_CHOICE_KEY = "career_style_choice"  # the strategy the PLAYER picked on the
                                           # race screen (single_mode/change_running_style)
                                           # -- per-career, cleared on career start
 
 
 def _best_running_style(chara_info: dict) -> int:
-    """1 Nige / 2 Senkou / 3 Sashi / 4 Oikomi -- the trainee's strongest style
-    aptitude (ties go to the front-most style). Career state's own
-    race_running_style is NOT trustworthy as a default: it's inherited verbatim
-    from the captured start fixture (live-reported: an A-pace trainee served
-    running sashi at aptitude D, 'everyone seems to run on late style')."""
+    """1 Nige / 2 Senkou / 3 Sashi / 4 Oikomi -- the card's own running style
+    (card_data; real: 1,552 of 1,552 starts), or for a trainee without a card
+    row the strongest style aptitude (ties go to the front-most style)."""
+    row = master_data.query_one("SELECT running_style FROM card_data WHERE id=?",
+                                (chara_info.get("card_id"),))
+    if row and row["running_style"] in (1, 2, 3, 4):
+        return row["running_style"]
     apts = {1: chara_info.get("proper_running_style_nige", 1),
             2: chara_info.get("proper_running_style_senko", 1),
             3: chara_info.get("proper_running_style_sashi", 1),
@@ -2271,8 +2484,7 @@ def _best_running_style(chara_info: dict) -> int:
 
 def _player_running_style(full_state: dict, chara_info: dict) -> int:
     """The style the player's trainee races with: the player's own explicit
-    pick (change_running_style) if they made one this career, else her best
-    style aptitude."""
+    pick (change_running_style) if they made one this career, else her card's."""
     choice = (full_state or {}).get(STYLE_CHOICE_KEY)
     return choice if choice in (1, 2, 3, 4) else _best_running_style(chara_info)
 
@@ -2284,7 +2496,7 @@ def _career_chara_info(viewer_id) -> dict | None:
 
 
 def _patch_player_horse(race_start_info: dict, chara_info: dict,
-                        running_style: int | None = None) -> None:
+                        running_style: int | None = None, viewer_id=None) -> None:
     """The captured race_start_info describes the RECORDED trainee (chara 1011,
     single_mode_chara_id 603) as the player horse (entry 0). Overwrite it with
     THIS run's trainee so race_horse_data agrees with chara_info -- otherwise the
@@ -2297,6 +2509,8 @@ def _patch_player_horse(race_start_info: dict, chara_info: dict,
         return
     h = rhd[0]
     card_id = chara_info.get("card_id")
+    if viewer_id is not None:       # the template's is the recorded account's
+        h["viewer_id"] = viewer_id
     h["single_mode_chara_id"] = chara_info.get("single_mode_chara_id", h.get("single_mode_chara_id"))
     h["trained_chara_id"] = 0
     if card_id:
@@ -2554,13 +2768,13 @@ def switch_route_race(chara_info: dict, race_instance_id: int,
         return False
     if target["id"] in ids:
         return False                      # already on this arm
-    # Drop whichever arm of the SAME group is in force, put the new one in its
-    # place, and keep the array in master's id order so the goal list stays in
-    # schedule order for every reader.
+    # Drop whichever arm of the SAME group is in force and put the new one in
+    # its place in the schedule (real: 89, 293, 91, ... -- sort_id order).
     siblings = {r["id"] for r in arms if r["sort_id"] == target["sort_id"]}
     ids = [i for i in ids if i not in siblings]
     ids.append(target["id"])
-    chara_info["route_race_id_array"] = sorted(ids)
+    order = {r.id: r.sort_id for r in career_branches.route_rows(race_set_id)}
+    chara_info["route_race_id_array"] = sorted(ids, key=lambda i: (order.get(i, 0), i))
     log.info("route branch taken: sort_id %s -> route_race %s (race_instance %s)",
              target["sort_id"], target["id"], race_instance_id)
     return True
@@ -2665,6 +2879,14 @@ def _best_ground_category(chara_info: dict, race_history) -> tuple:
     return (ground, max(_RACE_CATEGORIES, key=lambda c: apt[c]))
 
 
+@functools.lru_cache(maxsize=2048)
+def _program_course_set(program_id) -> int | None:
+    row = master_data.query_one(
+        "SELECT r.course_set AS id FROM single_mode_program p JOIN race_instance ri ON ri.id=p.race_instance_id "
+        "JOIN race r ON r.id=ri.race_id WHERE p.id=?", (program_id,))
+    return row["id"] if row else None
+
+
 def _group_race_for_turn(chara_info: dict, group_id: int, turn, race_history=()) -> dict | None:
     """Resolve a single_mode_race_group goal to ONE member program. For the
     URA finals (41 course variants per round) the member matching the
@@ -2672,9 +2894,11 @@ def _group_race_for_turn(chara_info: dict, group_id: int, turn, race_history=())
     tie-break; see _best_ground_category), relaxing to category-only then the
     whole group if that combination doesn't exist (e.g. dirt long). For the
     JBC groups (4 venues of the same race) any member is calendar-valid.
-    Deterministic per turn+trainee so re-serving the turn repeats the pick."""
+    Each course is as likely as the next (real: 750 careers), but a round does not
+    repeat the course of the one before it (0 of 102 miles, 22 of 902 middles; 1 in 10
+    by chance). Deterministic per career+turn so re-serving the turn repeats the pick."""
     members = master_data.query(
-        "SELECT rg.race_program_id AS pid, cs.distance AS distance, cs.ground AS ground "
+        "SELECT rg.race_program_id AS pid, cs.distance AS distance, cs.ground AS ground, cs.id AS course "
         "FROM single_mode_race_group rg JOIN single_mode_program p ON p.id=rg.race_program_id "
         "JOIN race_instance ri ON ri.id=p.race_instance_id JOIN race r ON r.id=ri.race_id "
         "JOIN race_course_set cs ON cs.id=r.course_set WHERE rg.race_group_id=?", (group_id,))
@@ -2684,14 +2908,19 @@ def _group_race_for_turn(chara_info: dict, group_id: int, turn, race_history=())
         None, chara_info, group_id, turn, race_history)
     if own:
         return _race_info_for_program(own)
-    pool = list(members)
+    # a JBC goal (groups 20001-20003) runs the program of the career's own drawn group
+    drawn = {r["program_id"] for r in _random_races(chara_info) or () if r["turn"] == turn}
+    pool = [m for m in members if m["pid"] in drawn] or list(members)
     if len(pool) > 1:
         ground, category = _best_ground_category(chara_info, race_history)
         exact = [m for m in pool if m["ground"] == ground and _race_category(m["distance"]) == category]
         by_cat = exact or [m for m in pool if _race_category(m["distance"]) == category]
         pool = by_cat or pool
+        last = next((_program_course_set(h.get("program_id")) for h in race_history or ()
+                     if h.get("turn") == int(turn) - 2), None)
+        pool = [m for m in pool if m["course"] != last] or pool
     chara_id = (chara_info.get("card_id") or 0) // 100
-    pick = random.Random((int(turn or 0) << 16) ^ chara_id).choice(pool)
+    pick = random.Random((int(turn or 0) << 16) ^ chara_id ^ career_seed(chara_info)).choice(pool)
     return _race_info_for_program(pick["pid"])
 
 
@@ -2862,8 +3091,13 @@ def _goal_is_cleared(goal, chara_info: dict, race_history, all_goals=()) -> bool
     # (cv1 == 0 on the debut means 'just run it') -- and, when the route's goal
     # list is available, run WITHIN this goal's own window (see _goal_window).
     after, by = _goal_window(goal, all_goals) if all_goals else (None, None)
+    programs = {cid}
+    if not master_data.query_one("SELECT id FROM single_mode_program WHERE id=?", (cid,)):
+        # a race GROUP (JBC, L'Arc's French races, the BC): any member (see _route_goal_rows)
+        programs = {r["race_program_id"] for r in master_data.query(
+            "SELECT race_program_id FROM single_mode_race_group WHERE race_group_id=?", (cid,))}
     for h in race_history or ():
-        if h.get("program_id") != cid:
+        if h.get("program_id") not in programs:
             continue
         if after is not None:
             ht = h.get("turn")
@@ -2959,48 +3193,40 @@ def _mark_goal_progress(response: dict, chara_info: dict, race_history, sort_id=
         _record_goal_announced(full_state, sort_id)
         full_state[GOAL_MARKED_KEY] = _goals_cleared_count(chara_info, race_history)
     info = events[0].setdefault("event_contents_info", {})
-    info["show_clear"] = 1
+    info["show_clear"] = 2 if info.get("show_clear") == 2 else 1   # a lost goal stays lost
     info["show_clear_sort_id"] = sort_id
 
 
-# A PASSIVE goal (fan threshold / grade tally) gets its OWN event, verbatim from
-# the official capture of this very career (UmaDumpy 20260728_151855, tx 0085 --
-# McQueen's turn-24 'earn 3000 fans' goal):
+# A PASSIVE goal (fan threshold / grade tally) gets its OWN event, as in 15 of 15
+# recorded ones (McQueen's turn-24 'earn 3000 fans' goal):
 #
 #   check_event -> {"event_id": 11105, "chara_id": 1013, "story_id": 501013415,
 #                   "play_timing": 6, "event_contents_info": {
 #                       "show_clear": 1, "show_clear_sort_id": 2,
 #                       "choice_array": [<one acknowledge>], ...}}
 #
-# Three things that capture settles, all of which we had wrong:
+# Three things that settles, all of which we had wrong:
 #  1. It is a REAL EVENT, not a banner stamped on whatever else is on screen.
 #     We were stamping show_clear onto the turn's existing event, which is
 #     exactly the live report ("the 3000 fans event triggers inside the
 #     Well-Rested event instead of its own event"). Officially the rest event
-#     ('All Refreshed', tx 0084) plays FIRST and the goal event chains behind it.
+#     plays FIRST and the goal event chains behind it.
 #  2. TIMING is the goal's DEADLINE TURN, not the turn the threshold is crossed.
-#     Fans were already 3562 at turn 23 in that capture; the goal announced at
-#     turn 24, its deadline. Our existing turn gate was therefore right.
 #  3. The story served is the row's **short_story_id** (the 4xx band), not its
 #     story_id (3xx). Both name the same scene; the official server uses the
 #     short cut everywhere in unchecked_event_array.
 #
 # play_timing 6 = the post-action chain (the same timing the rest event uses).
 _GOAL_ACHIEVED_PLAY_TIMING = 6
-# Clearing a goal PAYS, on the event's resolution. Capture-measured (tx 0085 ->
-# 0086, turn 24 -> 25): +3 to all five stats and +24 SP. Attribution is solid --
-# across all 74 single_mode responses in that session the ONLY all-five stat
-# bumps are the two that follow a show_clear event. One sample, so unknown
-# whether the amounts scale with anything; taken flat.
+# Clearing a goal PAYS, on the event's resolution: 3 to all five stats and 20 SP,
+# scaled like a race reward (_scale_race_reward). Real: 13 of 13 passive goals,
+# +3/+26 at 30% Race Bonus, +4/+28 at 40%, +4/+29 at 45%, and +5/+37 at 40%
+# under Darley's wisdom.
 _GOAL_CLEAR_STATS = 3
-_GOAL_CLEAR_SP = 24
+_GOAL_CLEAR_SP = 20
 GOAL_STORIES_FIRED_KEY = "goal_achieved_stories_fired"
-# event_id: officially per-trainee and sequential by story row, but the base
-# differs per chara (1001->10714, 1011->10864, 1013->10800, 1060->11047) and no
-# formula fits all four, so the numbering is NOT solved. 10800 + suffix
-# reproduces McQueen's real 11105 exactly and is merely plausible elsewhere;
-# functionally it only has to be stable across the preview/commit round trip,
-# which it is.
+# event_id: per trainee, in real_chapter_event_ids.json (_chapter_event_id). 10800 +
+# suffix is the fallback for a story the file does not hold.
 _GOAL_ACHIEVED_EVENT_BASE = 10800
 
 
@@ -3045,7 +3271,7 @@ def _goal_achieved_event(full_state: dict, chara_info: dict, sort_id) -> dict | 
     story_id, short_id = nxt
     full_state[GOAL_STORIES_FIRED_KEY] = sorted(fired | {story_id})
     return {
-        "event_id": _real_chapter_event_ids().get(story_id) or _GOAL_ACHIEVED_EVENT_BASE + story_id % 1000,
+        "event_id": _chapter_event_id(story_id, _GOAL_ACHIEVED_EVENT_BASE),
         "chara_id": chara_id, "story_id": short_id,
         "play_timing": _GOAL_ACHIEVED_PLAY_TIMING,
         "event_contents_info": {
@@ -3134,8 +3360,8 @@ def _queue_fail_reaction(response, full_state, chara_info) -> None:
 # Career-failure wire shape, captured VERBATIM from a real failed career
 # (UmaDumpy 20260721_143256: arrival at a goal turn with too few fans to
 # enter -> chara_info.state=2 + this event; client acks it and the career is
-# over -- no continue endpoint exists in any capture and the continue
-# counters never change, so the alarm-clock retry is not modeled).
+# over unless the race itself was lost: then single_mode/continue retries it, see
+# handle_continue).
 def _career_fail_event(play_timing: int = 1) -> dict:
     e = _scenario_event_entry(1, 400000090, play_timing=play_timing, choices=[])
     e["event_contents_info"]["show_clear"] = 2
@@ -3154,6 +3380,16 @@ def _race_failed_goal(chara_info: dict, race_ctx: dict, rank, race_history) -> b
     goals = _route_all_goals(route)
     return any(g[0] == turn and g[2] in (2, 3) + tuple(scen.passive_goal_types)
                and not _goal_is_cleared(g, chara_info, race_history, goals) for g in goals)
+
+
+def _race_end_state(chara_info: dict, race_ctx: dict, rank, race_history) -> int:
+    """chara_info.state on race_end: 3 (career completed) after the career's last race -- the
+    third finals round whatever its placing, or a lost earlier one (real: 33 of 33 lost rounds)
+    -- 2 when the race failed a goal, else unchanged."""
+    fr = race_ctx.get("finals_round")
+    if fr == 3 or (fr and rank != 1 and scenarios.for_chara(chara_info).has_ending_chain):
+        return 3
+    return 2 if _race_failed_goal(chara_info, race_ctx, rank, race_history) else chara_info.get("state", 0)
 
 
 def _maybe_fail_goal(response: dict, full_state: dict, career: dict, new_turn) -> bool:
@@ -3215,72 +3451,28 @@ def _maybe_fail_goal(response: dict, full_state: dict, career: dict, new_turn) -
 
 
 # single_mode_scenario.turn_set_id for URA (scenario_id=1) -- maps a turn to its
-# real-world (month, half) calendar slot via single_mode_turn. Hardcoded to 1
-# rather than looked up per-call since URA is the only scenario wired up so far
-# (see the scenario-progression note in _voluntary_race_for_turn).
+# real-world (month, half) calendar slot via single_mode_turn. One set serves
+# every career: the month, half and finals (period 3) turns of all 15 sets are
+# the same (Global and JP data); careers 6 and 13 only add periods 4 and 5,
+# which nothing here reads.
 _URA_TURN_SET_ID = 1
 
 
 def _voluntary_race_for_turn(chara_info: dict, turn) -> dict | None:
-    """An OPTIONAL race the trainee can voluntarily enter on a turn that isn't
-    one of their own determined route races (once racing has unlocked, command
-    401 stays enabled on every turn -- see _build_training_command_info). Real
-    captures confirm this is a genuine mechanic: a turn-26 capture shows a race
-    (program 196) that matches neither that trainee's single_mode_route_race
-    rows NOR their single_mode_rival schedule -- a true voluntary entry. But
-    every captured race_entry REQUEST is just {event_id, chara_id,
-    choice_number, current_turn} -- no race/program identifier at all -- so the
-    client never tells the server which race it picked. The eligible race has
-    to be resolved server-side: single_mode_turn maps this turn to a (month,
-    half) calendar slot; single_mode_program in that slot, excluding every id
-    already claimed by a mandatory route race, is the candidate pool; narrowed
-    to what the trainee can afford (need_fan_count) and is roughly the right
-    class for (recommend_class_id vs chara_grade, widening the tolerance until
-    something matches so a turn is never left with zero options -- confirmed
-    real turns can have 250+ candidates in one slot, so this shouldn't starve).
-
-    race_permission gates by CAREER YEAR, not by scenario as first thought
-    (the IL2Cpp FilterPermission check filters against the current year's
-    allowed set): 1=junior, 2=classic, 3=senior, 4=classic+senior
-    (multi-year races like the Arima variants), 5=URA finale only. Evidence
-    covering all cases: every junior-year enterable race in captures is
-    perm=1 (incl. the turn-15 capture whose 7-of-19 narrowing matches
-    perm=1 exactly); the capture-confirmed VOLUNTARY entry at classic turn
-    26 (program 196, Crocus Stakes) is perm=2 -- impossible under a
-    perm=1-only filter; all 12 JBC senior programs are perm=3; the 246
-    finale programs (month 1!) are perm=5, which without this filter would
-    flood every January turn's pool with URA Finale races.
-
-    Turns 73-78 (single_mode_turn.period=3, the finals window) offer NO
-    voluntary races at all -- real capture shows an empty race_condition_array
-    at turn 73, and race_entry_type=0 disables entry on 73/75/77.
-
-    Picked deterministically (seeded by turn+chara) so re-entering the same
-    turn doesn't roll a different race each time."""
-    if turn is None:
+    """A race for a race_entry that names no program: one of the turn's own race
+    list, the same one every time the turn is re-entered. The real client always
+    names it (program_id in 3,740 of 3,740 recorded race_entry requests). None in
+    the finals window (turns 73-78): real turn 73 lists nothing and race_entry_type
+    0 disables entry on 73/75/77."""
+    row = _turn_slot(turn)
+    if not row or row["period"] == 3:
         return None
-    trow = master_data.query_one(
-        "SELECT month, half, period FROM single_mode_turn WHERE turn_set_id=? AND turn=?",
-        (_URA_TURN_SET_ID, turn))
-    if not trow or trow["period"] == 3:
+    pool = _build_race_condition_array(chara_info, turn)
+    if not pool:
         return None
-    fans = chara_info.get("fans", 0)
-    grade = chara_info.get("chara_grade", 1)
-    rows = master_data.query(
-        "SELECT id, race_instance_id, recommend_class_id FROM single_mode_program "
-        f"WHERE month=? AND half=? AND need_fan_count<=? AND race_permission IN {_year_permissions(turn)} "
-        "AND id NOT IN (SELECT DISTINCT condition_id FROM single_mode_route_race "
-        "WHERE condition_type=1 AND condition_id IS NOT NULL)",
-        (trow["month"], trow["half"], fans))
-    if not rows:
-        return None
-    for tolerance in (0, 1, 2, 99):
-        cands = [r for r in rows if abs(r["recommend_class_id"] - grade) <= tolerance]
-        if cands:
-            break
     chara_id = (chara_info.get("card_id") or 0) // 100
-    pick = random.Random((int(turn) << 16) ^ chara_id).choice(cands)
-    return _race_info_for_program(pick["id"])
+    pick = random.Random((int(turn) << 16) ^ chara_id).choice(pool)
+    return _race_info_for_program(pick["program_id"])
 
 
 def _year_permissions(turn) -> str:
@@ -3472,9 +3664,12 @@ def _build_race_condition_array(chara_info: dict, turn, race_history=()) -> list
     # year, and master.mdb simply has no junior-permission program in those
     # calendar slots, so the ordinary eligibility query below already returns
     # [] there -- matching every real turn-1..8 capture.
+    drawn = [r["program_id"] for r in _random_races(chara_info) or () if r["turn"] == turn]
     if turn in forced_turns:
         race = _race_for_turn(chara_info, turn, race_history)
-        return [_race_condition_entry(race["program_id"], chara_info)] if race else []
+        # A goal among the career's drawn JBC races (Copano Rickey's, turn 69) keeps the whole list (18 of 18 real).
+        if not race or race["program_id"] not in drawn:
+            return [_race_condition_entry(race["program_id"], chara_info)] if race else []
     if _debut_retry_active(chara_info, turn, race_history):
         maidens = _maiden_races_for_turn(turn)
         if maidens:
@@ -3512,15 +3707,35 @@ def _build_race_condition_array(chara_info: dict, turn, race_history=()) -> list
     # dropped races this trainee never had as a goal at all.
     #
     # This reproduces 1966 of the ~1970 real multi-entry captures exactly. The
-    # two known residuals, both left as-is: the November-H1 random_group_id
-    # programs (1024-1026), where the real server substitutes one randomly
-    # chosen variant group (1110-1118) per career, and a handful of very
-    # high-fan G1s real listed to a trainee below their need_fan_count.
+    # known residual: a handful of very high-fan G1s real listed to a trainee
+    # below their need_fan_count. The JBC races (random_group_id) are the
+    # career's own drawn group, see _random_races.
     rows = master_data.query(
-        "SELECT id FROM single_mode_program WHERE month=? AND half=? AND need_fan_count<=? "
+        "SELECT id, random_group_id FROM single_mode_program WHERE month=? AND half=? AND need_fan_count<=? "
         f"AND race_permission IN {_year_permissions(turn)} AND base_program_id=0",
         (trow["month"], trow["half"], fans))
-    return [_race_condition_entry(r["id"], chara_info) for r in rows]
+    ids = [r["id"] for r in rows]
+    if drawn and any(r["random_group_id"] for r in rows):
+        ids = [r["id"] for r in rows if not r["random_group_id"]] + drawn
+    return [_race_condition_entry(pid, chara_info) for pid in ids]
+
+
+def _random_races(chara_info: dict) -> list | None:
+    """race_random_program_array: the JBC race group of turn 45 and the one of
+    turn 69, two different ones of the four random_group_ids drawn per career
+    (real: all 12 ordered pairs, 102-158 times each in 1,476 starts, and the
+    race lists of both turns carry the drawn group in 439 of 439). None for the
+    Japan-only careers, which have no recording."""
+    if (chara_info.get("scenario_id") or 0) > 5:
+        return None
+    groups: dict = {}
+    for r in master_data.query("SELECT id, random_group_id g FROM single_mode_program "
+                               "WHERE random_group_id<>0 ORDER BY id"):
+        groups.setdefault(r["g"], []).append(r["id"])
+    if len(groups) < 2:
+        return None
+    pair = random.Random(career_seed(chara_info)).sample(sorted(groups), 2)
+    return [{"program_id": pid, "turn": turn} for turn, g in zip((45, 69), pair) for pid in groups[g]]
 
 
 RESERVED_RACES_KEY = "reserved_races"  # PER-CAREER deck_num=0 ("Currently Scheduled Races")
@@ -4100,10 +4315,101 @@ def _retarget_race_prep_event(unchecked_event_array, chara_id: int, race_name: s
         # careers: real serves 501025408..416 here, we were serving the raw
         # 501025200..208 they are the long form of, in every career.
         ev["story_id"] = event_engine.wire_story_id(story_id)
+        ev["event_id"] = _global_event_id(story_id) or ev.get("event_id")
+
+
+def _after_race_title(story_id: int) -> str | None:
+    """The race an "After the X: ..." story belongs to, or None."""
+    title = event_engine.event_title(story_id) or ""
+    return title[10:].split(":")[0] if title.startswith("After the ") else None
+
+
+def _earned_race_secret(full_state: dict, career_data: dict, race_name: str | None) -> tuple:
+    """(story_id, event) of the secret "After the X" story the race just run has
+    earned, or (0, None). It IS that race's result story, served once on
+    race_out (111 of 111 real ones), and pays the race's reward plus its extras."""
+    chara_info = career_data["chara_info"]
+    history = career_data.get("race_history") or []
+    if not race_name or not scenarios.for_chara(chara_info).has_secret_events:
+        return 0, None
+    now = _secret_context(full_state, career_data)
+    before = _secret_context(full_state, {**career_data, "race_history": history[:-1]})
+    for sid, _title, ev in _secret_events_for(chara_info.get("card_id") or 0):
+        if (_race_title_matches(_after_race_title(sid), race_name) and ev.get("conditions")
+                and secret_events.is_eligible(ev, now) and not secret_events.is_eligible(ev, before)):
+            return sid, _resolve_reward_branch(ev, now)
+    return 0, None
+
+
+def _take_race_secret(full_state: dict, career_data: dict, race_name, entry: dict, ev: dict) -> dict:
+    """Turn a race's result event into the secret story it earned, if any."""
+    try:
+        sid, secret = _earned_race_secret(full_state, career_data, race_name)
+        if not sid:
+            return ev
+        chara_info = career_data["chara_info"]
+        ev = _race_secret_event(chara_info, secret, ev)
+        entry.update(event_id=_global_event_id(sid) or 11168, chara_id=sid // 1000 % 10000,
+                     story_id=event_engine.wire_story_id(sid))
+        entry["event_contents_info"]["choice_array"] = event_engine.choice_array(ev, False, chara_info)
+        full_state.setdefault(event_engine.FIRED_EVENTS_KEY, []).append(sid)
+    except Exception:
+        log.exception("secret race story failed; serving the plain one")
+    return ev
+
+
+def _race_secret_event(chara_info: dict, secret: dict, race_ev: dict) -> dict:
+    """The secret story's event to commit: the race's own reward where the data
+    says so (or lists one amount per place), the rest scaled like any race reward."""
+    out = copy.deepcopy(secret)
+    base = race_ev["choices"][0].get("effects") or []
+    for choice in out["choices"]:
+        effects = []
+        for eff in choice.get("effects") or ():
+            value = str(eff.get("value") or "")
+            if eff["type"] == "race_rewards" or "/" in value:
+                effects += [e for e in base if e not in effects]
+            elif eff["type"] in _RACE_SCALED_EFFECTS:
+                effects.append({**eff, "value": f"+{_scale_race_reward(int(value), chara_info)}"})
+            else:
+                effects.append(eff)
+        if "effects" in choice:
+            choice["effects"] = effects
+    return out
+
+
+_RACE_SCALED_EFFECTS = frozenset(
+    ("all_stats", "random_stats", "skill_points", "speed", "stamina", "power", "guts", "wisdom"))
+
+
+def _open_race_variants(career_data: dict, race_name: str, occ: int, total: int) -> list:
+    """The race's result stories this career can play: not one gated on a story it
+    has not seen (real: Ines Fujin's 324 / 325 follow her Arima story, 59 of 59),
+    nor a secret one it did not earn -- a Kikuka Sho won without the triple crown
+    plays the plain story, 8 of 8. Gold Ship's secret asks for the same race twice
+    and is his only win story, so it stays."""
+    chara_info = career_data["chara_info"]
+    card_id = chara_info.get("card_id") or 0
+    played = set(career_data.get(PLAYED_STORIES_KEY) or ())
+    choices = {int(k): v for k, v in (career_data.get(STORY_CHOICES_KEY) or {}).items()}
+    secret = {sid: ev for sid, _t, ev in _secret_events_for(card_id) if ev.get("conditions")}
+
+    def is_open(i, run):
+        if i not in secret:
+            return career_branches.gate_met(i, played, choices)
+        asked = {str(c[1]).split("|")[0] if c[0] == "win" else "" for c in secret[i]["conditions"]}
+        return i == run[0] and len(secret[i]["conditions"]) > 1 and len(asked) == 1 and asked != {""}
+
+    first = _find_race_story_ids(card_id // 100, "After the ", race_name, occ, total)
+    for run in (first, _find_race_story_ids(card_id // 100, "After the ", race_name, occ + 1, 99)):
+        variants = [i for i in run if is_open(i, run)]
+        if variants:
+            return variants
+    return first
 
 
 def _post_race_event_entry(chara_info: dict, race_name: str, won: bool = True,
-                           choices: int = 2, rank=None, turn=None) -> dict | None:
+                           choices: int = 2, rank=None, turn=None, career_data=None) -> dict | None:
     """A dynamically-resolved 'After the X' post-race event for the trainee's
     JUST-COMPLETED race, matching the real captured shape (event_id 1101x,
     play_timing 3, single acknowledge choice). Picks the variant for this
@@ -4116,7 +4422,8 @@ def _post_race_event_entry(chara_info: dict, race_name: str, won: bool = True,
     if not chara_id:
         return None
     occ, total = _race_occurrence(chara_info, turn, race_name)
-    variants = _find_race_story_ids(chara_id, "After the ", race_name, occ, total)
+    variants = (_open_race_variants(career_data, race_name, occ, total) if career_data
+                else _find_race_story_ids(chara_id, "After the ", race_name, occ, total))
     story = _race_outcome_variant(variants, rank if rank else (1 if won else 99))
     if not story:
         return None
@@ -4132,7 +4439,7 @@ def _post_race_event_entry(chara_info: dict, race_name: str, won: bool = True,
     return {
         # story_id: the short id, same rule as _retarget_race_prep_event above --
         # real serves 501025419..428 where we were serving 501025305..314.
-        "event_id": 11168, "chara_id": chara_id,
+        "event_id": _global_event_id(story) or 11168, "chara_id": chara_id,
         "story_id": event_engine.wire_story_id(story), "play_timing": 3,
         "event_contents_info": {
             "support_card_id": 0, "show_clear": 0, "show_clear_sort_id": 0,
@@ -4170,7 +4477,9 @@ _POST_RACE_TABLE = {
     "defeat": ((4, 3, 0),  (25, 20, 10)),   # Defeat        (6th or worse)
 }
 # placement bucket -> (top option's energy, (bottom option's two coin-flip
-# branches)). The bottom option is a uniform coin flip (see _roll_branch).
+# branches)). The bottom option is a uniform coin flip for a placing (real URA:
+# -10 x328, -30 x290) and a Defeat (-15 x63, -35 x65), but a WIN costs the larger
+# amount two times in three: 85 of 132 in Trackblazer, 132 of 192 in Grand Masters.
 #
 # THE SHARED TABLE -- URA, Unity Cup, Grand Live. CORPUS-MEASURED 2026-09-30
 # over the non-Trackblazer careers in captures/bot_logs (vital delta across the
@@ -4201,14 +4510,14 @@ _POST_RACE_ENERGY = {
 # text_data -- a title alone is what softlocked the debut twice).
 _POST_RACE_STORY_SUFFIX = {"win": 708, "solid": 709, "defeat": 710}
 _POST_RACE_EVENT_ID = 11169        # voluntary-race result event
-_ETSUKO_EVENT_ID = 11170           # ... replaced by the Reporter's coverage
+_ETSUKO_EVENT_IDS = (1012, 1011)   # ... replaced by the Reporter's coverage (lost, won)
 # Replaces the WHOLE event: 914 of 3,103 real wins and 52 of 208 finishes at
 # 6th or worse, but none of ~700 at 2nd-5th.
 _ETSUKO_COVERAGE_CHANCE = 0.30
 _ETSUKO_STORY_WIN = 400000035      # "Etsuko's Elated Coverage"
 _ETSUKO_STORY_LOSE = 400000036     # "Etsuko's Exhaustive Coverage"
 _ETSUKO_TARGET, _ETSUKO_CHARA = 103, 9003   # the Reporter (see NPC_UNLOCKS 1016)
-_ETSUKO_WIN_FANS = 500
+_ETSUKO_WIN_FANS, _ETSUKO_LOSE_FANS = 500, 400   # flat, no Fan Bonus (170 of 170)
 _STAT_CHOICES = ("speed", "stamina", "power", "guts", "wisdom")
 
 
@@ -4268,28 +4577,10 @@ def _post_race_amounts(chara_info: dict, program_id, bucket: str,
     if grade == _DEBUT_GRADE:
         r = int(rank) if rank else {"win": 1, "solid": 2, "defeat": 6}[bucket]
         stat = _DEBUT_STAT_BY_RANK.get(r, 1)
+        if override:   # 2nd-3rd paid 15 SP (21 of 21), 4th-5th and Defeat 10 (5 of 5, 7 of 7)
+            sp = sps[3] - (5 if r in (4, 5) else 0)
     return (_scale_race_reward(stat, chara_info, full_state),
             _scale_race_reward(sp, chara_info, full_state))
-
-
-_DISTANCE_TYPE = {"short": 1, "mile": 2, "middle": 3, "long": 4}
-
-
-@functools.lru_cache(maxsize=64)
-def _race_related_skills(ground: int, category: str) -> tuple:
-    """General skills whose own activation condition names this race's distance
-    type or ground -- the pool the post-race 'hint for a skill related to the
-    race' draws from. skill_data.condition_N is an expression string like
-    'distance_type==2&phase_random==1', so a substring match on the clause is
-    exactly the relation we want."""
-    dt = _DISTANCE_TYPE.get(category)
-    if not dt:
-        return ()
-    d, g = f"%distance_type=={dt}%", f"%ground_type=={ground}%"
-    return tuple(r["id"] for r in master_data.query(
-        "SELECT id FROM skill_data WHERE is_general_skill=1 AND disable_singlemode=0 "
-        "AND (condition_1 LIKE ? OR condition_2 LIKE ? "
-        "     OR condition_1 LIKE ? OR condition_2 LIKE ?)", (d, d, g, g)))
 
 
 # The race events never show their real numbers -- the client renders
@@ -4298,7 +4589,14 @@ def _race_related_skills(ground: int, category: str) -> tuple:
 # skill, e.g. 'Power +15 / Skill Pts +67 / Eager hint lvl +1'). The values are
 # still real and still applied; only the PREVIEW is generic. See
 # event_engine._encode_effect's hidden/display_* overrides.
-_RACE_HINT_CHANCE = 0.35   # "Chance to" -- the real odds are NOT known; flagged
+# A WON race gives a hint 9.3% of the time (87 of 933 real wins on Global; goal
+# 43/361, voluntary 28/350, Reporter 10/152, finals 6/70), 1 of 168 solid
+# showings and defeats does. _GOAL_LESSONS come on top.
+_RACE_HINT_CHANCE = 0.093
+# Goals whose story teaches one skill of its own when won: event id -> skill
+# (27 of 28 real wins): Maruzensky's Asahi Hai F.S., Taiki Shuttle's Yasuda
+# Kinen, Seiun Sky's, Kitasan Black's and Ines Fujin's.
+_GOAL_LESSONS = {11524: 200682, 11089: 200232, 11941: 201272, 12552: 201282, 12783: 201252}
 
 
 # GOLD CITY's unique trait, and the only thing the `gold_city_race` secret-event
@@ -4362,24 +4660,17 @@ def _race_reward_effects(stat_effect: dict | None, sp: int,
     return out
 
 
-def _race_skill_hint(chara_info: dict, program_id) -> dict | None:
-    """A CHANCE at a hint for a random race-related skill the trainee doesn't
-    have yet -- every post-race option carries one. It is a chance, not a
-    guarantee: the client's own label is 'Chance to gain a random skill', and
-    the skill is deliberately not named in the preview. None when the race
-    can't be resolved or the pool is exhausted."""
-    course = _program_course(program_id) if program_id else None
-    if not course:
-        return None
-    pool = _race_related_skills(*course)
+def _race_skill_hint(chara_info: dict, program_id, won: bool, full_state=None) -> dict | None:
+    """A CHANCE at a hint for a skill this race called for (negative_race_skills.
+    hint_pool). Every post-race option advertises one ('Chance to gain a random
+    skill', the skill deliberately not named), but only a win ever pays it.
+    None when nothing is left to hint."""
+    from .. import negative_race_skills
+    pool = negative_race_skills.hint_pool(chara_info, program_id, full_state)
     if not pool:
         return None
-    learned = {s.get("skill_id") for s in chara_info.get("skill_array") or ()}
-    candidates = [s for s in pool if s not in learned]
-    if not candidates:
-        return None
-    return {"type": "skill_hint", "skill_id": random.choice(candidates),
-            "value": 1, "chance": _RACE_HINT_CHANCE,
+    return {"type": "skill_hint", "skill_id": random.choice(pool),
+            "value": 1, "chance": _RACE_HINT_CHANCE if won else 0,
             "display_id": event_engine.DISPLAY_RANDOM_SKILL_CHANCE}
 
 
@@ -4397,20 +4688,21 @@ def _post_race_choices(chara_info: dict, program_id, rank,
     shared = _race_reward_effects(
         _post_race_stat_effect(chara_info, bucket, stat, program_id), sp,
         event_engine.DISPLAY_RACE_GRADE_STATS + (bucket == "solid"))
-    hint = _race_skill_hint(chara_info, program_id)
-    if hint:
-        shared.append(hint)
+    hint = _race_skill_hint(chara_info, program_id, bucket == "win", full_state)
+    tail = [hint] if hint else []
     if bucket == "defeat":
         from .. import negative_race_skills
         penalty = negative_race_skills.effect(chara_info, program_id, hidden=bool(hint), full_state=full_state)
         if penalty:
-            shared.append(penalty)
+            tail.append(penalty)
     top, bottom = (scenarios.for_chara(chara_info).post_race_energy
                    or _POST_RACE_ENERGY)[bucket]
     return {"choices": [
-        {"effects": shared + [{"type": "energy", "value": str(top)}]},
-        {"outcomes": [shared + [{"type": "energy", "value": str(e)}] for e in bottom],
-         "random_either": True},
+        {"effects": shared + [{"type": "energy", "value": str(top)}] + tail},
+        {"outcomes": [shared + [{"type": "energy", "value": str(e)}] + tail for e in bottom],
+         "random_either": True,
+         # measured in careers 4 and 5 only; the others keep the even flip
+         "probs": (1 / 3, 2 / 3) if bucket == "win" and chara_info.get("scenario_id") in (4, 5) else None},
     ]}
 
 
@@ -4424,7 +4716,9 @@ def _etsuko_coverage(chara_info: dict, program_id, rank,
     """(story_id, event) for the Reporter's post-race coverage. A WIN gets the
     single-outcome 'Elated' variant (and 500 fans); anything else gets
     'Exhaustive', which pays the DEFEAT stat/SP column throughout regardless of
-    where you actually placed -- both user-supplied."""
+    where you actually placed -- both user-supplied. Its good outcome pays 400
+    fans (106 of 106 real previews). Where the race itself costs 5 more energy
+    (Trackblazer), so does she: -20 on 45 of 45 wins, -25 on the second option."""
     won = int(rank or 1) <= 1
     bucket = "win" if won else "defeat"
     stat, sp = _post_race_amounts(chara_info, program_id, bucket, full_state,
@@ -4434,9 +4728,10 @@ def _etsuko_coverage(chara_info: dict, program_id, rank,
     # races Etsuko happens to cover.
     gains = _race_reward_effects(
         _post_race_stat_effect(chara_info, bucket, stat, program_id), sp)
-    hint = _race_skill_hint(chara_info, program_id)
+    hint = _race_skill_hint(chara_info, program_id, won, full_state)
     if hint:
         gains.append(hint)
+    more = 5 if scenarios.for_chara(chara_info).post_race_energy else 0
     if not won:
         from .. import negative_race_skills
         penalty = negative_race_skills.effect(chara_info, program_id, hidden=bool(hint), full_state=full_state)
@@ -4444,17 +4739,17 @@ def _etsuko_coverage(chara_info: dict, program_id, rank,
             gains.append(penalty)
     if won:
         return (_ETSUKO_STORY_WIN, {"choices": [{"effects": gains + [
-            {"type": "energy", "value": "-15"}, {"type": "mood", "value": "+1"},
+            {"type": "energy", "value": str(-15 - more)}, {"type": "mood", "value": "+1"},
             {"type": "fans", "value": f"+{_ETSUKO_WIN_FANS}"}, _etsuko_bond(15)]}]})
     return (_ETSUKO_STORY_LOSE, {"choices": [
-        # top: a coin-flip between a bad interview and a good one
+        # top: a coin-flip between a good interview (arm 1) and a bad one (arm 2)
         {"outcomes": [
-            gains + [{"type": "energy", "value": "-25"},
-                     {"type": "mood", "value": "-1"}, _etsuko_bond(-10)],
-            gains + [{"type": "energy", "value": "-15"},
-                     {"type": "mood", "value": "+1"}, _etsuko_bond(15)]],
+            [{"type": "mood", "value": "+1"}, {"type": "fans", "value": f"+{_ETSUKO_LOSE_FANS}"},
+             {"type": "energy", "value": str(-15 - more)}, _etsuko_bond(15)] + gains,
+            [{"type": "mood", "value": "-1"}] + gains
+            + [_etsuko_bond(-10), {"type": "energy", "value": str(-25 - more)}]],
          "random_either": True},
-        {"effects": gains + [{"type": "energy", "value": "-20"}, _etsuko_bond(10)]},
+        {"effects": gains + [{"type": "energy", "value": str(-20 - more)}, _etsuko_bond(10)]},
     ]})
 
 
@@ -4478,7 +4773,7 @@ def _jp_goal_pay(chara_info: dict) -> bool:
     return region.CURRENT_REGION.get() == "jp" and int(chara_info.get("scenario_id") or 0) != 5
 
 
-def _goal_race_reward(chara_info: dict, program_id, finals_round, rank) -> dict:
+def _goal_race_reward(chara_info: dict, program_id, finals_round, rank, full_state=None) -> dict:
     """A GOAL race's own reward: the fixed stat + SP payout (all five for a G1
     or a finals round, fewer random ones below that -- _GOAL_RACE_STAT_COUNT),
     ZERO energy, ONE acknowledge choice."""
@@ -4493,6 +4788,10 @@ def _goal_race_reward(chara_info: dict, program_id, finals_round, rank) -> dict:
                     "stat_count": count}]
     if reward.get("sp"):
         effects.append({"type": "skill_points", "value": f"+{reward['sp']}"})
+    if int(rank or 1) == 1 and region.CURRENT_REGION.get() == "global":
+        hint = _race_skill_hint(chara_info, program_id, True, full_state)
+        if hint:
+            effects.append(hint)
     return {"choices": [{"effects": effects}]}
 
 
@@ -4519,7 +4818,7 @@ def _voluntary_race_event(full_state: dict, chara_info: dict, program_id, rank):
 
     The 20% Reporter-coverage roll lives HERE, not inside _post_race_choices:
     it replaces the whole event, story and all. She has to be unlocked for it
-    (she joins the turn after the debut is won -- see NPC_UNLOCKS 1016).
+    (she joins at the end of turn 13 -- see NPC_UNLOCKS 1016).
 
     entry is None when the story is missing, in which case the caller pays the
     reward directly rather than pointing the client at an absent asset."""
@@ -4530,10 +4829,12 @@ def _voluntary_race_event(full_state: dict, chara_info: dict, program_id, rank):
             and random.random() < _ETSUKO_COVERAGE_CHANCE):
         story_id, ev = _etsuko_coverage(chara_info, program_id, rank, full_state)
         if _story_exists(story_id):
-            return (event_engine.career_event_entry(
-                ev, _ETSUKO_EVENT_ID, story_id, chara_id=_ETSUKO_CHARA,
-                support_card_id=0, play_timing=3),
-                ev, event_engine.event_title(story_id))
+            won = story_id == _ETSUKO_STORY_WIN
+            entry = event_engine.career_event_entry(
+                ev, _ETSUKO_EVENT_IDS[won], story_id, support_card_id=0, play_timing=3)
+            if not won:   # the second option is the story's third arm (real 10 of 10)
+                entry["event_contents_info"]["choice_array"][1]["select_index"] = 3
+            return entry, ev, event_engine.event_title(story_id)
     ev = _post_race_choices(chara_info, program_id, rank, full_state)
     suffix = _POST_RACE_STORY_SUFFIX[_placement_bucket(rank)]
     story_id = 500000000 + chara * 1000 + suffix
@@ -4570,23 +4871,21 @@ def _voluntary_race_event(full_state: dict, chara_info: dict, program_id, rank):
 #
 # has_choice is False on all three pres now: choice_number is 0 for every one
 # of the 23 real acks, and the "turn 78 uniquely acknowledges" claim came from
-# the same bad source as the 102002 ids. Post sort ids 9/10/11 are unchanged.
+# the same bad source as the 102002 ids. The post sort ids are a fallback only,
+# see _finals_event_entry.
 _FINALS_EVENTS = {
     1: {"pre": (11000, 400001031, False), "post": (11003, 400001032, 9)},
     2: {"pre": (11001, 400001033, False), "post": (11004, 400001034, 10)},
     3: {"pre": (11002, 400001035, False), "post": (11005, 400001036, 11)},
 }
 # Career-ending chain after the turn-78 finals race_out (captured order/shapes):
-# scenario epilogue -> URA wrap-up -> the trainee's own ending story
-# (500000000 + chara*1000 + 111, confirmed 501011111 for chara 1011).
-_ENDING_CHAIN = [
-    (10, 400000091, 3, 0),   # (event_id, story_id, select_index, receive_item_id)
-    (4, 400001412, 2, 2),
-]
+# the Reporter's issue -> the Director (URA only) -> the trainee's own ending
+# story (500000000 + chara*1000 + 111, confirmed 501011111 for chara 1011).
+_REPORTER_ISSUE_STORY = 400000091
 _ENDING_CHARA_EVENT_ID = 6
 # The Reporter's 'Twinkle Monthly Special Issue' (400000091) goes out as event
 # 2 when her bond is >= 70, else 10 -- 120+ real JP careers in 9 scenarios,
-# boundary 66 -> 10 / 70 -> 2 (sweep 2026-10-11). _ENDING_CHAIN keeps 10.
+# boundary 66 -> 10 / 70 -> 2 (sweep 2026-10-11).
 _REPORTER_ISSUE_IDS = (2, 10)
 _REPORTER_ISSUE_HIGH_BOND = 70
 
@@ -4607,6 +4906,14 @@ def reporter_issue_pay(chara_info: dict) -> tuple:
     """(all-stats, SP) the Twinkle Monthly issue pays at this Reporter bond."""
     bond = _bond_of(chara_info, 103)
     return next((st, sp) for need, st, sp in _REPORTER_ISSUE_PAY if bond >= need)
+
+
+def _reporter_issue_entry(chara_info: dict) -> dict:
+    """The issue, on the story arm of its pay tier: 1 (best) to 4 (real Global, 34 of 34)."""
+    bond = _bond_of(chara_info, 103)
+    arm = 1 + next(i for i, tier in enumerate(_REPORTER_ISSUE_PAY) if bond >= tier[0])
+    return _scenario_event_entry(reporter_issue_event_id(chara_info), _REPORTER_ISSUE_STORY,
+                                 play_timing=3, choices=[_ack_choice(arm)])
 
 
 def reporter_issue_effects(chara_info: dict) -> list:
@@ -4635,20 +4942,33 @@ _TRAINEE_ENDING_STATS = 5
 _TRAINEE_ENDING_SP = 20
 ENDING_PAYOUT_KEY = "ending_payouts"   # {str(event_id): {"stats": n, "sp": n}}
 
-# 'A Super Successful Event!' (story 400001030, served in _ENDING_CHAIN by its
-# short id 400001412 under event_id 4). USER-SUPPLIED: all stats +15 and SP +50
+# 'A Super Successful Event!' (story 400001030, served by its short id
+# 400001412 under event_id 4). USER-SUPPLIED: all stats +15 and SP +50
 # when the DIRECTOR's friendship gauge is maxed; "if you do not have max gauge
 # with the director, only get +10 to all stats" -- i.e. no SP at all below max.
 # It had no payout entry at all before, so it paid nothing either way.
 _SUPER_SUCCESS_EVENT_ID = 4
 # CAPTURES OVERRIDE the user values (+15/+50, +10/0): real URA paid +25 all /
 # +100 SP at Director bond 100 (2 JP alt careers) and +20 / +80 at 95 (JP);
-# Global bot URA: +25 and +20 all. Below 95 is unseen -- (20, 80) is assumed.
+# Global bot URA: +25 and +20 all, +20 / +80 at 76 and at 99.
 _SUPER_SUCCESS_MAX = (25, 100)     # (all-stats, SP) at a maxed Director gauge
-_SUPER_SUCCESS_BASE = (20, 80)     # ...and below it (seen at 95 only)
+_SUPER_SUCCESS_BASE = (20, 80)     # ...and below it
 _DIRECTOR_TARGET = 102
 _DIRECTOR_MAX_BOND = 100           # the gauge is full at 100 (== _BOND_MAX, which
                                    # is defined much further down this module)
+
+
+def _lost_final_director_event(chara_info: dict) -> tuple:
+    """(entry, pay) of the Director's 'A Successful Event!' after a lost finals round
+    (real URA, 8 of 8): three random stats +20 and 70 SP on arm 2; with a full gauge
+    all five +3 on top and 80 SP on arm 1 (1 recording, 9 bot careers for the stats)."""
+    full = _bond_of(chara_info, _DIRECTOR_TARGET) >= _DIRECTOR_MAX_BOND
+    gains = {k: 3 if full else 0 for k in _ALL_STATS}
+    for k in random.sample(_ALL_STATS, 3):
+        gains[k] += 20
+    gains["skill_point"] = 80 if full else 70
+    return (_scenario_event_entry(3, 400001411, play_timing=3, choices=[_ack_choice(1 if full else 2)]),
+            {"gains": gains})
 
 
 # FRIEND-CARD SENDOFF at the career's end (sweep 2026-10-11; both regions --
@@ -4667,6 +4987,7 @@ _FRIEND_ENDING = {
     809001123: (42, (("speed", 5), ("stamina", 5), ("wiz", 5), ("skill_point", 25))),
     809002009: (32, (("speed", 20), ("guts", 20), ("skill_point", 56))),
     809008009: (20, (("speed", 15), ("guts", 15), ("skill_point", 30))),
+    809008010: (19, (("speed", 15), ("guts", 15), ("skill_point", 20))),     # 7 real endings: 20, 20 and 27 at level 50
     809043010: (25, (("power", 12), ("guts", 18), ("skill_point", 20))),
     809049022: (36, (("speed", 15), ("stamina", 15), ("guts", 15), ("skill_point", 50))),
 }
@@ -4705,7 +5026,7 @@ def friend_endings(full_state: dict, chara_info: dict) -> list:
 def friend_ending_ce_events(full_state: dict, chara_info: dict, priority: int,
                             source: str) -> list:
     """The same sendoffs as career_events Events, for scenarios whose ending
-    runs on the unified queue rather than _ENDING_CHAIN."""
+    runs on the unified queue rather than ENDING_PAYOUT_KEY."""
     out = []
     for event_id, story, card_id, gains in friend_endings(full_state, chara_info):
         out.append(career_events.Event(
@@ -4762,7 +5083,7 @@ def _ending_payout_events(full_state: dict, chara_info: dict, won_final: bool = 
         else:
             out.append((_scenario_event_entry(
                 _ENDING_CHARA_LOST_EVENT_ID, 500000000 + chara_id * 1000 + 110,
-                play_timing=3, choices=[_ack_choice()], chara_id=chara_id), 0, 0))
+                play_timing=3, choices=[], chara_id=chara_id), 0, 0))   # no choice: real 8 of 8
     return out
 
 
@@ -4827,6 +5148,14 @@ def _finals_event_entry(round_no: int, which: str, chara_info=None) -> dict:
     # The post tuple may carry its own show_clear: URA and the 101xxx family
     # use 1, Trackblazer's 203102/203104/203106 use 5 in every capture.
     event_id, story_id, sort_id, *rest = table[round_no]["post"]
+    # The cleared goal is this turn's row of the trainee's own route, so its
+    # number moves with her goal count (real: 78 URA, 179 Unity, 115 Grand Live
+    # and 157 Trackblazer results, all of them).
+    ids = [int(i) for i in (chara_info or {}).get("route_race_id_array") or ()]
+    goal = master_data.query_one(
+        f"SELECT sort_id FROM single_mode_route_race WHERE turn=? AND id IN ({','.join(map(str, ids))})",
+        (int(chara_info.get("turn") or 0),)) if ids else None
+    sort_id = goal["sort_id"] if goal else sort_id
     return _scenario_event_entry(event_id, story_id, play_timing=3,
                                  choices=[_ack_choice()],
                                  show_clear=rest[0] if rest else 1,
@@ -4839,8 +5168,7 @@ def _career_player_race_chara(chara_info: dict, viewer_id,
     expect from a trained_chara roster entry. Most stat/aptitude field names
     already match (power, wiz, proper_*). running_style is the caller's
     resolved choice (_player_running_style); without one, fall back to the
-    trainee's best style aptitude -- NOT career state's race_running_style,
-    which is fixture junk (see _best_running_style)."""
+    trainee's own style (_best_running_style)."""
     chara = dict(chara_info)
     chara["running_style"] = running_style or _best_running_style(chara_info)
     chara.setdefault("viewer_id", viewer_id)
@@ -4853,12 +5181,15 @@ _MOB_ID_BASE = 3_000_000  # synthetic career-race mob opponents (single_mode_npc
                           # never collide with career/house/inject trained_chara ids.
 
 
-def _npc_running_style(row: dict) -> int:
+def _npc_running_style(row: dict, rng: random.Random | None = None) -> int:
     """1 Nige / 2 Senkou / 3 Sashi / 4 Oikomi -- whichever style aptitude this
     mob row is strongest in, same rule trained_chara._gen_running_style uses
-    for generated veterans."""
+    for generated veterans. The first of equals; with `rng`, any of them, as a
+    career field rolls it (_apply_field_rules)."""
     apts = {1: row.get("proper_running_style_nige", 1), 2: row.get("proper_running_style_senko", 1),
             3: row.get("proper_running_style_sashi", 1), 4: row.get("proper_running_style_oikomi", 1)}
+    if rng:
+        return rng.choice([k for k in apts if apts[k] == max(apts.values())])
     return max(apts, key=apts.get)
 
 
@@ -5042,60 +5373,45 @@ def _mob_opponent_from_npc(row: dict, uma: dict, index: int, scale: float = 1.0)
     }
 
 
-# --- HAPPY MEEK IN THE URA FINALS FINAL (user-supplied, 2026-07-28) ----------
-# She runs in the round-3 race herself, and beating her swaps the post-race
-# reward for a much bigger one (see _FINALS_MEEK_REWARD). master has her as
-# single_mode_npc rows 2001900/901/902 (chara 2001) whose stats are exactly
-# _HAPPY_MEEK_STATS levels 1 and 2, and -- crucially -- with her own
-# race_dress_id 200101. She has NO card_data row, so she can only be rendered
-# via that npc dress (see practice_race._build_race_horse_entry).
+# --- HAPPY MEEK IN THE URA FINALS FINAL --------------------------------------
+# She runs in the round-3 race herself, as one of its 7 named runners: npc row
+# 2001900 at the race's own factor like everyone else, whatever level the duels
+# left her on (real: 7 of 7 URA and 46 of 46 Grand Live finals; seen at
+# versus_level 1 and 3). She has NO card_data row, so she can only be rendered
+# via the npc row's own dress (see practice_race._build_race_horse_entry).
 _HAPPY_MEEK_CHARA = 2001
-_HAPPY_MEEK_NPC_ID = 2001902          # her strongest row; stats overridden below
-_HAPPY_MEEK_MAX_LEVEL = 5             # user-supplied: she scales with duels WON,
-                                      # capped at 5 (the chart's "max level")
+_HAPPY_MEEK_NPC_ID = 2001900
+_HAPPY_MEEK_MAX_LEVEL = 5             # user-supplied: the level at which beating
+                                      # her pays _FINALS_MEEK_REWARD
 
 
 def _meek_in_finals(full_state: dict, chara_info, finals_round) -> bool:
-    """Whether Happy Meek runs in this URA Finals race.
-
-    Grand Live DOES have the URA Finale (its capture fires 101001-101006 on
-    turns 74/76/78 exactly like URA) -- but Happy Meek is not in that scenario
-    at all, so she must not be in its round-3 field."""
-    return finals_round == 3 and scenarios.for_chara(chara_info).has_versus_npc
-
-
-def _happy_meek_finals_level(full_state: dict) -> int:
-    """Her level for the URA final: it SCALES with duels won, capped at 5
-    (user-supplied). VERSUS_LEVEL_KEY is exactly that -- it starts at 1 and now
-    only advances on a duel WIN -- so a player who never duelled her meets her
-    at level 1 and one who beat her four times meets her maxed."""
-    return max(1, min(_HAPPY_MEEK_MAX_LEVEL,
-                      int(full_state.get(single_mode_events.VERSUS_LEVEL_KEY, 1) or 1)))
+    """Whether Happy Meek runs in this URA Finals race. Grand Live has no duels
+    with her, but its final is the URA one and she is in it (46 of 46). The
+    Unity Cup's is declared by its own finals_rival_npc_ids."""
+    scen = scenarios.for_chara(chara_info)
+    return finals_round == 3 and (scen.has_versus_npc or scen.scenario_id == 3)
 
 
-def _happy_meek_opponent(level: int = _HAPPY_MEEK_MAX_LEVEL) -> dict | None:
-    """Happy Meek as a race opponent at a given duel level. None if master has
-    no row for her (then the finals field is just its usual mobs)."""
+def _happy_meek_opponent(chara_info: dict, program_id) -> dict | None:
+    """Happy Meek as a race opponent. None if master has no row for her (then
+    the finals field is just its usual runners)."""
     raw = master_data.query_one("SELECT * FROM single_mode_npc WHERE id=?",
                                 (_HAPPY_MEEK_NPC_ID,))
     if not raw:
         return None
     # sqlite3.Row has no .get(); the npc helpers below all expect a dict
     row = {k: raw[k] for k in raw.keys()}
-    stats = single_mode_events.happy_meek_stats(level)
-    return {
+    meek = {
         "viewer_id": 0, "trainer_name": "", "owner_viewer_id": 0,
         "trained_chara_id": _HAPPY_MEEK_NPC_ID,
-        # card_id 0 + single_mode_chara_id 2001 + her own dress is what makes
-        # the client render Happy Meek rather than a mob.
-        "single_mode_chara_id": _HAPPY_MEEK_CHARA,
+        # card_id 0 + chara_id 2001 + her own dress is what makes the client
+        # render Happy Meek rather than a mob.
+        "single_mode_chara_id": _HAPPY_MEEK_NPC_ID,
         "nickname_id": 0, "card_id": 0, "mob_id": 0,
         "chara_id": _HAPPY_MEEK_CHARA,
         "race_dress_id": row["race_dress_id"] or 200101,
-        "rarity": 5, "talent_level": 5, "skill_array": _npc_skills(row),
-        "speed": stats["speed"], "stamina": stats["stamina"],
-        "power": stats["power"], "guts": stats["guts"], "wiz": stats["wiz"],
-        "running_style": _npc_running_style(row),
+        "rarity": 3, "talent_level": 1, "skill_array": _npc_skills(row),
         "proper_distance_short": row.get("proper_distance_short", 7),
         "proper_distance_mile": row.get("proper_distance_mile", 7),
         "proper_distance_middle": row.get("proper_distance_middle", 7),
@@ -5106,21 +5422,19 @@ def _happy_meek_opponent(level: int = _HAPPY_MEEK_MAX_LEVEL) -> dict | None:
         "proper_running_style_oikomi": row.get("proper_running_style_oikomi", 2),
         "proper_ground_turf": row.get("proper_ground_turf", 7),
         "proper_ground_dirt": row.get("proper_ground_dirt", 7),
-        "motivation": 5,
         "fans": 0, "wins": 0, "win_saddle_id_array": [],
     }
+    return _apply_field_rules(meek, row, _field_rules(program_id, int(chara_info.get("turn") or 0)),
+                              _field_rng(chara_info, program_id, "meek"), trim_skills=False)
 
 
 # --- A SCENARIO'S OWN FINAL CHALLENGERS (Scenario.finals_rival_npc_ids) -----
-# The Unity Cup's Bitter Glasse and Little Cocon occupy the slot Happy Meek
-# occupies for URA. The wire shape is hers exactly -- card_id 0, the chara's
-# own single_mode_chara_id, and the npc row's race_dress_id -- because these
-# characters likewise have no card_data row and can only be rendered through
-# that dress (see _happy_meek_opponent).
-#
-# The one difference is the stats: Meek's are overridden per duel level, and
-# these have no such ladder, so the master row is served as written.
-def _scenario_finals_rival(npc_id: int) -> dict | None:
+# They have no card_data row and can only be rendered through the npc row's own
+# race_dress_id (see _happy_meek_opponent). Each is one more runner of the
+# career field: her row x the race's factor, stat by stat, and a rolled mood
+# (real: Happy Meek, row 2001900, in 80 of 80 finals of careers 1-3 at
+# 2.15-2.20 x the row, mood 4 or 5).
+def _scenario_finals_rival(npc_id: int, chara_info: dict) -> dict | None:
     """One scenario finals challenger, or None if master has no row for her."""
     raw = master_data.query_one("SELECT * FROM single_mode_npc WHERE id=?",
                                 (int(npc_id),))
@@ -5128,31 +5442,22 @@ def _scenario_finals_rival(npc_id: int) -> dict | None:
         return None
     row = {k: raw[k] for k in raw.keys()}   # sqlite3.Row has no .get()
     chara_id = int(row.get("chara_id") or 0)
-    # THIS BUILD HAS NO ART FOR THEM. Unlike Happy Meek -- whose textures ship
-    # with URA, a scenario Global has -- Bitter Glasse and Little Cocon belong
-    # to a scenario this build has not released, so the client draws them as
-    # blank white planes in the finals field (user-reported 2026-09-07). Her
-    # own dress is not enough on its own; see master_data.has_portrait_art.
-    # Fall back to the mob shape, which is always renderable, keeping the npc
-    # row's stats, skills and aptitudes so the final is exactly as hard as
-    # before -- only the face is anonymous. If the art ever ships, this test
-    # goes true on its own and they come back named.
-    if not master_data.has_portrait_art(chara_id):
-        mob = _mob_shape_from_npc(row, 0)
-        mob["motivation"] = 5
-        return mob
-    return {
+    rng = _field_rng(chara_info, 0, "finals_rival")
+    rules = _field_rules(None, int(chara_info.get("turn") or 0))
+    # Happy Meek's textures ship with URA. A challenger this build has no art
+    # for would be a blank white plane (user-reported 2026-09-07): she runs as
+    # a mob with her own stats, skills and aptitudes.
+    if chara_id != _HAPPY_MEEK_CHARA and not master_data.has_portrait_art(chara_id):
+        return _apply_field_rules(_mob_shape_from_npc(row, 0), row, rules, rng, trim_skills=False)
+    return _apply_field_rules({
         "viewer_id": 0, "trainer_name": "", "owner_viewer_id": 0,
         "trained_chara_id": int(npc_id),
-        "single_mode_chara_id": chara_id,
+        "single_mode_chara_id": int(npc_id),
         "nickname_id": 0, "card_id": 0, "mob_id": 0,
         "chara_id": chara_id,
         "race_dress_id": row.get("race_dress_id") or 1,
-        "rarity": 5, "talent_level": 5, "skill_array": _npc_skills(row),
-        "speed": row.get("speed") or 100, "stamina": row.get("stamina") or 100,
-        "power": row.get("pow") or 100, "guts": row.get("guts") or 100,
-        "wiz": row.get("wiz") or 100,
-        "running_style": _npc_running_style(row),
+        "rarity": 3, "talent_level": 1, "skill_array": _npc_skills(row),
+        "running_style": _npc_running_style(row, rng),
         "proper_distance_short": row.get("proper_distance_short", 7),
         "proper_distance_mile": row.get("proper_distance_mile", 7),
         "proper_distance_middle": row.get("proper_distance_middle", 7),
@@ -5163,9 +5468,8 @@ def _scenario_finals_rival(npc_id: int) -> dict | None:
         "proper_running_style_oikomi": row.get("proper_running_style_oikomi", 2),
         "proper_ground_turf": row.get("proper_ground_turf", 7),
         "proper_ground_dirt": row.get("proper_ground_dirt", 7),
-        "motivation": 5,
         "fans": 0, "wins": 0, "win_saddle_id_array": [],
-    }
+    }, row, rules, rng, trim_skills=False)
 
 
 def _scenario_finals_rivals(chara_info, finals_round) -> list[dict]:
@@ -5174,26 +5478,28 @@ def _scenario_finals_rivals(chara_info, finals_round) -> list[dict]:
     if finals_round != 3:
         return []
     ids = scenarios.for_chara(chara_info).finals_rival_npc_ids or ()
-    return [o for o in (_scenario_finals_rival(i) for i in ids) if o]
+    return [o for o in (_scenario_finals_rival(i, chara_info) for i in ids) if o]
 
 
 # CAREER RACE FIELDS, as the real server builds them -----------------------
-# Measured from 30,114 real JP career race_start replies (Onsen + Ramen) by
-# tools/gen_career_field_rules.py, which writes app/data/career_field_rules.json
-# and documents every rule. In short:
-#   * every runner (mob, named filler, scripted rival) is its own npc row x a
-#     per-race per-stat factor (base + U[0, 0.05)); it does NOT track the
-#     trainee. Debut: 0.45/0.45/0.40/0.35/0.35, late Senior 2.15 flat.
+# career_field_rules.json. "rates" is exact: 49,041 real Global opponents in all
+# five careers (tools/gen_career_field_rules.py). The rest was measured from
+# 30,114 real JP races (Onsen + Ramen). In short:
+#   * every runner (mob, named filler, scripted rival) is its own npc row x the
+#     rate of the program's grade_rate_id, + 0..0.05 per stat, rounded up;
+#     then x0.7, rounded up again, in the Classic year when the race is also a
+#     Senior one. It does NOT track the trainee. Debut: 0.45/0.45/0.40/0.35/0.35, URA final 2.15 flat.
 #   * named runners per race: debut 0, OP 1, G3 3, G2 5, G1 7 (scripted
 #     rivals count toward it); the rest are mob rows.
-#   * mobs and named fillers lose K or K+1 skills (coin flip) early in the
-#     career -- a debut mob runs with 0, rarely 1. Scripted rivals keep all.
+#   * runners lose a few skills before the Senior year, how many is the rate's
+#     too -- a debut mob runs with 0, rarely 1. Scripted rivals lose them as
+#     well on Global (523 of 523), but kept all of them in the JP captures.
 # Replaces the old player-relative rescale (0.45-0.75x of the trainee's total
 # from ANY npc row), which fielded late-career rows -- Speed Star, Gear Change
 # -- in debut races (user-reported 2026-10-09).
 _FIELD_RULES_PATH = Path(__file__).resolve().parent.parent / "data" / "career_field_rules.json"
-_NAMED_BY_GRADE = {100: 7, 200: 5, 300: 3, 400: 1}   # captured modes per grade
-_FACTOR_ROLL = 0.05
+_NAMED_BY_GRADE = {100: 7, 200: 5, 300: 3, 400: 1, 700: 1}   # captured modes per grade
+_FACTOR_ROLL = 500          # 0.05 in 1/10000
 
 
 @functools.lru_cache(maxsize=1)
@@ -5211,6 +5517,7 @@ def _field_rule_tables() -> dict:
     out["mob_groups"] = {int(k): {int(g): w for g, w in v.items()}
                          for k, v in (raw.get("mob_groups") or {}).items()}
     out["field_drop"] = {int(k): v for k, v in (raw.get("field_drop") or {}).items()}
+    out["rates"] = {int(k): v for k, v in (raw.get("rates") or {}).items()}
     return out
 
 
@@ -5221,7 +5528,7 @@ def _program_race(program_id) -> dict:
     if not program_id:
         return {}
     row = master_data.query_one(
-        "SELECT r.grade, r.entry_num, p.entry_decrease, ri.npc_group_id, "
+        "SELECT r.grade, r.entry_num, p.entry_decrease, p.grade_rate_id, p.race_permission, ri.npc_group_id, "
         "cs.ground, cs.distance FROM single_mode_program p "
         "JOIN race_instance ri ON ri.id = p.race_instance_id "
         "JOIN race r ON r.id = ri.race_id "
@@ -5242,15 +5549,29 @@ def _nearest(table: dict, program_id, turn: int):
     return table[min(pool, key=lambda k: (abs(k[1] - turn), k))]
 
 
+def _field_classic_run(program: dict, turn: int) -> bool:
+    """A Classic-year run of a race open to Classic AND Senior: everyone x0.7."""
+    return turn <= 48 and program.get("race_permission") == 3
+
+
 def _field_rules(program_id, turn: int) -> dict:
+    """factor (per stat, before the roll and the x0.7), named runners, and the
+    equally likely numbers of lost skills. A rate with no recording (mainly 400,
+    the Senior OP races) falls back to the nearest race of the JP table."""
     t = _field_rule_tables()
     pid = int(program_id or 0)
+    race = _program_race(pid)
     named = t["named"].get((pid, turn))
     if named is None:
-        named = _NAMED_BY_GRADE.get(_program_race(pid).get("grade"), 0)
+        named = _NAMED_BY_GRADE.get(race.get("grade"), 0)
+    rate = t["rates"].get(race.get("grade_rate_id"))
+    if rate:
+        lo, hi = rate["drop"]
+        return {"factor": rate["factor"], "classic_run": _field_classic_run(race, turn),
+                "named": named, "skill_drop": list(range(lo, hi + 1))}
+    lo, p = _nearest(t["skill_drop"], pid, turn) or [0, 0.0]
     return {"factor": _nearest(t["factor"], pid, turn) or [1.0] * 5,
-            "named": named,
-            "skill_drop": _nearest(t["skill_drop"], pid, turn) or [0, 0.0]}
+            "named": named, "skill_drop": [lo, lo + 1] if p else [lo]}
 
 
 def _field_size(program_id, entry_num: int, rng: random.Random) -> int:
@@ -5265,18 +5586,24 @@ def _field_size(program_id, entry_num: int, rng: random.Random) -> int:
 
 def _apply_field_rules(opp: dict, row: dict, rules: dict, rng: random.Random,
                        trim_skills: bool) -> dict:
-    """Stats = row x (base + roll) per stat, skills trimmed per the race's
-    rule (scripted rivals keep theirs), motivation uniform over the row's own
-    range -- all as served by the real server."""
+    """Stats = row x (base + roll) per stat, rounded up, skills trimmed per the
+    race's rule, motivation uniform over the row's own range -- all as served by
+    the real server."""
     for key, col, base in zip(("speed", "stamina", "power", "guts", "wiz"),
                               ("speed", "stamina", "pow", "guts", "wiz"), rules["factor"]):
-        opp[key] = max(1, round(row[col] * (base + rng.uniform(0, _FACTOR_ROLL))))
+        # whole 1/10000 steps: a roll of exactly 0 turns up about 1 time in 500
+        opp[key] = max(1, math.ceil(row[col] * (round(base * 10000) + rng.randint(0, _FACTOR_ROLL)) / 10000))
+        if rules.get("classic_run"):
+            opp[key] = math.ceil(opp[key] * 7 / 10)
     if trim_skills:
-        k, p = rules["skill_drop"]
-        drop = k + (1 if rng.random() < p else 0)
+        drop = rng.choice(rules["skill_drop"])
         skills = list(opp.get("skill_array") or [])
         keep = max(0, len(skills) - drop)
         opp["skill_array"] = [skills[i] for i in sorted(rng.sample(range(len(skills)), keep))]
+    if region.CURRENT_REGION.get() == "global":
+        # any of her best styles, evenly (real: 58,064 of 58,064 runners, 8,173 of them with a tie)
+        apts = [row.get(f"proper_running_style_{x}") or 1 for x in ("nige", "senko", "sashi", "oikomi")]
+        opp["running_style"] = rng.choice([i for i, a in enumerate(apts, 1) if a == max(apts)])
     lo = row.get("motivation_min") or 1
     opp["motivation"] = rng.randint(lo, max(lo, row.get("motivation_max") or lo))
     return opp
@@ -5303,15 +5630,20 @@ def _distance_col(distance: int) -> str:
 
 
 @master_data.context_cache()
-def _field_candidates(has_race: bool, ground, distance: int) -> tuple:
+def _field_candidates(has_race: bool, ground, distance: int, finals: bool = False) -> tuple:
     """(named filler rows, mob rows by npc group) that may run on this surface and distance,
     before the race's own exclusions. Shared between races: callers never change the rows."""
+    # The finals field each chara's finals row, <chara>900, down to B on the
+    # distance (real Global: 1,799 of 1,799 named runners in careers 1-3) and, on dirt, down to C on the
+    # surface (24 of 24 real dirt finals have their 7; with A alone only 11 umas could run).
+    named_id, floor = (lambda c: c * 1000 + 900, 6) if finals else (lambda c: c * 10, 7)
+    surface = 5 if finals and ground == 2 else 7
     rows = [dict(r) for r in master_data.query(
         "SELECT * FROM single_mode_npc WHERE mob_id <= ?", (race_mobs.MAX_RACE_MOB_ID,))]
     race, dist = {"ground": ground}, _distance_col(distance)
     named = [r for r in rows
              if not r["mob_id"] and r["npc_group_id"] == 0 and r["chara_id"] > 1
-             and r["id"] == r["chara_id"] * 10 and _surface_ok(r, race, 7) and (r[dist] or 0) >= 7]
+             and r["id"] == named_id(r["chara_id"]) and _surface_ok(r, race, surface) and (r[dist] or 0) >= floor]
     groups = {}
     for r in rows:
         if (r["mob_id"] or 0) > 0 and 0 < r["npc_group_id"] < 50 and (
@@ -5330,7 +5662,9 @@ def _mob_opponents(chara_info: dict, count: int, exclude_charas=(), program_id=N
     turn = int(chara_info.get("turn") or 0)
     rules = _field_rules(program_id, turn)
     race = _program_race(program_id)
-    named_rows, by_group, found = _field_candidates(bool(race), race.get("ground"), race.get("distance") or 2000)
+    finals = region.CURRENT_REGION.get() == "global" and _finals_round_for_program(program_id) is not None
+    named_rows, by_group, found = _field_candidates(bool(race), race.get("ground"), race.get("distance") or 2000,
+                                                    finals=finals)
     if not found:
         return []
     # THE TRAINEE HERSELF IS NEVER IN HER OWN FIELD (2026-09-06: a Wedding
@@ -5339,8 +5673,9 @@ def _mob_opponents(chara_info: dict, count: int, exclude_charas=(), program_id=N
     rng = _field_rng(chara_info, program_id, "field")
     used, opponents = set(), []
 
-    # NAMED FILLERS: each chara's base row (id = chara_id * 10), A on the
-    # race's surface and distance -- every captured filler matched that.
+    # NAMED FILLERS: each chara's base row (id = chara_id * 10; her finals row
+    # in the finals), A on the race's surface and distance -- every captured
+    # filler matched that.
     # WHICH of those candidates the real server picks is not derivable from
     # the captures (some favourites run nearly every time); uniform here is
     # FITTED, not the real rule.
@@ -5516,7 +5851,8 @@ def _scripted_rivals(chara_info: dict, program_id, limit: int) -> list:
     """The real umas master.mdb says should run THIS trainee's THIS race, at
     stats scaled for the career turn. Empty when the race scripts none."""
     player_chara = (chara_info.get("card_id") or 0) // 100
-    if not player_chara or not program_id or limit <= 0:
+    if not player_chara or not program_id or limit <= 0 \
+            or not scenarios.for_chara(chara_info).has_scripted_rivals:
         return []
     rows = master_data.query(
         "SELECT r.rival_chara_id, r.frame_order, r.condition_type, r.rival_flag_id, "
@@ -5560,7 +5896,7 @@ def _scripted_rivals(chara_info: dict, program_id, limit: int) -> list:
         if uma is None:
             continue          # no assets -- leave the slot to a mob
         out.append(_apply_field_rules(_mob_opponent_from_npc(npc, uma, i), npc, rules, rng,
-                                      trim_skills=False))
+                                      trim_skills=region.CURRENT_REGION.get() == "global"))
     return out
 
 
@@ -5629,12 +5965,17 @@ def _dedupe_field_faces(horses) -> int:
     return fixed
 
 
+# What _simulate_career_race says about the running of the race; every place
+# that simulates or re-simulates one copies these onto its race ctx.
+_RACE_RUN_FACTS = ("player_rushed_count", "player_skills_used", "player_overtakes",
+                   "player_win_margin", "player_result_row")
+
+
 def _simulate_career_race(chara_info: dict, viewer_id, race_instance_id: int,
                           running_style: int | None = None,
                           with_happy_meek: bool = False,
-                          happy_meek_level: int = _HAPPY_MEEK_MAX_LEVEL,
                           finals_rivals: list | None = None,
-                          program_id=None) -> dict | None:
+                          program_id=None, again: dict | None = None) -> dict | None:
     """Run the REAL race physics simulator (race_simulator.py, already used for
     practice_race/race_start) for a career race, instead of replaying one
     static captured fixture (Grass Wonder's debut) for every race regardless of
@@ -5667,6 +6008,12 @@ def _simulate_career_race(chara_info: dict, viewer_id, race_instance_id: int,
         field_size = max(0, _field_size(program_id, entry_num,
                                         _field_rng(chara_info, program_id, "size")) - 1)
         rivals = _scripted_rivals(chara_info, program_id, field_size)
+        # HAPPY MEEK holds one of the final's named seats. Her index is tracked
+        # so race_out can tell whether the player beat her (horses[0] is the player).
+        meek = _happy_meek_opponent(chara_info, program_id) if with_happy_meek else None
+        meek_index = 1 if meek else None
+        if meek:
+            rivals = [meek] + rivals[:max(0, field_size - 1)]
         scripted_charas = {(o.get("card_id") or 0) // 100 for o in rivals if o.get("card_id")}
         own_field = scenarios.for_chara(chara_info).race_field_for(
             viewer_id, chara_info, program_id, max(0, field_size - len(rivals)))
@@ -5675,23 +6022,12 @@ def _simulate_career_race(chara_info: dict, viewer_id, race_instance_id: int,
             program_id=program_id, named_taken=len(rivals)))
         if not opponents:
             return None
-        # HAPPY MEEK runs in the URA Finals FINAL. She replaces one mob so the
-        # field size (and therefore the frame count the client renders) is
-        # unchanged; her index is tracked so race_out can tell whether the
-        # player actually beat her.
         _dedupe_field_faces([player] + opponents)
-        meek_index = None
-        if with_happy_meek:
-            meek = _happy_meek_opponent(happy_meek_level)
-            if meek:
-                opponents[0] = meek
-                meek_index = 1          # horses[0] is the player
-        # A SCENARIO'S OWN FINAL CHALLENGERS take the slots after Meek's, on
-        # the same terms: each replaces a mob rather than joining the field, so
-        # entry_num -- and the frame count the client renders from it -- is
-        # untouched. Never more of them than there are mobs to give up.
-        for offset, rival in enumerate(finals_rivals or ()):
-            slot = (1 if meek_index else 0) + offset
+        # A SCENARIO'S OWN FINAL CHALLENGERS take the slots after Meek's and the
+        # scripted rivals', so each replaces a named filler rather than joining
+        # the field and entry_num -- and the frame count the client renders from
+        # it -- is untouched. Never more of them than there are runners to give up.
+        for slot, rival in enumerate(finals_rivals or (), len(rivals)):
             if slot >= len(opponents):
                 break
             opponents[slot] = rival
@@ -5705,9 +6041,12 @@ def _simulate_career_race(chara_info: dict, viewer_id, race_instance_id: int,
             mine = int(cond["frame_order"]) - 1
             others = [g for g in range(stalls) if g != mine]
             forced_gates = [mine] + _field_rng(chara_info, program_id, "gate").sample(others, len(opponents))
+        if again:       # race_start_info of a race already drawn: its gates and seed stand
+            forced_gates = [h["frame_order"] - 1 for h in again["race_horse_data"]]
         result = race_simulator.simulate_race(
             player, opponents, race_instance_id, ground_condition=cond["ground_condition"],
             weather=cond["weather"], season=cond["season"], single_mode=True, gate_assignment=forced_gates,
+            seed=(again or {}).get("random_seed"),
             race_context={"subWeather": cond.get("sub_weather", 0), "viewer_id": viewer_id})
         if result is None:
             return None
@@ -5719,7 +6058,8 @@ def _simulate_career_race(chara_info: dict, viewer_id, race_instance_id: int,
             order = sorted(range(len(horses)), key=key)
             return {idx: rank + 1 for rank, idx in enumerate(order)}
 
-        popularity_by_index = _rank_by(lambda i: -horses[i]["speed"])
+        from ..simulation.race_exact_engine import favourite_key
+        popularity_by_index = _rank_by(lambda i: favourite_key(horses[i]))
         stamina_rank_by_index = _rank_by(lambda i: -horses[i]["stamina"])
         power_rank_by_index = _rank_by(lambda i: -horses[i].get("pow", horses[i].get("power", 0)))
 
@@ -5777,14 +6117,14 @@ def _simulate_career_race(chara_info: dict, viewer_id, race_instance_id: int,
         # WHO ELSE WAS IN THE FIELD, and where they finished. Secret events ask
         # ('beat Rival X in the Tenno Sho', 'both of you lost the Arima'), and
         # nothing else in the career record could answer it -- race_history knew
-        # only the player's own placement. Mobs have no card_id and are left out;
-        # only the scripted rivals a condition can name are recorded.
+        # only the player's own placement. Mobs (chara 1) are left out; a named
+        # runner without a card (Trackblazer's rival and Climax field) is not.
         rival_finish_orders = {}
         for i, h in enumerate(horses):
             if not i:
                 continue
-            chara = (h.get("card_id") or 0) // 100
-            if chara and i < len(sim_results):
+            chara = (h.get("card_id") or 0) // 100 or int(h.get("chara_id") or 0)
+            if chara > 1 and i < len(sim_results):
                 rival_finish_orders.setdefault(chara, sim_results[i]["finishOrder"] + 1)
         return {
             "race_horse_data": race_horse_data,
@@ -5794,10 +6134,24 @@ def _simulate_career_race(chara_info: dict, viewer_id, race_instance_id: int,
             # The player's time as the result screen shows it, in 1/10000 s
             # (a real capture: 911307 for a 1:31.1 race) -- the DISPLAY time
             # (race_simulator._display_times), not the raw simulated one.
-            "player_finish_time": int(round(
+            # Truncated, not rounded: 897 of 901 real rows (the rest is the
+            # blob's own float32 error).
+            "player_finish_time": int(
                 (sim_results[0].get("finishTimeDisplay")
-                 or sim_results[0].get("finishTimeRaw") or 0.0) * 10000)),
+                 or sim_results[0].get("finishTimeRaw") or 0.0) * 10000),
+            # Her race_result_array row of this race, shown in every later
+            # paddock. The blob lists the field in gate order.
+            "player_result_row": dict(
+                race_simulator.result_row(result["race_scenario"],
+                                          sum(g < gate_assignment[0] for g in gate_assignment),
+                                          race_instance_id),
+                motivation=chara_info.get("motivation"))
+            if region.CURRENT_REGION.get() == "global" else None,
             "player_popularity": popularity_by_index[0],
+            # the runner-up's gap on the result screen's clock, when she won
+            "player_win_margin": epithets.win_margin_lengths(next(
+                (r["finishDiffDisplay"] for r in sim_results if r["finishOrder"] == 1), 0.0))
+            if player_order == 1 else None,
             "rival_finish_orders": rival_finish_orders,
             "meek_finish_order": meek_order,
             # the whole point of her being here: did the player beat her?
@@ -5907,7 +6261,7 @@ def _resolve_and_enter_race(payload: dict) -> dict:
     if conflict is not None:
         return _stale_turn_refusal(viewer_id, "single_mode/race_entry", conflict, chara_info)
     player_style = _player_running_style(full_state, chara_info or {})
-    _patch_player_horse(rsi, chara_info, running_style=player_style)
+    _patch_player_horse(rsi, chara_info, running_style=player_style, viewer_id=viewer_id)
     # race_entry's own request often carries no current_turn -- fall back to the
     # live career's turn so race resolution + the stored ctx turn are correct
     # (a ctx stamped with turn None can never be staleness-checked).
@@ -5982,6 +6336,7 @@ def _resolve_and_enter_race(payload: dict) -> dict:
         rsi.update({k: v for k, v in _career_race_conditions(program_id, chara_info).items()
                     if k != "frame_order"})
 
+    _fill_race_record(rsi, chara_info or {}, race_history)
     preview = full_state.pop("_race_analyze_preview", None)
     sim = None
     if (isinstance(preview, dict) and preview.get("program_id") == program_id
@@ -5992,11 +6347,9 @@ def _resolve_and_enter_race(payload: dict) -> dict:
         sim = _simulate_career_race(chara_info, viewer_id, race_info["race_instance_id"],
                                     running_style=player_style,
                                     program_id=race_info.get("program_id"),
-                                    # Happy Meek runs in the FINAL round only,
-                                    # at the level your duels left her on
+                                    # Happy Meek runs in the FINAL round only
                                     with_happy_meek=_meek_in_finals(
                                         full_state, chara_info, finals_round),
-                                    happy_meek_level=_happy_meek_finals_level(full_state),
                                     finals_rivals=_scenario_finals_rivals(
                                         chara_info, finals_round))
         if sim:
@@ -6028,6 +6381,9 @@ def _resolve_and_enter_race(payload: dict) -> dict:
     # fixture's own stale home_info in place -- previously never overridden here.
     if isinstance(career_home, dict):
         data["home_info"] = copy.deepcopy(career_home)
+    # URA only (nobody else persists the key): in 799 of 799 real replies.
+    if isinstance(career, dict) and isinstance(career["data"].get("ura_data_set"), dict):
+        data["ura_data_set"] = copy.deepcopy(career["data"]["ura_data_set"])
 
     full_state[RACE_CTX_KEY] = {
         "program_id": program_id,
@@ -6059,9 +6415,7 @@ def _resolve_and_enter_race(payload: dict) -> dict:
         "rival_finish_orders": (sim or {}).get("rival_finish_orders"),
         # How the race was run (see _simulate_career_race). None when no
         # simulation ran, which every reader treats as "cannot tell".
-        "player_rushed_count": (sim or {}).get("player_rushed_count"),
-        "player_skills_used": (sim or {}).get("player_skills_used"),
-        "player_overtakes": (sim or {}).get("player_overtakes"),
+        **{k: (sim or {}).get(k) for k in _RACE_RUN_FACTS},
         # round-3 finals only: did the player finish ahead of Happy Meek?
         "beat_happy_meek": (sim or {}).get("beat_happy_meek", False),
         "finals_round": finals_round,  # 1/2/3 for URA finals rounds, else None (race_out events)
@@ -6073,10 +6427,10 @@ def _resolve_and_enter_race(payload: dict) -> dict:
         # on what she had when she entered, not what she has left.
         "vital_at_entry": (chara_info or {}).get("vital"),
     }
-    # Fresh race => fresh retry budget, and the client needs the counts on
-    # home_info to decide whether to offer the free/alarm-clock buttons at all.
+    # The client needs the retry counts on home_info to decide whether to offer
+    # the free/alarm-clock buttons at all.
     if isinstance(career_home, dict):
-        career_home.update(_continue_counts(full_state, full_state[RACE_CTX_KEY]))
+        career_home.update(_continue_counts(full_state))
         data["home_info"] = copy.deepcopy(career_home)
     # REBUILD the roster from live state. This path was the ONE response that
     # skipped _apply_versus, so it shipped the capture's own
@@ -6149,6 +6503,8 @@ def handle_ura_race_entry(payload: dict) -> dict:
     career_home = career["data"].get("home_info") if isinstance(career, dict) else None
     if isinstance(career_home, dict):
         data["home_info"] = copy.deepcopy(career_home)
+    if isinstance(career, dict) and isinstance(career["data"].get("ura_data_set"), dict):
+        data["ura_data_set"] = copy.deepcopy(career["data"]["ura_data_set"])
     data["unchecked_event_array"] = []
     _remember_display(full_state, response)
     state_store.save_state(viewer_id, full_state)
@@ -6165,10 +6521,8 @@ def handle_change_running_style(payload: dict) -> dict:
     (program_id) -> strategy picker -> change_running_style -> race_entry),
     RE-SIMULATE it with the new style so the pick actually shapes the result.
 
-    The real server answers this with a bare data-less result_code 2502 (all 4
-    captured calls; the client demonstrably carries on) -- we return our
-    standard success envelope, which the client also accepts from the previous
-    fallback behavior."""
+    The real reply is a success with no `data` field at all (182 of 182);
+    Japan's is not recorded and keeps the empty one."""
     viewer_id = payload["viewer_id"]
     style = payload.get("running_style")
     full_state = state_store.get_state(viewer_id) or {}
@@ -6189,7 +6543,6 @@ def handle_change_running_style(payload: dict) -> dict:
                 # keep Happy Meek in the field across a running-style re-sim
                 with_happy_meek=_meek_in_finals(full_state, ci,
                                                 ctx.get("finals_round")),
-                happy_meek_level=_happy_meek_finals_level(full_state),
                 # ...and this scenario's own challengers, for the same reason
                 finals_rivals=_scenario_finals_rivals(
                     ci, ctx.get("finals_round"))) if rid else None)
@@ -6203,11 +6556,12 @@ def handle_change_running_style(payload: dict) -> dict:
                 ctx["player_popularity"] = sim.get("player_popularity")
                 ctx["rival_finish_orders"] = sim.get("rival_finish_orders")
                 ctx["beat_happy_meek"] = sim.get("beat_happy_meek", False)
+                ctx.update({k: sim.get(k) for k in _RACE_RUN_FACTS})
             ctx["running_style"] = style
             full_state[RACE_CTX_KEY] = ctx
         state_store.save_state(viewer_id, full_state)
     return {"response_code": 1, "data_headers": {"result_code": 1, "notifications": {}},
-            "data": {}}
+            **({"data": {}} if region.CURRENT_REGION.get() == "jp" else {})}
 
 
 def _drain_pending(full_state: dict, resolved_event_id, player_chara: int) -> list:
@@ -6289,10 +6643,13 @@ def _drain_pending(full_state: dict, resolved_event_id, player_chara: int) -> li
     # which is most of them, since the producer poll only serves when the
     # display slot is still free -- collapsed to timing 1 and never seeded the
     # chain. CURRENT_ENDPOINT is what the request in flight arrived on.
-    wire, _ev = career_events.serve_next(full_state, CURRENT_ENDPOINT.get())
+    extra = list(full_state.get(single_mode_events.EXTRA_EVENTS_KEY, []))
+    ahead = next(iter(career_events.state(full_state)["queue"]), {})
+    closes = (extra and extra[0].get("play_timing") != 1 and _opens_next_turn(ahead)      # see _played_turn_first
+              and int((((full_state.get(STATE_KEY) or {}).get("data") or {}).get("chara_info") or {}).get("scenario_id") or 9) <= 5)
+    wire, _ev = (None, None) if closes else career_events.serve_next(full_state, CURRENT_ENDPOINT.get())
     if wire is not None:
         return [wire]
-    extra = list(full_state.get(single_mode_events.EXTRA_EVENTS_KEY, []))
     if extra:
         nxt = extra.pop(0)
         full_state[single_mode_events.EXTRA_EVENTS_KEY] = extra
@@ -6744,7 +7101,10 @@ def _handle_ura_check_event(payload: dict) -> dict:
             # Slow Metabolism / Night Owl / ...) can grant or cure a condition
             # too, after that first sync already ran.
             _sync_infirmary_lock(updated, career_home, turn)
+            closed = _open_one_facility(career_home) if cev_ctx.get("story_id") in _ONE_FACILITY_STORIES else None
             data["home_info"] = copy.deepcopy(career_home)
+            if closed:
+                data["home_info"]["disable_command_id_array"] = closed
         _apply_versus(data, full_state, turn)
         player_chara = (updated.get("card_id") or 0) // 100
         data["unchecked_event_array"] = _drain_pending(full_state, event_id, player_chara)
@@ -7011,7 +7371,13 @@ def handle_ura_check_event(payload: dict) -> dict:
     and returns each apply their own payouts."""
     viewer_id = payload.get("viewer_id")
     before = _failure_inputs(viewer_id)
+    branch = _served_branch(state_store.get_state(viewer_id) or {},
+                            payload.get("event_id"), payload.get("choice_number"))
     response = _handle_ura_check_event(payload)
+    if region.CURRENT_REGION.get() == "global" and response.get("data"):
+        # The branch just committed: in every real Global reply (8,152 of 8,152;
+        # 1 when the event had none). JP names it its own way (jp/server.py).
+        response["data"]["select_index"] = int(branch or 1)
     try:
         _refresh_failure_after_event(viewer_id, before, response)
     except Exception:
@@ -7052,6 +7418,9 @@ def _apply_versus(data, full_state, turn):
     the single gate for all of that -- every caller routes through here."""
     if not scenarios.for_chara((data or {}).get("chara_info")).has_versus_npc:
         return None
+    # The run's turn, which the served home_info was built for. The check_event
+    # that ends a turn still names the played one, and stood her in two places.
+    turn = ((data or {}).get("chara_info") or {}).get("turn") or turn
     return single_mode_events.apply_versus_state(
         data, turn,
         full_state.get(single_mode_events.UNLOCKED_NPCS_KEY, []),
@@ -7074,33 +7443,22 @@ def _happy_meek_facility(turn, full_state, chara_info=None):
         seed=career_seed(chara_info))
 
 
-def _duel_choice_to_stat(choice_number, options):
-    """Map a duel commit's choice_number to the chosen stat (1-5). The client
-    returns the picked option's select_index, which duel_event_entry sets equal
-    to the stat -- so a valid 1-5 IS the stat. Fall back to treating it as a
-    1-based ordinal into the offered options, else the first option."""
-    opts = options or []
-    if choice_number in (1, 2, 3, 4, 5):
-        return choice_number
-    if opts and isinstance(choice_number, int) and 1 <= choice_number <= len(opts):
-        return opts[choice_number - 1]
-    return opts[0] if opts else 1
-
-
 @career_events.resolver("duel")
 def _resolve_duel(full_state, chara_info, event, choice_number, current_turn=None, **kw):
-    """Apply the chosen stat's win/lose reward and bump versus_level on a
-    win -- moved verbatim from the old DUEL COMMIT branch. stat_options/
-    versus_level ride on the Event's own payload instead of DUEL_CTX_KEY."""
-    ctx = event.payload or {}
-    vlevel = ctx.get("versus_level", full_state.get(single_mode_events.VERSUS_LEVEL_KEY, 1))
-    stat_index = _duel_choice_to_stat(choice_number, ctx.get("stat_options"))
-    duel_result = single_mode_events.resolve_duel(chara_info, stat_index, vlevel)
+    """Pay the chosen option's outcome, rolled when the duel was served
+    (duel_event_entry), and bump versus_level on a win. choice_number is the
+    picked gain_select_id_index: 1-5 a stat, 6 energy."""
+    vlevel = (event.payload or {}).get("versus_level", full_state.get(single_mode_events.VERSUS_LEVEL_KEY, 1))
+    arr = event.raw["event_contents_info"]["choice_array"]
+    pick = next((c for c in arr if c["gain_select_id_index"] == choice_number), arr[0])
+    won = pick["select_index"] == 1
+    single_mode_events.resolve_duel(chara_info, pick["gain_select_id_index"], vlevel, won)
+    full_state.pop(single_mode_events.DUEL_CTX_KEY, None)
     # Her level rises only on a WIN -- "Winning the duel against Happy Meek
     # will provide a reward and raise Happy Meek's level, increasing the
     # difficulty of subsequent duels" (user-supplied). It used to increment
     # on every duel, so losing still made the next one harder.
-    if duel_result.get("won"):
+    if won:
         full_state[single_mode_events.VERSUS_LEVEL_KEY] = vlevel + 1
     full_state[single_mode_events.DUEL_LAST_TURN_KEY] = current_turn if current_turn is not None else chara_info.get("turn")
     return {}
@@ -7140,19 +7498,17 @@ def handle_get_choice_reward(payload: dict) -> dict:
                 "data": {"choice_reward_array": own}}
 
     if event_id == single_mode_events.DUEL_EVENT_ID:
-        vlevel = full_state.get(single_mode_events.VERSUS_LEVEL_KEY, 1)
-        ctx = full_state.get(single_mode_events.DUEL_CTX_KEY) or {}
-        options = ctx.get("stat_options") or single_mode_events.duel_stat_options(vlevel)
         return {"response_code": 1, "data_headers": {"result_code": 1, "notifications": {}},
-                "data": {"choice_reward_array": single_mode_events.duel_preview(options)}}
+                "data": {"choice_reward_array": single_mode_events.duel_preview(
+                    full_state.get(single_mode_events.DUEL_CTX_KEY) or {})}}
 
-    # TRAINING FAILURE preview (7014 Normal / 7015 Worst): like the duel, this is
+    # TRAINING FAILURE preview (see roll_fail_event): like the duel, this is
     # only the PREVIEW that fills the Top/Bottom buttons -- it applies NOTHING.
     # The commit is check_event(event_id, choice_number) (see handle_ura_check_event).
     ctx = full_state.get(single_mode_events.FAIL_CTX_KEY) or {}
-    if event_id in (single_mode_events.NORMAL_FAIL_EVENT, single_mode_events.WORST_FAIL_EVENT):
+    if event_id in single_mode_events._FAIL_STORY_SUFFIX:
         preview = single_mode_events.failure_preview(
-            ctx.get("worst", event_id == single_mode_events.WORST_FAIL_EVENT),
+            ctx.get("worst", event_id in single_mode_events.WORST_FAIL_EVENTS),
             ctx.get("stat") or "speed", career_ci)
         return {"response_code": 1, "data_headers": {"result_code": 1, "notifications": {}},
                 "data": {"choice_reward_array": preview}}
@@ -7168,7 +7524,7 @@ def handle_get_choice_reward(payload: dict) -> dict:
             return {"response_code": 1, "data_headers": {"result_code": 1, "notifications": {}},
                     "data": {"choice_reward_array": event_engine.choice_reward_array(
                         ev, ci, dcid, partner, chances,
-                        source_card_id=_event_source_card(ctx))}}
+                        source_card_id=_event_source_card(ctx), full_state=full_state)}}
 
     # ORDINARY STORY EVENT preview. No queued ctx names this event -- it was
     # served as a plain story entry (the cutscene path, which carries its
@@ -7197,7 +7553,7 @@ def handle_get_choice_reward(payload: dict) -> dict:
                     "data": {"choice_reward_array": event_engine.choice_reward_array(
                         ev, ci, (card_id // 100) or None)}}
 
-    data = single_mode_events.choice_reward(event_id, payload.get("choice_number", 0))
+    data = single_mode_events.choice_reward(event_id, payload.get("choice_number", 0), career_ci)
     return {"response_code": 1, "data_headers": {"result_code": 1, "notifications": {}}, "data": data}
 
 
@@ -7269,6 +7625,28 @@ def _skill_purchase_cost(skill_id, tips_by_key: dict, conditions=()) -> int:
     elif _STUDIOUS_CONDITION in (conditions or ()):
         pct += _STUDIOUS_SP_DISCOUNT
     return base * (100 - pct) // 100
+
+
+def _drop_lower_tiers(skills: list) -> None:
+    """A better tier replaces the lower one of its skill group: no real trainee
+    (0 of 3,898 replies) holds both. On Global it also takes the lower one's
+    place in the list (3,833 of 3,848 real purchases)."""
+    if not skills:
+        return
+    tiers = {r["id"]: (r["group_id"], r["group_rate"]) for r in master_data.query(
+        "SELECT id, group_id, group_rate FROM skill_data WHERE group_rate > 0 AND id IN (%s)"
+        % ",".join(str(int(s["skill_id"])) for s in skills))}
+    best: dict = {}
+    for group, rate in tiers.values():
+        best[group] = max(rate, best.get(group, 0))
+    group_of = lambda s: tiers.get(s["skill_id"], (-s["skill_id"],))[0]
+    first: dict = {}
+    for i, s in enumerate(skills):
+        first.setdefault(group_of(s), i)
+    skills[:] = [s for s in skills if s["skill_id"] not in tiers
+                 or tiers[s["skill_id"]][1] == best[tiers[s["skill_id"]][0]]]
+    if region.CURRENT_REGION.get() == "global":
+        skills.sort(key=lambda s: first[group_of(s)])
 
 
 def handle_gain_skills(payload: dict) -> dict:
@@ -7344,6 +7722,8 @@ def handle_gain_skills(payload: dict) -> dict:
             new = {"skill_id": e["skill_id"], "level": e["level"]}
             skills.append(new)
             by_id[e["skill_id"]] = new
+    if entries:
+        _drop_lower_tiers(skills)
 
     chara_info["skill_point"] = max(0, chara_info.get("skill_point", 0) - total_cost)
     state_store.save_state(viewer_id, full_state)
@@ -7356,7 +7736,10 @@ def handle_gain_skills(payload: dict) -> dict:
     response = _load_ura_race_seed("train_check_event")
     data = response["data"]
     updated = copy.deepcopy(chara_info)
-    updated["playing_state"] = 1
+    # A career that is over stays over; a team race (7), concert (10) or
+    # Grand Masters race (12) that waits still waits. Else the training screen.
+    updated["playing_state"] = 5 if updated.get("state") in (2, 3) else (
+        updated["playing_state"] if updated.get("playing_state") in (7, 10, 12) else 1)
     data["chara_info"] = updated
     career_home = career["data"].get("home_info")
     if isinstance(career_home, dict):
@@ -7420,7 +7803,7 @@ def handle_ura_race_start(payload: dict) -> dict:
             log.warning("race_start: using captured animation fallback for viewer %s, program %s",
                         viewer_id, race_ctx.get("program_id"))
     else:
-        _patch_player_horse(data.get("race_start_info", {}), _career_chara_info(viewer_id))
+        _patch_player_horse(data.get("race_start_info", {}), _career_chara_info(viewer_id), viewer_id=viewer_id)
     return response
 
 
@@ -7480,8 +7863,23 @@ def _career_win_streak(race_history, result_rank: int) -> int:
     return max(1, min(5, streak))
 
 
+def _race_reward_campaigns(scenario_id, now: int, effects: str = "(1)") -> tuple:
+    """(campaign ids, multiplier) of the running career reward campaigns:
+    campaign_data target 1 effect 1, for this scenario or all (target_id 0),
+    and while its open_flag_id's own campaign runs (253 needs 251). Agrees
+    with all 9,397 real race_reward_info blocks."""
+    rows = master_data.query(
+        "SELECT campaign_id, effect_value_1 FROM campaign_data c WHERE target_type=1 "
+        f"AND effect_type_1 IN {effects} AND target_id IN (0, ?) AND ? BETWEEN start_time AND end_time "
+        "AND (open_flag_id=0 OR EXISTS (SELECT 1 FROM campaign_data f WHERE "
+        "f.campaign_id=c.open_flag_id AND ? BETWEEN f.start_time AND f.end_time)) "
+        "ORDER BY campaign_id", (int(scenario_id or 0), now, now))
+    return ([r["campaign_id"] for r in rows],
+            max([r["effect_value_1"] / 100 for r in rows], default=1))
+
+
 def _build_race_reward_info(program_id, result_rank: int, gained_fans: int,
-                            race_history=None, rng=None) -> dict:
+                            race_history=None, rng=None, scenario_id=None) -> dict:
     """The post-race item reward card, computed from the race that was ACTUALLY
     run instead of replayed from the captured fixture.
 
@@ -7494,9 +7892,9 @@ def _build_race_reward_info(program_id, result_rank: int, gained_fans: int,
     _career_win_streak. Row order within the response is master row id order,
     which is what real captures show (trophy, points, cup).
 
-    `campaign_id_array` / `race_reward_plus_bonus` / `race_reward_bonus_win`
-    stay empty: they are live-ops campaign multipliers (real captures show
-    e.g. [223] only while a campaign was running) and this server runs none.
+    A running campaign multiplies every item of both lists and is named in
+    `campaign_id_array` (x2 while 273 runs; Global callers pass scenario_id).
+    `race_reward_plus_bonus` / `race_reward_bonus_win` are always empty.
 
     Falls back to an empty reward list rather than the fixture's if the program
     or its reward set can't be resolved."""
@@ -7511,6 +7909,9 @@ def _build_race_reward_info(program_id, result_rank: int, gained_fans: int,
         "gained_fans": int(gained_fans),
         "campaign_id_array": [],
     }
+    rate = 1
+    if scenario_id and region.CURRENT_REGION.get() == "global":
+        info["campaign_id_array"], rate = _race_reward_campaigns(scenario_id, patch._servertime())
     if not program_id:
         return info
     program = master_data.query_one(
@@ -7529,7 +7930,7 @@ def _build_race_reward_info(program_id, result_rank: int, gained_fans: int,
         if rng.randrange(1000000) >= (row["odds"] or 0):
             continue
         item = {"item_type": row["item_category"], "item_id": row["item_id"],
-                "item_num": row["item_num"]}
+                "item_num": int(row["item_num"] * rate)}
         key = "race_reward" if row["reward_type"] == 1 else "race_reward_bonus"
         info[key].append(item)
     return info
@@ -7896,7 +8297,7 @@ def _apply_race_reward(chara_info: dict, reward: dict) -> list:
             not_up.append(event_engine._STAT_KEY_IDX[s])
         chara_info[s] = min(chara_info.get(s, 0) + gain, chara_info.get(cap_key, 9999))
     chara_info["skill_point"] = chara_info.get("skill_point", 0) + reward.get("sp", 0)
-    # Optional skill hint (only the beat-Happy-Meek finals reward carries one).
+    # Optional skill hint (a finals win's).
     hint = reward.get("skill_hint")
     if hint:
         event_engine._apply_skill_hint(chara_info, hint, 1)
@@ -7991,13 +8392,51 @@ def _append_race_history(career_data: dict, race_ctx: dict, chara_info: dict, re
         "rushed_count": race_ctx.get("player_rushed_count"),
         "skills_used": race_ctx.get("player_skills_used"),
         "overtakes": race_ctx.get("player_overtakes"),
+        "win_margin_lengths": race_ctx.get("player_win_margin"),
+        "mood": horses[0].get("motivation") if horses else None,
+        # trainings done so far ("Win a Make Debut without training", epithet 19)
+        "trainings": sum(v for k, v in (career_data.get(TRAINING_TALLY_KEY) or {}).items()
+                         if k != "failures"),
         # The trainee's fan total AFTER this race. Recorded because the only
         # per-YEAR fan question anything asks ("obtain at least 100,000 fans in
         # classic year", epithet 223) cannot be answered from the final total --
         # fans only ever climb, so the high-water mark inside a year is the last
         # race of that year, and nothing else on the career is dated.
         "fans_after": int((chara_info or {}).get("fans") or 0),
+        # What _fill_race_record needs beyond the above. race_num counts the
+        # runs: a continue leaves a gap (15,347 of 15,348 real rows), and so does
+        # Grand Masters' goddess race of turn 24, which has no row (289 of 289).
+        "result_time": race_ctx.get("player_finish_time"),
+        "result_row": race_ctx.get("player_result_row"),
+        "race_num": ((history[-1].get("race_num") or len(history)) if history else 0)
+                    + 1 + int(race_ctx.get("continue_used") or 0)
+                    + (chara_info.get("scenario_id") == 5 and bool(history)
+                       and (history[-1].get("turn") or 0) <= 24 < (race_ctx.get("turn") or 0)),
     })
+
+
+def _fill_race_record(rsi: dict, chara_info: dict, history: list) -> None:
+    """The trainee's record in the paddock: one race_result_array row for every
+    race_history entry (3,860 of 3,860 real fields), her wins and her saddles.
+    Global only; the other horses send none."""
+    horses = (rsi or {}).get("race_horse_data") or []
+    if region.CURRENT_REGION.get() != "global" or not horses:
+        return
+    me = horses[0]
+    history = [e for e in history or () if isinstance(e, dict)]
+    me["single_mode_win_count"] = sum(e.get("result_rank") == 1 for e in history)
+    me["win_saddle_id_array"] = trained_chara._win_saddles_from_results(history)
+    me["race_result_array"] = [{
+        "viewer_id": me.get("viewer_id"),
+        "single_mode_chara_id": chara_info.get("single_mode_chara_id"),
+        **{k: e[k] for k in ("race_num", "turn", "program_id", "frame_order", "weather",
+                             "ground_condition", "running_style", "popularity",
+                             "result_rank", "result_time")},
+        **e["result_row"],
+        # Grand Masters' WBC / SWBC say which one they were instead (301 of 301).
+        **({"race_type": e["race_type"]} if e.get("race_type") else {"auto_continue_num": 0}),
+        "state": 1,
+    } for e in history if e.get("result_row")]
 
 
 # The race_history fields that go ON THE WIRE, and the whole list of them:
@@ -8006,8 +8445,8 @@ def _append_race_history(career_data: dict, race_ctx: dict, chara_info: dict, re
 # the three captures/bot/20260905_*_icarus sessions -- no record carries a
 # ninth key.
 #
-# _append_race_history writes SIX more (popularity, rival_ranks, rushed_count,
-# skills_used, overtakes, fans_after). Those are facts the epithet evaluator
+# _append_race_history writes more (popularity, rival_ranks, rushed_count,
+# skills_used, ... fans_after). Those are facts the epithet evaluator
 # and the secret-event conditions read back later; they are career bookkeeping,
 # not wire fields, and they were going out to the client because race_history
 # is served straight from the persisted career. Same rule the note on
@@ -8064,9 +8503,8 @@ def _career_chara_grade(fans: int, runs: int, wins: int) -> int:
     ALL met (grade 1 = never raced, 2 = raced but maiden not won, 3 = maiden
     won, 4+ = win + rising fan thresholds). Validated against the real-server
     capture: pre-debut (0 runs, 1 fan) -> 1; debut won (1 win, 1384 fans) ->
-    3; second win at 15216 fans -> 4. NOT the same as trained_chara's
-    _chara_grade_for, which prices FINISHED careers by fans alone and calls
-    anything under 5000 fans a 3 -- wrong for an unraced in-career trainee."""
+    3; second win at 15216 fans -> 4. trained_chara._chara_grade_for is the
+    same rule for a finished one."""
     grade = 1
     for r in master_data.query(
             "SELECT id, win_num, run_num, need_fan_count FROM single_mode_chara_grade ORDER BY id"):
@@ -8120,6 +8558,12 @@ def handle_ura_race_end(payload: dict) -> dict:
                                          result_rank, full_state=full_state,
                                          race_scenario=race_ctx.get("race_scenario"))
         already_committed = race_ctx.get("end_committed", False)
+        if not already_committed and not won:
+            # what handle_continue puts back
+            keys = (career_events.STATE_KEY, *scenarios.for_chara(chara_info).state_keys)
+            race_ctx["before_end"] = copy.deepcopy({
+                "career": {k: career["data"].get(k) or [] for k in ("chara_info", "race_history")},
+                "state": {k: full_state[k] for k in keys if k in full_state}})
         if not already_committed:
             chara_info["fans"] = chara_info.get("fans", 0) + gained_fans
             _append_race_history(career["data"], race_ctx, chara_info, result_rank)
@@ -8156,19 +8600,12 @@ def handle_ura_race_end(payload: dict) -> dict:
             chara_info.get("fans", 0), len(history),
             sum(1 for h in history if h.get("result_rank") == 1))
         chara_info["playing_state"] = 4  # race-result state
-        fr = race_ctx.get("finals_round")
-        if fr == 3 or (fr and not won
-                       and scenarios.for_chara(chara_info).has_ending_chain):
-            # Real captures: the race_end of the career's LAST race already
-            # carries chara_info.state=3 = career COMPLETED -- the turn-78 win,
-            # a lost URA round (api-20260930-012731: semifinal 6th, state 3),
-            # and Trackblazer's third Climax leg whatever its placing.
+        state = _race_end_state(chara_info, race_ctx, result_rank, history)
+        if state == 3:
             chara_info["state"] = 3
-        data["chara_info"] = chara_info
         career["data"]["chara_info"] = chara_info
-        if _race_failed_goal(chara_info, race_ctx, result_rank, history):
-            # Shown here, settled by race_out like the rest of the failure.
-            data["chara_info"] = {**chara_info, "state": 2}
+        # A failure (2) is shown here, settled by race_out like the rest of it.
+        data["chara_info"] = {**chara_info, "state": state}
         # race_history is what the client's goal banner counts from
         # (SingleModeUtils.GetNextTargetRaceGradeWinNum reads it), and the real
         # race_end carries the updated list. This endpoint skips the generic
@@ -8185,6 +8622,7 @@ def handle_ura_race_end(payload: dict) -> dict:
             race_ctx["gained_fans_committed"] = gained_fans
         race_ctx["end_committed"] = True
         full_state[RACE_CTX_KEY] = race_ctx
+        full_state[LAST_RACE_KEY] = race_ctx.get("race_start_info")
         state_store.save_state(viewer_id, full_state)
 
     # The item reward card is COMPUTED from the race actually run (see
@@ -8198,7 +8636,8 @@ def handle_ura_race_end(payload: dict) -> dict:
     if not isinstance(reward_info, dict):
         reward_info = _build_race_reward_info(
             race_ctx.get("program_id"), result_rank, gained_fans,
-            (career["data"].get("race_history") if career else None))
+            (career["data"].get("race_history") if career else None),
+            scenario_id=(chara_info or {}).get("scenario_id"))
         race_ctx["reward_info"] = reward_info
         if career:
             full_state[RACE_CTX_KEY] = race_ctx
@@ -8209,9 +8648,17 @@ def handle_ura_race_end(payload: dict) -> dict:
     # result_time is the race's own clock; the fixture's belongs to the fixture.
     reward_info["result_time"] = int(race_ctx.get("player_finish_time") or 0)
     data["race_reward_info"] = reward_info
-    # Real captures always show this empty in career mode (it is the live-ops
-    # "additional race reward" campaign list), never the fixture's content.
+    # The day's "additional race reward" campaign (campaign_data effect 9), once
+    # its race paid: [{campaign_id, program_id, reward_date, reward_count}] on
+    # every later race_end of that day (574 real replies). Not built here: no
+    # recording shows the race_end that pays it. Never the fixture's content.
     data["race_add_reward_info"] = []
+    if isinstance((career["data"] if career else {}).get("home_info"), dict):
+        data["home_info"] = copy.deepcopy(career["data"]["home_info"])
+    if career:
+        # The seed's own said [33] after every race of every career.
+        data["win_saddle_id_array"] = trained_chara._win_saddles_from_results(
+            career["data"].get("race_history"))
     # Never the seed's: null unless this race unlocked a song (see above).
     data["add_music"] = race_ctx.get("add_music")
     # The drops are banked into the account here (once per race, see
@@ -8229,7 +8676,9 @@ def handle_ura_race_end(payload: dict) -> dict:
     data["add_trophy_info"] = trophy
     data["trophy_reward_info"] = trophy_reward
     if isinstance(data.get("reward_summary_info"), dict):
-        data["reward_summary_info"]["add_total_fan"] = gained_fans
+        # Always 0 on Global (9,397 of 9,397): the fans are race_reward_info's.
+        data["reward_summary_info"]["add_total_fan"] = (
+            0 if region.CURRENT_REGION.get() == "global" else gained_fans)
         data["reward_summary_info"]["add_item_list"] = copy.deepcopy(credited["add_item_list"])
         data["reward_summary_info"]["add_fcoin"] = credited["add_fcoin"]
     return response
@@ -8268,6 +8717,10 @@ def handle_ura_race_out(payload: dict) -> dict:
 
     if career:
         chara_info = copy.deepcopy(career["data"]["chara_info"])
+        # A career that ends here returns early: it keeps its own training
+        # screen too (real: 359 of 359), not the seed's.
+        if isinstance(career["data"].get("home_info"), dict):
+            data["home_info"] = copy.deepcopy(career["data"]["home_info"])
         finals_round = race_ctx.get("finals_round")
         # The last finals race can mark state=3 in race_end before a passive
         # goal due on that same turn gets a normal next-turn check. Do one
@@ -8308,20 +8761,23 @@ def handle_ura_race_out(payload: dict) -> dict:
             # no fail event, no Director, sweep 2026-10-11).
             chara_info["state"] = 3
             chara_info["playing_state"] = 5       # the real race_out's
-            chain = [_scenario_event_entry(reporter_issue_event_id(chara_info),
-                                           _ENDING_CHAIN[0][1], play_timing=3,
-                                           choices=[_ack_choice(*_ENDING_CHAIN[0][2:])])]
+            chain = [_reporter_issue_entry(chara_info)]
             issue_stats, issue_sp = reporter_issue_pay(chara_info)
             payouts = {str(reporter_issue_event_id(chara_info)):
                        {"stats": issue_stats, "sp": issue_sp}}
-            for entry, pay in _friend_ending_events(full_state, chara_info):
+            # JP: the one career above had no Director event.
+            director = (scenarios.for_chara(chara_info).has_director_ending
+                        and region.CURRENT_REGION.get() == "global")
+            for entry, pay in (([_lost_final_director_event(chara_info)] if director else [])
+                               + _friend_ending_events(full_state, chara_info)):
                 chain.append(entry)
                 payouts[str(entry["event_id"])] = pay
             chara = (chara_info.get("card_id") or 0) // 100
             if chara:
                 chain.append(_scenario_event_entry(
                     _ENDING_CHARA_LOST_EVENT_ID, 500000000 + chara * 1000 + 110,
-                    play_timing=3, choices=[_ack_choice()], chara_id=chara))
+                    play_timing=3, choices=[], chara_id=chara))
+                payouts[str(_ENDING_CHARA_LOST_EVENT_ID)] = {"stats": 0, "sp": 0}   # pays nothing
             full_state[ENDING_PAYOUT_KEY] = payouts
             for entry in chain:
                 _queue_turn_event(response, full_state, entry)
@@ -8339,7 +8795,12 @@ def handle_ura_race_out(payload: dict) -> dict:
         # needing to win all 3 Races" (uma.guide MANT guide) -- a lost leg used
         # to fail the career here, and 210 real bot careers ran all 3 legs.)
         if finals_round:
-            beat_meek = bool(race_ctx.get("beat_happy_meek")) and finals_round == 3
+            # Beating her pays more only at her max level (user-supplied, no
+            # recording). Below it the round pays as usual: 2 recorded URA wins, 25 of
+            # bot careers up to level 4, and every Grand Live one.
+            beat_meek = (bool(race_ctx.get("beat_happy_meek")) and finals_round == 3
+                         and int(full_state.get(single_mode_events.VERSUS_LEVEL_KEY, 1) or 1)
+                         >= _HAPPY_MEEK_MAX_LEVEL)
             # The beat-Meek branch changes the REWARD only -- no distinct story
             # for it is known (see _FINALS_MEEK_STORY).
             data["unchecked_event_array"] = [
@@ -8368,6 +8829,11 @@ def handle_ura_race_out(payload: dict) -> dict:
                               "sp": _scale_race_reward(sp, chara_info, full_state),
                               "skill_hint": _SKILL_PAST_MY_LIMITS}
                     log.info("URA final: beat Happy Meek -> %s", reward)
+                elif (scenarios.for_chara(chara_info).has_ending_chain
+                      and region.CURRENT_REGION.get() == "global" and random.random() < _RACE_HINT_CHANCE):
+                    # (Trackblazer's Climax legs: 0 of 36, so not theirs.)
+                    hint = _race_skill_hint(chara_info, race_ctx.get("program_id"), True, full_state)
+                    reward = {**reward, "skill_hint": hint and hint["skill_id"]}
                 full_state[RACE_REWARD_KEY] = reward
             except Exception:
                 log.exception("finals reward failed; skipping")
@@ -8382,21 +8848,15 @@ def handle_ura_race_out(payload: dict) -> dict:
                 # Scenario.has_ending_chain, and note it is a strictly wider gate
                 # than has_director_ending right below.
                 #
-                # _ENDING_CHAIN[1] (event 4, 400001412 "A Super Successful
-                # Event!") is the DIRECTOR's own bond-scaled sendoff -- URA
-                # exclusive (user-supplied 2026-08-16: "the event afterwards
-                # is just the director version" -- it played in Grand Live and
-                # shouldn't have). _ENDING_CHAIN[0] (400000091 "Twinkle
-                # Monthly Special Issue", the Reporter's) is confirmed fine in
-                # both scenarios and stays unconditional.
+                # Event 4 (400001412 "A Super Successful Event!") is the
+                # DIRECTOR's own bond-scaled sendoff -- URA exclusive
+                # (user-supplied 2026-08-16: "the event afterwards is just the
+                # director version" -- it played in Grand Live and shouldn't
+                # have). The Reporter's issue is confirmed fine in both
+                # scenarios and stays unconditional.
                 scen = scenarios.for_chara(chara_info)
                 has_director = scen.has_director_ending
-                chain = [_scenario_event_entry(reporter_issue_event_id(chara_info)
-                                               if sid == _ENDING_CHAIN[0][1] else eid,
-                                               sid, play_timing=3,
-                                               choices=[_ack_choice(sel, item)])
-                         for eid, sid, sel, item in _ENDING_CHAIN
-                         if has_director or eid != _SUPER_SUCCESS_EVENT_ID]
+                chain = [_reporter_issue_entry(chara_info)]
                 # END-OF-RUN PAYOUTS (#40-#43): the reporter's and Director's
                 # bond-scaled sendoffs, then the trainee's own final event
                 # (+5 all stats, +20 SP -- user-supplied). Each pays when it
@@ -8421,14 +8881,14 @@ def handle_ura_race_out(payload: dict) -> dict:
                     chain.append(entry)
                     payouts[str(entry["event_id"])] = {"stats": stats, "sp": sp}
                 if has_director:
-                    # 'A Super Successful Event!' is already IN _ENDING_CHAIN but
-                    # had no payout entry, so it paid nothing. Director gauge
-                    # maxed -> +15 all / +50 SP, else +10 all and no SP
-                    # (user-supplied).
-                    d_bond = _bond_of(chara_info, _DIRECTOR_TARGET)
-                    s_stats, s_sp = (_SUPER_SUCCESS_MAX
-                                     if d_bond >= _DIRECTOR_MAX_BOND
-                                     else _SUPER_SUCCESS_BASE)
+                    # 'A Super Successful Event!', right behind the issue. Below a
+                    # full gauge it is choice (1, 0) (real URA at bond 76 and 99);
+                    # (2, 2) is an older capture's, taken to be the full gauge's.
+                    full = _bond_of(chara_info, _DIRECTOR_TARGET) >= _DIRECTOR_MAX_BOND
+                    s_stats, s_sp = _SUPER_SUCCESS_MAX if full else _SUPER_SUCCESS_BASE
+                    chain.insert(1, _scenario_event_entry(
+                        _SUPER_SUCCESS_EVENT_ID, 400001412, play_timing=3,
+                        choices=[_ack_choice(2, 2) if full else _ack_choice()]))
                     payouts[str(_SUPER_SUCCESS_EVENT_ID)] = {"stats": s_stats, "sp": s_sp}
                 full_state[ENDING_PAYOUT_KEY] = payouts
                 full_state.setdefault(single_mode_events.EXTRA_EVENTS_KEY, []).extend(chain)
@@ -8470,8 +8930,11 @@ def handle_ura_race_out(payload: dict) -> dict:
                     # (_maybe_fail_goal).
                     chara_info["state"] = 2
                     _purge_queued_events(response, full_state)
-                    _queue_turn_event(response, full_state, _career_fail_event(3),
-                                      fail_chain=True)
+                    over = _career_fail_event(3)   # names the goal due this turn, raced or counted
+                    over["event_contents_info"]["show_clear_sort_id"] = next(
+                        (g[1] for g in _route_all_goals(tuple(chara_info.get("route_race_id_array") or ()))
+                         if g[0] == race_ctx.get("turn")), 0)
+                    _queue_turn_event(response, full_state, over, fail_chain=True)
                     log.info("goal race at turn %s lost (rank %s) -- career failed, "
                              "skipped goal-complete celebration/reward",
                              race_ctx.get("turn"), rank)
@@ -8485,12 +8948,19 @@ def handle_ura_race_out(payload: dict) -> dict:
                 elif is_goal and not _debut_runs_voluntary(chara_info,
                                                              race_ctx.get("program_id")):
                     ev = _goal_race_reward(chara_info, race_ctx.get("program_id"),
-                                           race_ctx.get("finals_round"), rank)
+                                           race_ctx.get("finals_round"), rank, full_state)
                     entry = (_post_race_event_entry(chara_info, story_name,
                                                     won=won_flag, choices=1,
                                                     rank=rank,
-                                                    turn=race_ctx.get("turn"))
+                                                    turn=race_ctx.get("turn"),
+                                                    career_data=career["data"])
                              if story_name else None)
+                    if entry:
+                        lesson = _GOAL_LESSONS.get(entry["event_id"]) if won_flag else None
+                        if lesson and region.CURRENT_REGION.get() == "global":
+                            ev["choices"][0]["effects"].append(
+                                {"type": "skill_hint", "skill_id": lesson, "value": 1, "hidden": True})
+                        ev = _take_race_secret(full_state, career["data"], story_name, entry, ev)
                     title = story_name
                     if entry:
                         try:
@@ -8513,6 +8983,7 @@ def handle_ura_race_out(payload: dict) -> dict:
                     entry, ev, title = _voluntary_race_event(
                         full_state, chara_info, race_ctx.get("program_id"), rank)
                     if entry:
+                        ev = _take_race_secret(full_state, career["data"], story_name, entry, ev)
                         data["unchecked_event_array"] = [entry]
                         _push_career_ctx(full_state, {
                             "event_id": entry["event_id"],
@@ -8693,17 +9164,30 @@ def handle_ura_race_out(payload: dict) -> dict:
         except Exception:
             log.exception("scenario turn-hold failed post-race; skipping")
         try:
-            _poll_career_events(response, full_state, career, payload,
-                                turn=played_turn)
+            # A Global career names the endpoint, so the beats behind the race carry its
+            # timing 3 (real: every chained event after a race, 312 of 312) and not the
+            # last training's 6.
+            _poll_career_events(response, full_state, career, payload, turn=played_turn,
+                                endpoint="race_out" if (chara_info.get("scenario_id") or 0) <= 5 else "")
         except Exception:
             log.exception("career event poll failed post-race; skipping")
+        # A race opens the turn for the condition stories as well: 7 of 7 real Skin Troubles came behind one.
+        try:
+            if 0 < (chara_info.get("scenario_id") or 0) <= 5 and (chara_info.get("turn") or 0) <= _SUPPORT_STOP_TURN \
+                    and chara_info.get("state") != 2:
+                _maybe_fire_condition_event(full_state, career, response)
+        except Exception:
+            log.exception("condition event failed post-race; skipping")
         # Support-card event after a race (A2.23). MEASURED marginal rate, not
         # the server's roll (absent from master): ~20% of races are followed by
         # one -- Global bot logs 12,049/60,357 (20.0%, all four scenarios),
         # real JP captures 233/1,260 (18.5%). Not exact. force=True so this
         # roll alone sets the rate; pool/turn/camp gates still apply.
         try:
-            if random.random() < _POST_RACE_SUPPORT_CHANCE:
+            if region.CURRENT_REGION.get() == "global":
+                _maybe_fire_turn_story(full_state, career, response)
+            elif not _maybe_fire_chara_random_event(full_state, career, response, True) \
+                    and random.random() < _POST_RACE_SUPPORT_CHANCE:
                 _maybe_fire_support_event(full_state, career, response, force=True)
         except Exception:
             log.exception("post-race support event failed; skipping")
@@ -8749,6 +9233,22 @@ _SUPPORT_EVENT_CHANCE = 0.75   # provisional conditional roll, not measured marg
 _CHAIN_STEP_CHANCE = 0.065     # per deck card with a pending chain step, per turn (measured)
 _RANDOM_SUPPORT_EVENT_CHANCE = _SUPPORT_EVENT_CHANCE * 0.20  # old model's random share
 _POST_RACE_SUPPORT_CHANCE = 0.20  # after a race; measured marginal rate (see race_end)
+# GLOBAL, from 2,739 recorded turns of 48 real careers (scenarios 1-5; every turn whose
+# replies are all there). A turn has ONE story slot, the same after a race, training, rest,
+# infirmary or outing: none on the career's own story turns (_CALENDAR_TURNS, 0 of 390); else a
+# fixed story of the trainee's; else one of her random ones (see _roll_chara_random); else, on
+# 1,720 turns, a chain step of the deck (1 to 6 cards with a step left: 22 / 31 / 32 / 32 / 39 /
+# 39%, 26 / 29 / 32 / 35 / 38 / 41% here; a roll per card, 10 to 46%, does not fit); else, of
+# 1,145 turns, 134 a deck card's generic story, 64 the first chain step of a card outside the
+# deck, 13 the generic story of an R card outside it.
+_GLOBAL_SUPPORT_ODDS = {"deck": 134, "guest": 64, "guest R": 13, None: 934}
+
+
+def _global_chain_chance(cards_left: int) -> float:
+    """The chance that an open turn brings a chain step, by the deck cards that have one left. A fit, not the server's own rule."""
+    return 0.225 + 0.03 * cards_left if cards_left else 0.0
+
+
 _SUPPORT_FROM_DECK = 0.60      # of those, from an EQUIPPED card (else any card).
                                # Was briefly 0.90 chasing "no events from MY
                                # deck" -- the true culprit was FIRED_EVENTS_KEY
@@ -8825,6 +9325,39 @@ def _pick_support_event(pool: list, fired: set, want_random: bool,
     return None
 
 
+def _guest_support_cards(chara_info: dict, r_cards: bool) -> list:
+    """The released cards whose story can play from outside the deck: never one of a
+    character in the deck or the trainee's own (0 of 117 real ones)."""
+    here = {chara_info.get("card_id", 0) // 100} | {
+        event_engine.card_chara_id(c) for c in _career_deck(chara_info)}
+    out = {r["id"] for r in master_data.query(
+        "SELECT id FROM support_card_data WHERE start_date > ?", (int(datetime.now(timezone.utc).timestamp()),))}
+    return [c for c in event_engine.all_support_card_ids()
+            if (c < 20000) == r_cards and c not in out and event_engine.card_chara_id(c) not in here]
+
+
+def _maybe_fire_turn_story(full_state: dict, career_state: dict, response: dict) -> None:
+    """GLOBAL: fill the turn's one story slot: a fixed story of the trainee's or the career's,
+    else her random ones, else URA's own, else a support card's (see _GLOBAL_SUPPORT_ODDS).
+    Extra Training, friend-card events, '!' hints, the claw machine and scenario beats do not
+    take it (a support event follows 19 of 62 Extra Trainings, as many as any other training)."""
+    chara_info = career_state["data"]["chara_info"]
+    turn = chara_info.get("turn") or 0
+    if _is_camp_turn(turn) or turn > _SUPPORT_STOP_TURN:
+        return
+    # A story of hers that opens the turn takes the slot (no other on 189 real turns); one that
+    # closes the turn just played, a goal's say, does not (another on 712 of 1,442).
+    fixed = any(int(e.get("story_id") or 0) // 100000000 == 5 and _opens_next_turn(e)
+                for e in [*(response["data"].get("unchecked_event_array") or ()),
+                          *full_state.get(single_mode_events.EXTRA_EVENTS_KEY, ()),
+                          *career_events.queued_rows(full_state)])
+    if _maybe_fire_chara_random_event(full_state, career_state, response, True, fixed):
+        return
+    if chara_info.get("scenario_id") == 1 and _maybe_fire_ura_story(full_state, career_state, response):
+        return
+    _maybe_fire_support_event(full_state, career_state, response)
+
+
 def _maybe_fire_support_event(full_state: dict, career_state: dict, response: dict,
                               force: bool = False) -> bool:
     """Attempt a support event using the provisional rate and pool preferences.
@@ -8858,6 +9391,8 @@ def roll_support_pick(full_state: dict, chara_info: dict, force: bool = False):
     # producer and still occur. See tools/research/support_events/rates.py.
     if _is_camp_turn(turn_now):
         return None
+    if not force and turn_now in _CALENDAR_TURNS.get(chara_info.get("scenario_id"), ()):
+        return None
     fired = set(full_state.get(event_engine.FIRED_EVENTS_KEY, []))
     chains_allowed = not (turn_now is not None and turn_now > _CHAIN_STOP_TURN)
     pick = None
@@ -8867,11 +9402,20 @@ def roll_support_pick(full_state: dict, chara_info: dict, force: bool = False):
         # ~6.5% this turn, flat in bond; one winner is served. Else only a
         # RANDOM event can take the slot, at the old model's random share
         # (0.75 x 0.20) -- one support event per turn either way.
+        glob = region.CURRENT_REGION.get() == "global"
         if chains_allowed:
-            step = _CHAIN_STEP_CHANCE * (1 + scenario.support_chain_rate_pct(full_state) / 100)
-            winners = [c for c in _career_deck(chara_info) if random.random() < step]
+            more = 1 + scenario.support_chain_rate_pct(full_state) / 100
+            winners = [c for c in _career_deck(chara_info) if (_pick_support_event([c], fired, False, full_state) if glob
+                                                               else random.random() < _CHAIN_STEP_CHANCE * more)]
+            if glob and random.random() >= _global_chain_chance(len(winners)) * more:
+                winners = []
             if winners:
                 pick = _pick_support_event(winners, fired, False, full_state)
+        if not pick and glob:
+            kind = random.choices(*zip(*_GLOBAL_SUPPORT_ODDS.items()))[0]
+            pool = kind and (_career_deck(chara_info) if kind == "deck"
+                             else _guest_support_cards(chara_info, kind == "guest R"))
+            return _pick_support_event(pool, fired, kind != "guest", full_state) if pool else None
         if not pick:
             if random.random() >= (scenario.support_random_chance or _RANDOM_SUPPORT_EVENT_CHANCE):
                 return None
@@ -8892,9 +9436,8 @@ def roll_support_pick(full_state: dict, chara_info: dict, force: bool = False):
     else:
         pools = [event_engine.all_support_card_ids()]
     # GRAND LIVE "Support Event Rate Up" (live_bonus_type 2, サポート連続イベント率)
-    # currently adds percentage points to the chain preference. This arithmetic
-    # is an assumption: the label alone does not establish whether the real
-    # server changes a category share, absolute hazard or candidate weight.
+    # adds percentage points to the chain preference of a FORCED event. That is
+    # an assumption; the measured effect is support_chain_rate_pct above.
     # Zero in other scenarios and until a song carrying the bonus activates.
     chain_share = _SUPPORT_CHAIN_VS_RANDOM
     chain_share = min(1.0, chain_share
@@ -9062,7 +9605,8 @@ def _level_unique_skill(chara_info: dict, by: int = 1) -> bool:
 #   turn 51  Early Feb  'Valentine's Day'   (107)  60,000 turf / 40,000 dirt
 #   turn 55  Early Apr  'Fan Fest'          (108)  70,000 turf / 60,000 dirt
 #                       ...and Akikawa's gauge GREEN (>=60). Mood +1 when the
-#                       whole condition is met, Energy -5 when it is not.
+#                       whole condition is met, Energy -5 and 25 skill points
+#                       when it is not (20 skill points on the other two turns).
 #   turn 72  Late Dec   'Holiday Season'    (109) 120,000 turf / 80,000 dirt
 # (Suffixes 107/108/109 have no short_story_id, so the full id is served.)
 # Each has its OWN event_id, in the same 3xxx shared-beat family every other
@@ -9095,7 +9639,48 @@ SCENARIO_FIXED_FIRED_KEY = "scenario_fixed_fired"
 GRAND_LIVE_EVENTS_FIRED_KEY = "grand_live_events_fired"
 
 
+# --- URA's own random stories ------------------------------------------------
+# GLOBAL: they take the turn's story slot on 4.7% of the turns that have one, 5.8% of
+# those the trainee's own roll (19%) leaves (178 bot
+# careers: 451 of 9,572, as often early as late and whatever has been seen; the
+# recordings: 33 of 630, one of them beside another story), each once per career, at any
+# friendship. No other career plays them: 0 in 707 Trackblazer, 105 Grand Masters and 75
+# Grand Live turns with a full gauge. Effects are the recorded previews and results.
+_URA_STORY_CHANCE, _URA_STORY_EVENT_ID = 0.058, 10000
+_REPORTER_BOND = {"type": "npc_bond", "target_id": 103, "chara_id": 9003, "value": "+5"}
+_URA_STORIES = {
+    400001023: [[{"type": "mood", "value": "+1"}]],                       # To Action! Before Dawn!
+    400001025: [[{"type": "power", "value": "+10"}, _REPORTER_BOND],      # A Trainer's Knowledge
+                [{"type": "speed", "value": "+10"}, _REPORTER_BOND]],
+    400001026: [[{"type": "wisdom", "value": "+10"}, _REPORTER_BOND]],    # A Reporter's Duty
+    400001027: [[{"type": "stamina", "value": "+10"}, _REPORTER_BOND],    # Exhilarating! What a Scoop!
+                [{"type": "guts", "value": "+10"}, _REPORTER_BOND]],
+    400001028: [[{"type": "speed", "value": "+10"}]],                     # Kiryuin's Day Off
+    400001029: [[{"type": "power", "value": "+10"}]],                     # Happy Shoe Shopping
+}
+
+
+def _maybe_fire_ura_story(full_state: dict, career: dict, response: dict) -> bool:
+    fired = list(full_state.get(event_engine.FIRED_EVENTS_KEY) or ())
+    # The Reporter's three wait for her arrival (turns 14 to 71, the others from turn 5).
+    met = [_ETSUKO_TARGET, _ETSUKO_CHARA] in [list(n) for n in full_state.get(single_mode_events.UNLOCKED_NPCS_KEY) or ()]
+    pool = [sid for sid, arms in _URA_STORIES.items() if sid not in fired and (met or _REPORTER_BOND not in arms[0])]
+    if not pool or random.random() >= _URA_STORY_CHANCE:
+        return False
+    story_id = random.choice(pool)
+    ev = {"choices": [{"effects": e} for e in _URA_STORIES[story_id]]}
+    _queue_turn_event(response, full_state, event_engine.career_event_entry(
+        ev, _URA_STORY_EVENT_ID, story_id))
+    full_state[event_engine.FIRED_EVENTS_KEY] = [*fired, story_id]
+    _push_career_ctx(full_state, {
+        "event_id": _URA_STORY_EVENT_ID, "story_id": story_id,
+        "source": "inline", "source_id": 0, "title": event_engine.event_title(story_id) or "",
+        "trainee_card_id": career["data"]["chara_info"].get("card_id"), "event": ev})
+    return True
+
+
 # --- DIRECTOR'S FAN randoms (user-supplied chart, 2026-07-28) ----------------
+# Japan only: on Global see _URA_STORIES.
 # Four extra random events that only become possible once Yayoi Akikawa's
 # friendship gauge is MAXED (100 -- see the colour scale on _GAUGE_GREEN).
 # All four are scenario stories with real rows, and each is served by its own
@@ -9113,9 +9698,10 @@ DIRECTOR_FAN_FIRED_KEY = "director_fan_fired"
 def _maybe_fire_condition_event(full_state: dict, career: dict, response: dict) -> bool:
     """Fire a negative condition's OWN event when it procs this turn.
 
-    USER-SUPPLIED: a proc costs -10 energy and SOMETIMES mood. It used to be
-    applied silently inside the training result -- "night owl is supposed to
-    have an event decreasing the mood, instead its bundled with the training".
+    USER-SUPPLIED: a proc costs -10 energy and SOMETIMES mood (careers 1-5 as
+    recorded, below). It used to be applied silently inside the training result
+    -- "night owl is supposed to have an event decreasing the mood, instead its
+    bundled with the training".
     Unlike the one-shot story beats these can recur, so nothing is marked as
     fired."""
     chara_info = career["data"]["chara_info"]
@@ -9124,15 +9710,25 @@ def _maybe_fire_condition_event(full_state: dict, career: dict, response: dict) 
         return False
     for cid in conditions.rolled_conditions(chara_info):
         suffix = conditions.CONDITION_STORY_SUFFIX.get(cid)
-        if not suffix:
+        # Global: 'Migraine Blues' gives the condition, it is no proc of it (none of
+        # the 18 recorded trainees held it); only Night Owl costs energy.
+        recorded = (chara_info.get("scenario_id") or 0) <= 5
+        if not suffix or recorded and cid == conditions.MIGRAINE:
             continue
         story_id = 500000000 + chara * 1000 + suffix
         if not _story_exists(story_id):
             continue
         effects = [{"type": "energy",
                     "value": str(conditions.CONDITION_PROC_ENERGY)}]
-        if random.random() < conditions.proc_mood_chance(cid):
-            effects.append({"type": "mood", "value": "-1"})
+        steps = int(random.random() < conditions.proc_mood_chance(cid))
+        if recorded:
+            # The bot's career logs: Night Owl costs a mood step 21 times of 117, Skin Troubles one always (560 of
+            # 560) and a second one 97 times of 489.
+            steps = (cid != conditions.NIGHT_OWL) + (random.random() < 0.2)
+            if cid != conditions.NIGHT_OWL:
+                effects = []
+        if steps:
+            effects.append({"type": "mood", "value": f"-{steps}"})
         ev = {"choices": [{"effects": effects}]}
         entry = event_engine.career_event_entry(
             ev, _shared_beat_event_id(suffix, chara_info.get("turn")),
@@ -9145,7 +9741,15 @@ def _maybe_fire_condition_event(full_state: dict, career: dict, response: dict) 
             "title": event_engine.event_title(story_id) or "",
             "trainee_card_id": chara_info.get("card_id"), "event": ev})
         return True     # at most one condition event per turn
-    return False
+    # Global: two stories every trainee has open a turn and may GIVE a condition: 719 (Slacker) and 722 (Migraine),
+    # behind a race or any command, never one twice, on no turn with a story of the career's own. The bot's career
+    # logs, per open turn: 711 of 52,518 in careers 1, 2, 3 and 5 (from turn 26), 1,523 of 85,134 in Trackblazer
+    # (from 25); the recordings had 36 of 3,032.
+    turn, scenario = chara_info.get("turn") or 0, chara_info.get("scenario_id") or 0
+    return (0 < scenario <= 5 and 25 <= turn <= _SUPPORT_STOP_TURN
+            and not _is_camp_turn(turn) and turn not in _CALENDAR_TURNS[scenario]
+            and any(_maybe_fire_shared_beat(full_state, career, response, suffix, 0.0179 if scenario == 4 else 0.0135)
+                    for suffix in (719, 722)))
 
 
 REFRESH_FIRES_KEY = "refresh_mind_fires"
@@ -9217,7 +9821,6 @@ def _maybe_fire_epithet_events(full_state: dict, career: dict,
     if not new:
         return 0
     card_id = chara_info.get("card_id") or 0
-    chara = card_id // 100
     for nickname_id, event_id, story_id in new:
         # Seeded on the trainee and the epithet, not on the clock: a retried
         # race_out that rebuilds the chain must offer the same two stats.
@@ -9225,7 +9828,7 @@ def _maybe_fire_epithet_events(full_state: dict, career: dict,
         ev = {"choices": [{"effects":
                            epithets.trackblazer_reward_effects(event_id, rng)}]}
         entry = event_engine.career_event_entry(
-            ev, event_id, story_id, chara_id=chara, support_card_id=0,
+            ev, event_id, story_id, chara_id=0, support_card_id=0,
             play_timing=3)
         _queue_turn_event(response, full_state, entry)
         _push_career_ctx(full_state, {
@@ -9321,15 +9924,18 @@ def _maybe_queue_unique_level(response: dict, full_state: dict, career: dict,
                               turn) -> bool:
     """Queue this turn's unique-skill level-up event. The event ALWAYS plays on
     its turn; whether it grants the level depends on the fan (and, on turn 55,
-    bond) requirement -- turn 55 explicitly pays Energy -5 when unmet, which
-    only makes sense if it plays regardless."""
+    bond) requirement -- turn 55 pays Energy -5 and 25 skill points when unmet,
+    which only makes sense if it plays regardless."""
     spec = _UNIQUE_LEVEL_EVENTS.get(turn)
     if not spec:
         return False
     chara_info = career["data"]["chara_info"]
     # They are calendar beats (3007/3008/3009): a scenario that plays none of
     # those raises the unique skill its own way (Beyond Dreams: reviews + BC).
-    if not scenarios.for_chara(chara_info).plays_calendar_stories:
+    # Trackblazer raises it in its year-end awards instead: 226 real careers
+    # play none of the three.
+    if (not scenarios.for_chara(chara_info).plays_calendar_stories
+            or int(chara_info.get("scenario_id") or 0) == 4):
         return False
     suffix, event_id, need_turf, need_dirt, needs_green = spec
     chara_info = career["data"]["chara_info"]
@@ -9340,9 +9946,13 @@ def _maybe_queue_unique_level(response: dict, full_state: dict, career: dict,
     fired = set(full_state.get(UNIQUE_LEVEL_FIRED_KEY) or ())
     if story_id in fired or not _story_exists(story_id):
         return False
+    recorded = (chara_info.get("scenario_id") or 0) <= 5    # careers 6-15 have no recording and stay as they were
     need = need_dirt if _is_dirt_trainee(chara_info) else need_turf
     met = (chara_info.get("fans") or 0) >= need
-    if met and needs_green:
+    # Unity Cup has no Director (its bond rows are 101/103/104/106/108) and no
+    # gauge condition: real 6 of 6 Fan Fests there raised the level, with the
+    # adviser (106) anywhere from 38 to 66.
+    if met and needs_green and int(chara_info.get("scenario_id") or 0) != 2:
         met = _bond_of(chara_info, _DIRECTOR_TARGET) >= _GAUGE_GREEN
     effects = []
     if met:
@@ -9351,10 +9961,18 @@ def _maybe_queue_unique_level(response: dict, full_state: dict, career: dict,
             effects.append({"type": "mood", "value": "+1"})
     elif needs_green:
         effects.append({"type": "energy", "value": "-5"})
+        if recorded:        # real: 12 of 12 unmet Fan Fests paid the 25 skill points
+            effects.append({"type": "skill_points", "value": "+25"})
+    elif recorded:          # real: 7 of 7 unmet Valentine's Days and Holiday Seasons (July 2026 recordings)
+        effects.append({"type": "skill_points", "value": "+20"})
     ev = {"choices": [{"effects": effects}]}
     entry = event_engine.career_event_entry(
         ev, event_id, story_id, chara_id=chara,
         support_card_id=0, play_timing=1)
+    # The story's second branch is the level-up: real 94 of 94 grants of the
+    # three stories were served as 2, 12 of 12 unmet Fan Fests as 1.
+    if recorded:
+        entry["event_contents_info"]["choice_array"][0]["select_index"] = 2 if met else 1
     _queue_turn_event(response, full_state, entry)
     full_state[UNIQUE_LEVEL_FIRED_KEY] = sorted(fired | {story_id})
     _push_career_ctx(full_state, {
@@ -9379,13 +9997,15 @@ _CHARA_FIXED_STORY_EVENTS = {
 # Year-end raffle prizes: single_mode_event_item_detail event_category 177 --
 # receive_item_id in the event's choice_array is what makes the client print
 # the real name in 'You obtained: X' (it showed a literal '<itemname>' while
-# we sent 0). Odds + effects are user-supplied ground truth (2026-07-26):
+# we sent 0). Effects are user-supplied (2026-07-26). So were the odds, with
+# 50% and 5% for the Carrot and the Deluxe; the bot's career logs have 9.9%,
+# 43.8%, 30.9% and 15.5% (Deluxe and Ticket together) of 1,195 raffles:
 #   Tissues 10%   mood -1
-#   Carrot 50%    +20 energy
+#   Carrot 45%    +20 energy
 #   Bushel 30%    +20 energy, mood +1, +5 all stats
-#   Deluxe Carrot Hamburger Steak 5%  +30 energy, mood +1, +10 all stats
-#   Hot Spring Ticket 5%  same as Deluxe, PLUS the end-of-career Hot Spring
-#   Getaway scene -- see HOT_SPRING_KEY below
+#   Deluxe Carrot Hamburger Steak 10%  +30 energy, mood +2 (real: 4 of 4), +10 all stats
+#   Hot Spring Ticket 5%  same as Deluxe (real: 2 of 2; 4 Deluxe to 2 Tickets recorded),
+#   PLUS the end-of-career Hot Spring Getaway scene -- see HOT_SPRING_KEY below
 RAFFLE_CTX_KEY = "raffle_ctx"
 # THE HOT SPRING TICKET's real payoff. Drawing it (item 1, 5%) pays the same
 # stats as the Deluxe Carrot Hamburger Steak AND unlocks the trainee's "Hot
@@ -9401,12 +10021,12 @@ _HOT_SPRING_EVENT_ID = 7
 _RAFFLE_PRIZES = (
     # (item_id, weight, effects)
     (5, 10, [{"type": "mood", "value": "-1"}]),
-    (4, 50, [{"type": "energy", "value": "+20"}]),
+    (4, 45, [{"type": "energy", "value": "+20"}]),
     (3, 30, [{"type": "energy", "value": "+20"}, {"type": "mood", "value": "+1"},
              {"type": "all_stats", "value": "+5"}]),
-    (2, 5, [{"type": "energy", "value": "+30"}, {"type": "mood", "value": "+1"},
-            {"type": "all_stats", "value": "+10"}]),
-    (1, 5, [{"type": "energy", "value": "+30"}, {"type": "mood", "value": "+1"},
+    (2, 10, [{"type": "energy", "value": "+30"}, {"type": "mood", "value": "+2"},
+             {"type": "all_stats", "value": "+10"}]),
+    (1, 5, [{"type": "energy", "value": "+30"}, {"type": "mood", "value": "+2"},
             {"type": "all_stats", "value": "+10"}]),
 )
 _RAFFLE_EVENT_ID = 6001
@@ -9469,15 +10089,32 @@ STORY_CHOICES_KEY = "gate_story_choices"
 #       501097120, the version without her screen effects, when the player
 #       turned those off (STILL_INSTINCT_SPECIAL_EFFECT_OFF_STORY_ID): the server
 #       sends 119, once. Any of the five buttons commits as its one outcome.
-_FIXED_UNSCHEDULED_STORIES = {501097119: 67}
+#   501xxx80x: an outfit's holiday stories, each on its own turn in every real
+#       career that wore it (1031: 49 and 49, 1068: 50, 1026: 18 and 18, the
+#       others 1 to 6 each; New Year 24/49, Valentine's 27/50, White Day 53).
+_FIXED_UNSCHEDULED_STORIES = {
+    501097119: 67, 501001801: 38, 501001803: 71, 501015800: 24, 501015801: 49,
+    501026800: 50, 501026801: 53, 501027800: 27, 501027801: 53, 501031800: 27,
+    501031801: 53, 501058800: 20, 501058801: 42, 501060800: 15, 501060801: 31,
+    501067800: 48, 501068800: 48}
 # ...and the ones only the client may pick, which the server never sends.
 _CLIENT_SWAPPED_STORIES = frozenset({501097120})
 
 
+@functools.lru_cache(maxsize=256)
+def _outfit_stories(chara: int) -> dict:
+    """{story_id: card_id} of the stories only one outfit of this trainee has."""
+    return {r["story_id"]: r["card_id"] for r in master_data.query(
+        "SELECT story_id, card_id FROM single_mode_story_data "
+        "WHERE card_id>0 AND story_id BETWEEN ? AND ?",
+        (500000000 + chara * 1000, 500000999 + chara * 1000))}
+
+
 def _chapter_excluded(card_id: int) -> frozenset:
-    """Chapter-band stories that have a trigger of their own."""
+    """Chapter-band stories that have a trigger of their own, or another outfit's."""
     chara = card_id // 100
     return (_branch_story_ids(chara) | _secret_story_ids(card_id)
+            | frozenset(s for s, c in _outfit_stories(chara).items() if c != card_id)
             | frozenset(_race_restrict_stories().values())
             | frozenset(s for (c, _t), ids in _FORCED_REST_TURNS.items() if c == chara
                         for s in ids))
@@ -9522,23 +10159,32 @@ def _maybe_queue_chapters(full_state: dict, career: dict, response: dict, new_tu
         _queue_chapter(full_state, response, chara_info, story)
 
 
-@functools.lru_cache(maxsize=1)
-def _real_chapter_event_ids() -> dict:
+@functools.lru_cache(maxsize=2)
+def _real_chapter_event_ids(section: str = "ids") -> dict:
     path = os.path.join(os.path.dirname(__file__), "..", "..", "data", "events",
                         "real_chapter_event_ids.json")
     try:
         with open(path, encoding="utf-8") as fh:
-            return {int(k): int(v) for k, v in json.load(fh)["ids"].items()}
+            return {int(k): int(v) for k, v in json.load(fh)[section].items()}
     except (OSError, ValueError, KeyError):
         log.exception("real chapter event ids unreadable; using the slot band")
         return {}
 
 
-def _chapter_event_id(story: int) -> int:
+def _global_event_id(story: int) -> int:
+    """The event_id Global sends for this trainee story: its own one where it has one (chapters,
+    race and goal stories, outfit stories; the data file says how they are numbered), else the
+    one its suffix shares. 0 when unknown, and on JP."""
+    if region.CURRENT_REGION.get() == "jp":
+        return 0
+    return _real_chapter_event_ids("global").get(story) or _SHARED_BEAT_EVENT_IDS.get(story % 1000, 0)
+
+
+def _chapter_event_id(story: int, base: int = _CHAPTER_SLOT_BASE) -> int:
     """The real server's event_id for a trainee chapter beat: harvested per
     story (24 trainees, 136 beats, both regions agree -- Tachyon 11439/11440
     is in Global and JP captures alike), else the old 1011-derived band."""
-    return _real_chapter_event_ids().get(story) or _CHAPTER_SLOT_BASE + story % 1000
+    return _global_event_id(story) or _real_chapter_event_ids().get(story) or base + story % 1000
 
 
 def _queue_chapter(full_state: dict, response: dict, chara_info: dict, story: int) -> None:
@@ -9682,7 +10328,8 @@ def _record_gate_choice(full_state: dict, event_id, choice_number) -> bool:
     recorded one."""
     if not choice_number:
         return False
-    story = _pending_event_story(full_state, event_id)
+    # the served event has already left the queue; its context still names it
+    story = _career_ctx_for(full_state, event_id).get("story_id") or _pending_event_story(full_state, event_id)
     story = _reference_story_id(story) if story else None
     if story not in career_branches.gate_parents():
         return False
@@ -9754,7 +10401,8 @@ def _maybe_fire_race_restrict_story(full_state: dict, career: dict, response: di
         ev = {"name": title["text"] if title else None,
               "choices": [{"effects": [{"type": "race_restrict", "turns": 1}]}]}
         synthesized = True
-    ctx = {"event_id": event_engine.CHARA_EVENT_ID, "story_id": sid,
+    event_id = _global_event_id(sid) or event_engine.CHARA_EVENT_ID
+    ctx = {"event_id": event_id, "story_id": sid,
            "source": "chara", "source_id": card_id,
            "title": title["text"] if title else None, "trainee_card_id": card_id}
     # A lockout beat can also be a BRANCH story: chara 1144's "蕾、落ちて" locks
@@ -9768,7 +10416,7 @@ def _maybe_fire_race_restrict_story(full_state: dict, career: dict, response: di
     elif synthesized:
         ctx["event"] = ev
     _queue_turn_event(response, full_state, event_engine.career_event_entry(
-        ev, event_engine.CHARA_EVENT_ID, sid, chara_id=chara, support_card_id=0,
+        ev, event_id, sid, chara_id=chara, support_card_id=0,
         play_timing=1, chara_info=chara_info))
     full_state[event_engine.FIRED_EVENTS_KEY] = list(fired) + [sid]
     _push_career_ctx(full_state, ctx)
@@ -9784,10 +10432,9 @@ def _maybe_fire_race_restrict_story(full_state: dict, career: dict, response: di
 # (113-116) could play Daiwa Scarlet's "Her" as narration with no choice.
 
 
-# The id branch stories go out under. 11440 is the one the real server used for
-# a branch story (Agnes Tachyon's "Report: A Clear Gaze", `docs/tachyon
-# switch`); the same practice as the chapter slots (_CHAPTER_SLOT_BASE), which
-# were read off one trainee and serve every trainee. NOT the generic 6000: that
+# The id branch stories go out under where _global_event_id has none. 11440 is the
+# one the real server used for Agnes Tachyon's "Report: A Clear Gaze" (`docs/tachyon
+# switch`). NOT the generic 6000: that
 # id is shared by outings, New Year and the random pool, _career_ctx_for resolves by
 # oldest match, and a 6000 context left unresolved would either block the
 # branch (the pending check) or be committed in its place.
@@ -9822,11 +10469,13 @@ def _live_branches(chara_info: dict) -> tuple:
 
 
 @functools.lru_cache(maxsize=2048)
-def _reference_story_id(story_id: int) -> int:
-    """The story_id behind a wire id (short ids map back to their long form)."""
+def _reference_story_id(story_id: int, event_id: int = 0) -> int:
+    """The story_id behind a wire id (short ids map back to their long form).
+    Five Grand Finale stories share one short id; there the row whose `id` is
+    the event_id wins."""
     row = master_data.query_one(
-        "SELECT story_id FROM single_mode_story_data WHERE short_story_id=? LIMIT 1",
-        (story_id,))
+        "SELECT story_id FROM single_mode_story_data WHERE short_story_id=? "
+        "ORDER BY id=? DESC, id LIMIT 1", (story_id, event_id))
     return row["story_id"] if row else story_id
 
 
@@ -9884,8 +10533,8 @@ def _maybe_fire_branch_story(full_state: dict, career: dict, response: dict, new
     Only the stories nothing else serves: not an "After the X" story or a camp
     beat (those apply as they play -- see _apply_branch_now), not a secret
     event (_maybe_fire_secret_event checks its condition), and not one the
-    SERVER must pick an arm for by rules we do not have (select_index roots:
-    Matikanefukukitaru's fortune, chara 1081's JBC pick). Due from fire_turn
+    SERVER must pick an arm for (select_index roots: Matikanefukukitaru's
+    fortune, see _branch_post_race; Agnes Tachyon's mood, a secret event). Due from fire_turn
     until the branch's first race, so a turn that could not take it (another
     chara event already pending) hands it to the next one."""
     chara_info = career["data"]["chara_info"]
@@ -9910,18 +10559,20 @@ def _maybe_fire_branch_story(full_state: dict, career: dict, response: dict, new
         # still turn-fired -- nothing else would ever serve it.
         if sid % 1000 >= 300 and len(bs.choices) == 1:
             continue
-        if not career_branches.fire_turn(rs, bs) <= new_turn < bs.first_turn:
+        due = career_branches.fire_turn(rs, bs)
+        if new_turn != due and not due < new_turn < bs.first_turn:
             continue
-        if _career_ctx_pending(full_state, _BRANCH_EVENT_ID):
+        event_id = _global_event_id(sid) or _BRANCH_EVENT_ID
+        if _career_ctx_pending(full_state, event_id):
             return False
         title = event_engine.event_title(sid)
         ev = _branch_event(event_engine.resolve(sid, title, card_id), title, rs, bs)
         _queue_turn_event(response, full_state, event_engine.career_event_entry(
-            ev, _BRANCH_EVENT_ID, sid, chara_id=chara, support_card_id=0,
+            ev, event_id, sid, chara_id=chara, support_card_id=0,
             play_timing=1, chara_info=chara_info))
         full_state[event_engine.FIRED_EVENTS_KEY] = list(fired) + [sid]
         _push_career_ctx(full_state, {
-            "event_id": _BRANCH_EVENT_ID, "story_id": sid,
+            "event_id": event_id, "story_id": sid,
             "source": "chara", "source_id": card_id, "title": title,
             "trainee_card_id": card_id, "event": ev})
         log.info("branch story %s fired on turn %s (branch from turn %s)",
@@ -9930,18 +10581,54 @@ def _maybe_fire_branch_story(full_state: dict, career: dict, response: dict, new
     return False
 
 
+def _settle_branch_arms(full_state: dict, career: dict, new_turn) -> None:
+    """Add the next goal that has no default arm (career_branches.undecided_groups)
+    once the goal ahead of it is over: the arm of the choice made for it, or
+    master's generated-career arm where no story decides it. A goal whose story
+    is still to come waits for it, at the latest until its own first turn."""
+    chara_info = career["data"]["chara_info"]
+    rs, stories = _live_branches(chara_info)
+    if rs is None or new_turn is None:
+        return
+    rows = career_branches.route_rows(rs)
+    made = career["data"].get(STORY_CHOICES_KEY) or {}
+    for sort_id, group in career_branches.undecided_groups(rs).items():
+        ids = set(chara_info["route_race_id_array"])
+        if ids & {a.id for a in group}:
+            continue
+        if new_turn <= max((a.turn for a in rows if a.sort_id < sort_id and a.id in ids), default=0):
+            return
+        deciding = [bs for bs in stories.values() if sort_id in bs.sort_ids]
+        chosen = {i for bs in deciding if str(bs.story_id) in made
+                  for i in bs.choices[made[str(bs.story_id)] - 1]}
+        arm = next((a for a in group if a.id in chosen), None)
+        if arm is None:
+            if deciding and new_turn < min(a.turn for a in group):
+                return
+            # Narita Brian's pairs are one race twice, the first for the career that
+            # took "Public Appearance" (master's story chain); a real career without
+            # it got the second.
+            attended = "brian_tryhard" in (chara_info.get("branch_flags") or ())
+            arm = next((a for a in group if (a.gen == 0) != attended), group[0])
+        if switch_route_race(chara_info, arm.inst, arm.id) and arm.turn == new_turn:
+            refresh_route_screen(full_state, chara_info)
+
+
 def _branch_post_race(full_state: dict, chara_info: dict, entry: dict, ev: dict) -> dict:
     """Make a goal race's "After the X" story carry the branch it starts.
 
     Unconditional ones apply as they are served. A player-choice one (Ines
     Fujin's "Follow Your Heart": Japan Cup or Arima Kinen) is served with one
-    choice per arm, each paying the race's reward plus its own goal change.
+    choice per arm, each paying the race's reward plus its own goal change. A
+    drawn one (career_branches.DRAWN_ROOTS) is served with the drawn arm only.
     Returns the event to commit (`ev`, or the branched copy)."""
     ref = _reference_story_id(entry.get("story_id") or 0)
     rs, stories = _live_branches(chara_info)
     bs = stories.get(ref)
     card_id = chara_info.get("card_id") or 0
-    if bs is None or bs.by_select_index or ref in (_secret_story_ids(card_id) if card_id else ()):
+    drawn = ref in career_branches.DRAWN_ROOTS
+    if (bs is None or (bs.by_select_index and not drawn)
+            or ref in (_secret_story_ids(card_id) if card_id else ())):
         return ev
     if len(bs.choices) == 1:
         _apply_branch_now(full_state, chara_info, ref)
@@ -9951,11 +10638,15 @@ def _branch_post_race(full_state: dict, chara_info: dict, entry: dict, ev: dict)
         return ev
     full_state[event_engine.FIRED_EVENTS_KEY] = list(fired) + [ref]
     branched = _branch_event(ev, None, rs, bs)
+    served = range(1, len(bs.choices) + 1)
+    if drawn:
+        served = [random.choice(served)]
+        branched["choices"] = [branched["choices"][served[0] - 1]]
     entry["event_contents_info"]["choice_array"] = [
         {"select_index": i, "receive_item_id": 0,
          "target_race_id": (bs.choices[i - 1] or (0,))[0],
-         "gain_select_id_index": i, "select_icon": 0}
-        for i in range(1, len(bs.choices) + 1)]
+         "gain_select_id_index": n, "select_icon": 0}
+        for n, i in enumerate(served, 1)]
     return branched
 
 
@@ -9973,6 +10664,10 @@ def _maybe_queue_chara_story(response: dict, full_state: dict, career: dict, new
         _maybe_fire_branch_story(full_state, career, response, new_turn)
     except Exception:
         log.exception("branch story failed; skipping")
+    try:
+        _settle_branch_arms(full_state, career, new_turn)
+    except Exception:
+        log.exception("open goal not settled; skipping")
     try:
         _maybe_queue_chapters(full_state, career, response, new_turn, after_race)
     except Exception:
@@ -10004,11 +10699,13 @@ def _maybe_queue_chara_story(response: dict, full_state: dict, career: dict, new
         if kind:
             ev = event_engine.seasonal_event(kind, card_id)
             if ev:
+                # Its own id (real: 141 of 141 for every trainee). Under the outing's
+                # 6000 an outing on the turn before showed and paid this one's choices.
                 _queue_turn_event(response, full_state, event_engine.career_event_entry(
-                    ev, event_engine.CHARA_EVENT_ID, story, chara_id=chara,
+                    ev, slot, story, chara_id=chara,
                     support_card_id=0, play_timing=timing))
                 _push_career_ctx(full_state, {
-                    "event_id": event_engine.CHARA_EVENT_ID, "story_id": story,
+                    "event_id": slot, "story_id": story,
                     "source": "seasonal", "source_id": card_id, "title": kind,
                     "trainee_card_id": card_id})
                 if kind == "new_year":
@@ -10060,6 +10757,18 @@ def _maybe_queue_chara_story(response: dict, full_state: dict, career: dict, new
             _apply_branch_now(full_state, chara_info_, story)
         except Exception:
             log.exception("branch on story %s failed; skipping", story)
+        if suffix in (300, 301) and (chara_info_.get("scenario_id") or 0) <= 5:
+            # Leaving camp pays +5 to three stats: real 68 of 68, every recorded
+            # career with camps (URA, Unity Cup, Grand Live, Grand Masters).
+            ev = {"choices": [{"effects": [
+                {"type": "random_stats", "value": "+5", "stat_count": 3}]}]}
+            _queue_turn_event(response, full_state, event_engine.career_event_entry(
+                ev, slot, story, chara_id=chara, support_card_id=0, play_timing=timing))
+            _push_career_ctx(full_state, {
+                "event_id": slot, "story_id": story, "source": "inline", "source_id": 0,
+                "title": event_engine.event_title(story) or "",
+                "trainee_card_id": card_id, "event": ev})
+            continue
         _queue_turn_event(response, full_state, _scenario_event_entry(
             slot, story, play_timing=timing, choices=[_ack_choice()], chara_id=chara))
 
@@ -10068,14 +10777,32 @@ def _maybe_queue_chara_story(response: dict, full_state: dict, career: dict, new
 # "coincidence" beats specific to HER, with real choices/effects from the
 # datamined data (13 of ~19 resolve per character). Distinct from support-card
 # events (which fire from the deck) and from the outing chain (7xx).
-# Kept LOW deliberately: a trainee has only ~13 of these for a whole career,
-# so they must feel like rare personal beats, not a per-turn occurrence
-# (live-reported at 0.28: "firing way too fast ... one every turn").
-_CHARA_RANDOM_CHANCE = 0.07
+#
+# Real rule (3,649 bot logs, 159,463 openings that could take one): a turn opens with ONE roll
+# over groups of stories, and a group's chance stays the same until it is empty (Trackblazer's
+# 10000: 13.3, 13.4, 12.9, 12.7, 13.2% with 0 to 4 of its five played, then 0 of 29,544). The
+# groups are the wire event ids, plus the outfit's own stories. It is a turn's opening, whatever
+# the last command was, and no support card's event shares it (0 of 23,641). Only 523, the
+# good-condition event, is a roll of its own, on calendar turns too.
+# Chance on turns 2-12 (the same in every career) | from turn 13 in URA and Trackblazer | from 13 in the other three.
+_CHARA_RANDOM_GROUPS = {10000: (0.15, 0.13, 0.095), "outfit": (0.062, 0.051, 0.042), 10012: (0, 0.038, 0.029),
+                        7019: (0.021, 0.018, 0.014), 10001: (0, 0.018, 0.0125)}
+# URA's 10000 roll also holds its own six stories (400001023, 25-29, chara_id 0; served elsewhere): the trainee's part of it.
+_URA_CHANCE_10000 = (0.118, 0.074)      # 195 of 1,650 openings on turns 2-12, 462 of 6,253 from 13
+_GOOD_CONDITION_EVENT, _GOOD_CONDITION_CHANCE, _GOOD_CONDITION_FIRST_TURN = 7000, 0.01, 13
+_CHARA_RANDOM_REPEATS = (516, 517)      # 52 and 24 of 293 careers got one more than once
+_CHARA_RANDOM_ABSENT = {4: (524, 525, 526)}     # Trackblazer never plays them (recordings: 0 there, 78 in the others)
+# Turns that open with a story of the career's own: no coincidence joins it (0 trainee stories and 0 support
+# events on 30,316 openings of these turns; Trackblazer has 759 and 2,018 on 25, 49 and 51, open there).
+_CALENDAR_TURNS = {
+    1: frozenset({2, 25, 31, 35, 49, 51, 55, 59}), 2: frozenset({2, 3, 25, 31, 35, 49, 51, 55, 59}),
+    3: frozenset({5, 25, 31, 35, 49, 51, 55, 59}), 4: frozenset({3, 13, 27, 29, 31, 35, 42, 55, 59, 60, 68}),
+    5: frozenset({3, 25, 31, 35, 49, 51, 55, 59})}
+_CHARA_RANDOM_CHANCE = 0.07             # careers 6-15, not measured: one roll after a training or rest
 
 
 @functools.lru_cache(maxsize=256)
-def _chara_random_stories(chara: int, trainee_card_id: int = 0) -> tuple:
+def _chara_random_stories(chara: int, trainee_card_id: int = 0, by_title: bool = True) -> tuple:
     """(story_id, title) for the trainee's own random events, for THIS OUTFIT.
 
     Two ranges hold them and both live in the shared chara band: 5<chara>5xx
@@ -10088,7 +10815,12 @@ def _chara_random_stories(chara: int, trainee_card_id: int = 0) -> tuple:
     character_event_data is keyed by CARD and lists only that outfit's costume
     events, so it settles ownership: drop a story that belongs to a SIBLING
     outfit and not to this one. Events no card claims (the generic 'Fan Letter'
-    /'Race Fatigue' set) belong to everyone and are always kept."""
+    /'Race Fatigue' set) belong to everyone and are always kept.
+
+    by_title=False (careers 1-5) leaves the outfits to the caller, who reads the
+    game data's own column (_outfit_stories): the titles cost nine alternate
+    outfits, 103102 and 106802 among them, the shared 500, 516, 517, 518 and 523,
+    which real plays to them like to anyone."""
     base = 500000000 + chara * 1000
     # THREE ranges. 5<chara>5xx and 5<chara>8xx are the costume/generic events
     # (see below); 5<chara>1xx from 113 up is the trainee's OWN story chain --
@@ -10151,7 +10883,7 @@ def _chara_random_stories(chara: int, trainee_card_id: int = 0) -> tuple:
     # had nothing to do with racing.
     rows = [r for r in rows if r["index"] - base not in
             (race_fatigue.FATIGUE_SUFFIX, race_fatigue.REPEATED_SUFFIX)]
-    mine = event_engine.card_event_title_keys(trainee_card_id) if trainee_card_id else None
+    mine = event_engine.card_event_title_keys(trainee_card_id) if trainee_card_id and by_title else None
     # No event data for this card (an outfit newer than character_event_data)
     # means no basis for deciding ownership. Filtering anyway would treat every
     # sibling's event as forbidden and leave the trainee with only the handful
@@ -10166,26 +10898,74 @@ def _chara_random_stories(chara: int, trainee_card_id: int = 0) -> tuple:
                  if event_engine.title_key(r["text"]) not in theirs)
 
 
+def _roll_chara_random(chara_info: dict, fired, calendar: bool = False) -> list:
+    """The trainee stories that open this turn: for each roll that hits, the (story_id, title)
+    list it may take one of. calendar: a fixed story already plays this turn."""
+    card_id, turn = chara_info.get("card_id") or 0, chara_info.get("turn") or 0
+    scenario_id = chara_info.get("scenario_id") or 0
+    stories = _chara_random_stories(card_id // 100, card_id, scenario_id > 5)
+    if scenario_id > 5:
+        return [[s for s in stories if s[0] not in fired]] if random.random() < _CHARA_RANDOM_CHANCE else []
+    if not 2 <= turn <= _SUPPORT_STOP_TURN or _is_camp_turn(turn):
+        return []
+    groups, outfit = {}, _outfit_stories(card_id // 100)
+    for story in stories:
+        sid, suffix = story[0], story[0] % 1000
+        if suffix >= 500 and (sid not in fired or suffix in _CHARA_RANDOM_REPEATS) \
+                and outfit.get(sid, card_id) == card_id \
+                and suffix not in _CHARA_RANDOM_ABSENT.get(scenario_id, ()):
+            groups.setdefault("outfit" if sid in outfit else _SHARED_BEAT_EVENT_IDS.get(suffix, 10000),
+                              []).append(story)
+    hits, roll = [], random.random()
+    column = 0 if turn < 13 else 1 if scenario_id in (1, 4) else 2
+    for group, chances in _CHARA_RANDOM_GROUPS.items():
+        chance = (_URA_CHANCE_10000 if (scenario_id, group) == (1, 10000) else chances)[column]
+        if 0 <= roll < chance and not calendar:
+            hits.append(groups.get(group, []))
+        roll -= chance
+    if turn >= _GOOD_CONDITION_FIRST_TURN and random.random() < _GOOD_CONDITION_CHANCE:
+        hits.append(groups.get(_GOOD_CONDITION_EVENT, []))
+    return hits
+
+
 def _maybe_fire_chara_random_event(full_state: dict, career_state: dict, response: dict,
-                                   force: bool = False) -> bool:
-    """Occasionally fire one of the trainee's own random story events, served
+                                   chained: bool = False, fixed: bool = False) -> bool:
+    """Open the turn with the trainee's own story events (_roll_chara_random), served
     (choices + effects) by the event engine and committed through the same
-    preview/commit path every dynamic event already uses. Each fires at most
-    once per career. force=True skips the rate roll (used when the turn NEEDS
-    an event to carry the goal-cleared banner)."""
-    if not force and random.random() >= _CHARA_RANDOM_CHANCE:
-        return False
+    preview/commit path every dynamic event already uses. chained: the last command was a race,
+    an outing or had an event of its own; careers 6-15 do not roll then. fixed: a fixed story of
+    hers is already queued for this turn. Returns whether the turn's coincidence is taken: by one
+    of these, or by the story of a calendar turn (523 leaves it free)."""
     chara_info = career_state["data"]["chara_info"]
-    card_id = chara_info.get("card_id") or 0
-    chara = card_id // 100
+    if chained and (chara_info.get("scenario_id") or 0) > 5:
+        return False
+    chara, turn = (chara_info.get("card_id") or 0) // 100, chara_info.get("turn")
     if not chara:
         return False
-    fired = set(full_state.get(event_engine.FIRED_EVENTS_KEY, []))
-    candidates = [(sid, title) for sid, title in _chara_random_stories(chara, card_id)
-                  if sid not in fired]
-    random.shuffle(candidates)
-    for sid, title in candidates:
-        ev = event_engine.resolve(sid, title, card_id)
+    chapters = career_state["data"].get(CHAPTER_FIRED_KEY) or ()
+    calendar = (chara_info.get("scenario_id") or 0) <= 5 and (
+        fixed or turn in _CALENDAR_TURNS.get(chara_info.get("scenario_id"), ()) or any(
+            t == turn and s in chapters
+            for s, t in career_branches.chapter_stories(chara) + tuple(_FIXED_UNSCHEDULED_STORIES.items())))
+    if (chara_info.get("scenario_id") or 0) <= 5 and not calendar and not _is_camp_turn(turn) \
+            and 2 <= (turn or 0) <= _SUPPORT_STOP_TURN and _maybe_fire_shared_beat(
+                full_state, career_state, response, _ACUPUNCTURE_SUFFIX, _ACUPUNCTURE_TURN_CHANCE):
+        return True
+    hits = _roll_chara_random(chara_info, full_state.get(event_engine.FIRED_EVENTS_KEY) or (), calendar)
+    took = [_serve_chara_random(full_state, chara_info, response, stories) for stories in hits]
+    return calendar or any(sid and _SHARED_BEAT_EVENT_IDS.get(sid % 1000) != _GOOD_CONDITION_EVENT for sid in took)
+
+
+def _serve_chara_random(full_state: dict, chara_info: dict, response: dict, candidates: list) -> int:
+    """Queue any one of these stories that has event data; its story_id, or 0."""
+    card_id = chara_info.get("card_id") or 0
+    chara = card_id // 100
+    fired = full_state.get(event_engine.FIRED_EVENTS_KEY) or []
+    for sid, title in random.sample(candidates, len(candidates)):
+        # careers 1-5: a story every outfit has is read from the first outfit's page. The alternate outfit's own data
+        # says the same on 431 of 460, has nothing on 5 (103402) and names skill points and conditions wrongly on 24.
+        page = card_id if (chara_info.get("scenario_id") or 0) > 5 or sid in _outfit_stories(chara) else chara * 100 + 1
+        ev = event_engine.resolve(sid, title, page)
         synthesized = False
         if not ev or not ev.get("choices"):
             # SHARED beats (Dance Lesson, ...) sit in this band but exist in no
@@ -10199,20 +10979,21 @@ def _maybe_fire_chara_random_event(full_state: dict, career_state: dict, respons
         # Serve under the story's REAL event id where a capture pins it (e.g.
         # Master Trainer/Dance Lesson 10000, the food event 7019) -- the client
         # stages these differently from a plain outing.
-        event_id = _shared_beat_event_id(sid % 1000, chara_info.get("turn"))
+        event_id = _global_event_id(sid) or _shared_beat_event_id(sid % 1000, chara_info.get("turn"))
         _queue_turn_event(response, full_state, event_engine.career_event_entry(
-            ev, event_id, sid, chara_id=chara,
-            support_card_id=0, play_timing=6))
+            ev, event_id, sid, chara_id=chara, support_card_id=0,
+            # careers 1-5: they open the next turn (257 of 257)
+            play_timing=6 if (chara_info.get("scenario_id") or 0) > 5 else 1))
         full_state[event_engine.FIRED_EVENTS_KEY] = list(fired) + [sid]
         ctx = {"event_id": event_id, "story_id": sid,
                "source": "chara", "source_id": card_id, "title": title,
-               "trainee_card_id": card_id}
+               "trainee_card_id": page}
         if synthesized:
             # nothing to re-resolve from at commit time -- carry the event
             ctx["event"] = ev
         _push_career_ctx(full_state, ctx)
-        return True
-    return False
+        return sid
+    return 0
 
 
 @functools.lru_cache(maxsize=2048)
@@ -10376,7 +11157,7 @@ def _secret_story_ids(card_id: int) -> frozenset:
 # The REAL event_id the official server sends for a secret event, harvested from
 # a capture -- same practice as the 7xx beat table below. Ours defaults to the
 # generic CHARA_EVENT_ID envelope; where a capture pins the real id, use it.
-#   501032114 'Report: A Clear Gaze' -> 11440   (`docs/tachyon switch`, seq 1192)
+#   501032114 'Report: A Clear Gaze' -> 11440   (recordings; tools/fidelity/start.py secrets)
 _SECRET_EVENT_IDS = {501032114: 11440}
 
 
@@ -10398,8 +11179,11 @@ def _maybe_fire_secret_event(full_state: dict, career_state: dict, response: dic
     card_id = chara_info.get("card_id") or 0
     fired = set(full_state.get(event_engine.FIRED_EVENTS_KEY, []))
     ctx = _secret_context(full_state, career_data)
+    # an "After the X" one is the race's own result story, see _earned_race_secret
     due = [(sid, title, ev) for sid, title, ev in _secret_events_for(card_id)
-           if sid not in fired and secret_events.is_eligible(ev, ctx)]
+           if sid not in fired and secret_events.is_eligible(ev, ctx)
+           and (_after_race_title(sid) is None
+                or scenarios.for_chara(chara_info).replaces_goal_race_event)]
     # GRADUATED win_g1 variants (Symboli Rudolf: 0-6 / 7 / 8 G1 wins) are one
     # event with three outcomes, and a `count` is 'at least', so once the top
     # one is due the weaker ones are due as well. Serve only the strongest --
@@ -10413,16 +11197,22 @@ def _maybe_fire_secret_event(full_state: dict, career_state: dict, response: dic
                if secret_events.win_g1_threshold(ev) in (None, best)]
     for sid, title, ev in due:
         ev = _resolve_reward_branch(ev, ctx)
+        if (chara_info.get("scenario_id") or 0) <= 5 and (CURRENT_ENDPOINT.get() or "").endswith("race_out"):
+            ev = _race_scaled(ev, chara_info)
         # The SAME id must go on the entry and on the context: the client
         # commits the choice under the event_id it was served, and
         # _career_event_from_ctx looks the event up by that id. Serving 11440
         # while registering 6000 lost the commit entirely -- the story played
         # and the branch animation ran, but no effect was ever applied, so the
         # objective never actually changed (live-reported 2026-09-04).
-        event_id = _SECRET_EVENT_IDS.get(sid, event_engine.CHARA_EVENT_ID)
+        event_id = (_global_event_id(sid) or
+                    _SECRET_EVENT_IDS.get(sid, event_engine.CHARA_EVENT_ID))
+        # Global: it closes the turn it is earned on, behind the race (3) or the command (6).
+        timing = 1 if (chara_info.get("scenario_id") or 0) > 5 else \
+            3 if (CURRENT_ENDPOINT.get() or "").endswith("race_out") else 6
         _queue_turn_event(response, full_state, event_engine.career_event_entry(
             ev, event_id, sid, chara_id=card_id // 100, support_card_id=0,
-            play_timing=1, chara_info=chara_info))
+            play_timing=timing, chara_info=chara_info))
         full_state[event_engine.FIRED_EVENTS_KEY] = list(fired) + [sid]
         event_ctx = {
             "event_id": event_id, "story_id": sid,
@@ -10439,6 +11229,21 @@ def _maybe_fire_secret_event(full_state: dict, career_state: dict, response: dic
         _push_career_ctx(full_state, event_ctx)
         return True
     return False
+
+
+def _race_scaled(ev: dict, chara_info: dict) -> dict:
+    """A secret story that closes a race pays like the race itself: its stats and
+    skill points take the deck's Race Bonus. Real: 12 of 12, at 30, 35 and 40%
+    (Speed +15 as +20 and +21, 20 skill points as 26, 27 and 28)."""
+    out = copy.deepcopy(ev)
+    for choice in out.get("choices") or ():
+        for part in [choice, *(choice.get("segments") or ())]:
+            for eff in [*(part.get("effects") or ()), *(e for o in part.get("outcomes") or () for e in o)]:
+                if eff.get("type") in ("speed", "stamina", "power", "guts", "wisdom", "all_stats",
+                                       "random_stats", "skill_points") and str(eff.get("value")).lstrip("+").isdigit():
+                    eff["value"] = f"+{_scale_race_reward(int(eff['value']), chara_info)}"
+    out["_branch_resolved"] = True      # the commit pays these numbers, not the page's
+    return out
 
 
 def _resolve_reward_branch(ev: dict, ctx) -> dict:
@@ -10473,11 +11278,14 @@ _EXTRA_TRAINING_CHANCE = 0.06    # user-supplied: after a SUCCESSFUL training
 # The acupuncturist ('Just an Acupuncturist, No Worries! ☆', the five-option
 # gamble). User-supplied: "very rare event (lets say 1/400 per turn)". Briefly
 # raised to 1/100 and then to 1.0 for live testing on 2026-07-28; restored to
-# the intended rarity at the user's request ("shes really rare"). At 1/400 only
-# ~16% of full careers ever meet her, which is the point.
+# the intended rarity at the user's request ("shes really rare"). Careers 6-15.
 _ACUPUNCTURE_CHANCE = 1 / 400
+# Global: she opens a turn, like the trainee's random stories and whatever the last command was
+# (313 in 151,450 open turns of careers that had not met her yet, bot logs; none met her twice).
+_ACUPUNCTURE_TURN_CHANCE = 1 / 484
 _EXTRA_TRAINING_SUFFIX = 715
 _ACUPUNCTURE_SUFFIX = 720
+_SHRINE_SUFFIX = 707
 
 
 # The REAL event_id the official server sends for each 7xx beat, harvested from
@@ -10498,10 +11306,10 @@ _ACUPUNCTURE_SUFFIX = 720
 #
 # ONLY capture-confirmed ids belong in here (harvested from every
 # (event_id, story_id) pair in all 23 UmaDumpy sessions + the 07-17 capture --
-# 193 distinct pairs; see harvest_event_ids.py). Suffixes whose id VARIES per
+# 193 distinct pairs; tools/fidelity/start.py event_ids checks them). Suffixes whose id VARIES per
 # trainee are excluded: the 'Before the X' / 'After the X' / reflection bands
 # (401, 408, 415, 416, 513, 514) each showed 2-4 different ids, so they are
-# genuinely per-trainee and cannot be mapped by suffix.
+# genuinely per-trainee and cannot be mapped by suffix (_global_event_id has them).
 #
 # 2026-09-08: the three real `captures/bot/20260905_*_icarus` sessions carry 77
 # (story_id, event_id) pairs for a Kitasan Black (chara 1068) career, which adds
@@ -10513,7 +11321,7 @@ _ACUPUNCTURE_SUFFIX = 720
 # 3112 (suffixes 513/514/515) and the whole 12526-12558 block (suffixes
 # 401-433, minus 409/410) appear under ZERO other presets, so they are
 # per-trainee ids in the same family as chara 1006's 11051-11066, and they
-# belong to the unsolved 11xxx/12xxx band, not here. That independently
+# belong to the 11xxx/12xxx band, not here. That independently
 # reproduces the earlier 23-session finding that 401/408/415/416/513/514 vary.
 _SHARED_BEAT_EVENT_IDS = {
     # --- trainee "special event" family: all five captured instances use 10000
@@ -10556,15 +11364,19 @@ _SHARED_BEAT_EVENT_IDS = {
     105: 3005,    # Summer Camp (Year 3) Begins!  (short id 4xx, per trainee)
     600: 3016,    # Ready for a Challenge
     601: 3017,    # Not This Time!
-    800: 3061,    # Swimsuit Power Unlocked!
     900: 4000,    # Self-Introduction
+    110: 5, 112: 7,   # Ending (Normal), Hot Spring Getaway
+    525: 10000, 526: 10000,
     # --- the 7xx band: each beat has its OWN id
     700: 7009,    # Sleep Deprived
     701: 7011,    # Well-Rested!
-    705: None,    # (placeholder: not captured)
+    705: 6000, 706: 6000,   # outings, like 702-704
+    707: 7012,    # Praying at the Shrine!
+    712: 7013,    # Slacking Off
     708: 7005,    # Victory!
     709: 7006,    # Solid Showing
     710: 7007,    # Defeat
+    712: 7013,    # Slacking Off
     713: 7014,    # Get Well Soon!
     714: 7015,    # Don't Overdo It!
     715: 7017,    # Extra Training
@@ -10574,23 +11386,18 @@ _SHARED_BEAT_EVENT_IDS = {
     720: 7020,    # Just an Acupuncturist, No Worries!
     722: 7023,    # Migraine Blues
     726: 6002,    # Claw Machine!
+    729: 6005,    # Claw Machine: Failure...
     731: 6007,    # Claw Machine: Success!
     732: 7044, 733: 7045,   # Inspiration -- YEAR 2; year 3 has its own ids,
                             # see _SHARED_BEAT_EVENT_IDS_YEAR3
     508: 7003,    # Race Fatigue
     509: 7004,    # After Repeated Races...
+    521: 7001,    # Night Owl
     522: 7002,    # Skin Troubles
     # --- outings genuinely DO use the generic 6000 (702/703/704 all captured)
     702: 6000, 703: 6000, 704: 6000,
 }
-_SHARED_BEAT_EVENT_IDS = {k: v for k, v in _SHARED_BEAT_EVENT_IDS.items()
-                          if v is not None}
-# Nothing is inferred any more: Fan Letter (507) was the one guess in here --
-# reasoned from the trainee "special event" family 500/506/510/511/520 all
-# being captured as 10000 -- and the 20260905 captures show it is really
-# 10001, so it moved into the factual table above. Kept as an empty hook so
-# a future un-captured id has an honest place to live.
-_SHARED_BEAT_EVENT_IDS_INFERRED: dict = {}
+
 
 
 # A beat that can fire in BOTH the Classic and the Senior year does not reuse
@@ -10601,7 +11408,8 @@ _SHARED_BEAT_EVENT_IDS_INFERRED: dict = {}
 # 7040/7044/7045 on turn 31 in 37 of 37 real Grand Live careers, 7041/7046/7047
 # on turn 55 in 39 of 39. Turn 49 is the Senior-year boundary, so that is the
 # split. (7040/7041 are the third member of the same trio; the suffix that
-# produces them is not in any capture, so they are not mapped here.)
+# produces them is not in any capture, so they are not mapped here.) The
+# recordings agree (tools/fidelity/start.py event_ids).
 _SHARED_BEAT_EVENT_IDS_YEAR3 = {732: 7046, 733: 7047}
 _YEAR3_FIRST_TURN = 49
 
@@ -10616,10 +11424,8 @@ def _shared_beat_event_id(suffix: int, turn=None) -> int:
     change id on the second firing (_SHARED_BEAT_EVENT_IDS_YEAR3); callers that
     cannot see a turn get the year-2 id, which is what they served before.
 
-    A beat outside the shared table gets the generic id: the trainee's own
-    chronological-chain beats have real per-trainee ids of their own, but the
-    formula behind them is not solved -- see the write-up above
-    event_engine.wire_story_id."""
+    A beat outside the shared table gets the generic id; _global_event_id knows
+    the trainee's own ones."""
     if suffix in _SHARED_BEAT_EVENT_IDS:
         try:
             late = turn is not None and int(turn) >= _YEAR3_FIRST_TURN
@@ -10628,13 +11434,16 @@ def _shared_beat_event_id(suffix: int, turn=None) -> int:
         if late and suffix in _SHARED_BEAT_EVENT_IDS_YEAR3:
             return _SHARED_BEAT_EVENT_IDS_YEAR3[suffix]
         return _SHARED_BEAT_EVENT_IDS[suffix]
-    return _SHARED_BEAT_EVENT_IDS_INFERRED.get(suffix, event_engine.CHARA_EVENT_ID)
+    return event_engine.CHARA_EVENT_ID
 
 
 # MEASURED (bot_logs): Extra Training fires on 5.93% of successful non-camp
 # trainings through turn 72 (2,648/44,625, which matches _EXTRA_TRAINING_CHANCE).
 # It fires on 0 of 5,183 successful trainings in turns 73-78, and on 0 of
 # 13,088 at camp.
+# (Real Global: 5,332 of 90,296 by now. Half of them
+# wait behind another event of the training and come in a check_event reply, so
+# exec_command replies alone show 3%: 162 first + 134 behind of 5,364 recorded.)
 _EXTRA_TRAINING_LAST_TURN = 72
 
 
@@ -10650,7 +11459,7 @@ def _maybe_fire_shared_beat(full_state: dict, career_state: dict, response: dict
     once_per_career=False is for beats the real game repeats: Extra Training
     fires 0-6 times per real career (bot_logs, 1,806 full careers: 0:480
     1:588 2:416 3:219 4:71 5:24 6:8), which fits an uncapped per-training roll.
-    The acupuncturist really is once per career (0:1641 1:165)."""
+    The acupuncturist really is once per career (298 of 3,026 met her, none twice)."""
     if random.random() >= chance:
         return False
     chara_info = career_state["data"]["chara_info"]
@@ -10665,24 +11474,21 @@ def _maybe_fire_shared_beat(full_state: dict, career_state: dict, response: dict
     if not master_data.query_one(
             "SELECT story_id FROM single_mode_story_data WHERE story_id=?", (sid,)):
         return False
-    # scenario_id -- Extra Training's top choice also carries a friendship
-    # gain with the scenario's own companion NPC (real capture/screenshot:
-    # "Friendship with Etsuko Otonashi +5", confirmed as the base scenario's
-    # Reporter -- single_mode_events.NPC_UNLOCKS target 103/chara 9003). Only
-    # scenario 1 (base/URA) is confirmed; other scenarios' equivalent
-    # companion (if any) isn't verified, so seasonal_event only adds the bond
-    # for scenario_id == 1 and flags the rest as unconfirmed rather than
-    # guessing a name/chara_id.
+    # scenario_id: Extra Training's top choice also raises a bond, whose
+    # depends on the career (event_engine.shared_event).
     context = dict(context or {}, scenario_id=chara_info.get("scenario_id"))
-    ev = event_engine.shared_event(suffix, card_id, context)
+    ev = event_engine.shared_event(suffix, card_id, context) or event_engine.resolve(
+        sid, event_engine.event_title(sid), card_id)
     if not ev or not ev.get("choices"):
         return False
     row = master_data.query_one(
         'SELECT text FROM text_data WHERE category=181 AND "index"=?', (sid,))
     event_id = _shared_beat_event_id(suffix)
     _queue_turn_event(response, full_state, event_engine.career_event_entry(
-        ev, event_id, sid, chara_id=chara,
-        support_card_id=0, play_timing=1))
+        ev, event_id, sid, chara_id=chara, support_card_id=0,
+        # The prayer and Extra Training (real Global: 193 of 193) close the turn just played.
+        play_timing=6 if suffix == _SHRINE_SUFFIX or (
+            suffix == _EXTRA_TRAINING_SUFFIX and region.CURRENT_REGION.get() == "global") else 1))
     full_state[event_engine.FIRED_EVENTS_KEY] = list(fired) + [sid]
     _push_career_ctx(full_state, {
         "event_id": event_id, "story_id": sid,
@@ -10696,8 +11502,10 @@ def _maybe_fire_shared_beat(full_state: dict, career_state: dict, response: dict
 
 
 def _next_outing_event(full_state: dict, chara_info: dict):
-    """The trainee's next un-fired outing/story event (story 50<chara>70x), in
-    chain order. Returns (event, story_id, chara_id, title) or None.
+    """The trainee's next un-fired outing/story event (story 50<chara>70x).
+    Returns (event, story_id, chara_id, title) or None. Any of them may come
+    next, except that 703 waits for 702 and 704 for 703 (297 real outings, 4
+    exceptions, first outings 702/705/706 85/64/70). Careers 6-15: chain order.
 
     Dead-ended by a `chain_end` outcome exactly like a support card's chain --
     trainee chains carry `ee` too (105101/105102 'catchingtheeveningblooms')."""
@@ -10706,7 +11514,11 @@ def _next_outing_event(full_state: dict, chara_info: dict):
     if event_engine.chain_ended(full_state, f"chara:{int(card_id)}"):
         return None
     chara = card_id // 100
-    for sid, title in event_engine.chara_outing_chain(card_id, chara):
+    chain = event_engine.chara_outing_chain(card_id, chara)
+    if (chara_info.get("scenario_id") or 0) <= 5:
+        chain = [x for x in random.sample(chain, len(chain))
+                 if x[0] % 1000 not in (703, 704) or x[0] - 1 in fired]
+    for sid, title in chain:
         if sid not in fired:
             ev = event_engine.resolve(sid, title, card_id)
             if ev:
@@ -10714,19 +11526,29 @@ def _next_outing_event(full_state: dict, chara_info: dict):
     return None
 
 
-_OUTING_CHANCE = 0.70
+_OUTING_CHANCE = 0.70       # careers 6-15, not measured there
+# A plain recreation always plays the trainee's outing or the claw machine, except on the turns
+# that end with the career's own story and after turn 72 (3,649 bot logs, camp left out: a story
+# after 2,691 of 2,697 recreations on the other turns, after 0 of 2,136 on these).
+_NO_OUTING_TURNS = {1: {3, 4, 13, 65}, 2: {2, 4, 5, 6, 41, 43, 48, 49, 50, 60, 65, 72},
+                    3: {2, 4, 18, 36, 50, 51, 57, 60, 69}, 4: {1},
+                    5: {1, 2, 13, 16, 18, 20, 29, 35, 43, 48, 60, 65, 67}}
 
 
-def _maybe_fire_outing_event(full_state: dict, career_state: dict, response: dict) -> bool:
-    """On recreation, sometimes queue the trainee's next outing/date event (6000),
+def _outing_plays_story(chara_info: dict, turn) -> bool:
+    """Whether a plain recreation on this turn has a story (outing or claw machine)."""
+    blocked = _NO_OUTING_TURNS.get(chara_info.get("scenario_id"))
+    return True if blocked is None else int(turn or 0) <= 72 and turn not in blocked
+
+
+def _maybe_fire_outing_event(full_state: dict, career_state: dict, response: dict, turn=None) -> bool:
+    """On recreation, queue the trainee's next outing/date event (6000),
     served from the event engine. Chains behind anything already queued this
     turn (see _queue_turn_event). Returns whether it fired."""
-    # MEASURED, not the server's roll (A1.1, sweep 2026-10-11): before turn 25
-    # (no claw machine) Unity Cup + Grand Live bot careers played the trainee
-    # outing 6000 on 122/172 recreations (71%). Replaces the old 0.55 x 0.5.
-    if random.random() >= _OUTING_CHANCE:
-        return False
     chara_info = career_state["data"]["chara_info"]
+    if random.random() >= (_OUTING_CHANCE if (chara_info.get("scenario_id") or 0) > 5 else 1) \
+            or not _outing_plays_story(chara_info, turn):
+        return False
     pick = _next_outing_event(full_state, chara_info)
     if not pick:
         return False
@@ -10775,11 +11597,14 @@ def _push_career_ctx(full_state: dict, ctx: dict) -> None:
 
 
 def _career_ctx_for(full_state: dict, event_id) -> dict:
-    """The queued context for the event the client is asking about (oldest
-    match wins -- events are played in the order they were queued)."""
-    for ctx in full_state.get(CAREER_CTX_QUEUE_KEY) or ():
-        if ctx.get("event_id") == event_id:
-            return ctx
+    """The queued context for the event the client is asking about: the one on
+    screen when two wait under one id (an outing and a story of the next turn,
+    both 6000 -- 3 of ~500 driven careers previewed and paid the other one),
+    else the oldest."""
+    waiting = [ctx for ctx in full_state.get(CAREER_CTX_QUEUE_KEY) or () if ctx.get("event_id") == event_id]
+    if waiting:
+        shown = {e.get("story_id") for e in full_state.get(DISPLAY_EVENT_KEY) or () if e.get("event_id") == event_id}
+        return next((ctx for ctx in waiting if ctx.get("story_id") in shown), waiting[0])
     legacy = full_state.get(event_engine.CAREER_EVENT_CTX_KEY) or {}
     return legacy if legacy.get("event_id") == event_id else {}
 
@@ -10799,7 +11624,9 @@ def _career_ctx_pending(full_state: dict, event_id) -> bool:
     card's event (live-reported: "Fortune Favors the Friends!"'s screen
     showing Super Creek's "Have a Second Helping!" payout). Producers that
     share a wire id across many real events must check this before firing
-    and skip (as if the rate roll simply missed) rather than collide."""
+    and skip (as if the rate roll simply missed) rather than collide. The real
+    server never sends two either: 0 of 46,037 turns with a 10002 hold a second
+    one or a 20000 (bot logs)."""
     return any(c.get("event_id") == event_id
               for c in full_state.get(CAREER_CTX_QUEUE_KEY) or ())
 
@@ -10854,7 +11681,10 @@ def _career_event_from_ctx(full_state: dict, event_id=None):
     if ctx.get("source") == "inline":
         return ctx.get("event"), ctx
     if ctx.get("source"):
-        return event_engine.resolve_source(ctx["source"], ctx.get("source_id"), ctx.get("title")), ctx
+        ev = event_engine.resolve_source(ctx["source"], ctx.get("source_id"), ctx.get("title"))
+        if ev is None and ctx["source"] == "chara":  # served by its Japanese title: resolve() knows that one too
+            ev = event_engine.resolve(ctx.get("story_id") or 0, ctx.get("title"), ctx.get("trainee_card_id"))
+        return ev, ctx
     sid = ctx.get("story_id")   # legacy ctx (pre-source)
     if not sid:
         return None, ctx
@@ -10874,7 +11704,7 @@ def _announce_due_passive_goals(response: dict, full_state: dict, career_state: 
     crossed by the race that pays the fans, and four of the five grade tallies
     have a qualifying race available on the deadline turn itself (Oguri Cap and
     Agnes Digital turn 60, Tamamo Cross 49, Matikanetannhauser 24). Clearing a
-    goal that way announced nothing and paid neither the +3 stats nor the +24
+    goal that way announced nothing and paid neither the stats nor the
     SP. `acted_turn` is the turn the player acted on -- exec_command's
     current_turn, or the race's own turn on the race path.
 
@@ -10886,17 +11716,12 @@ def _announce_due_passive_goals(response: dict, full_state: dict, career_state: 
    
     TIMING, and this is subtle: the goal announces at the END of its deadline
     turn -- after the player takes their action ON that turn -- NOT on
-    arriving at it. Official capture 20260728_151855:
-        tx 0083  check_event   arrive at turn 24        -> no event
-        tx 0084  exec_command  current_turn=24 (rest)   -> the rest event
-        tx 0085  check_event   still turn 24, ps 5      -> Goal Achieved
+    arriving at it (15 of 15 recorded, tools/fidelity/start.py goal_pay),
     so the gate is the turn being ACTED ON, which is the request's
     current_turn. Using chara_info['turn'] here fires a turn early, because
     our exec_command advances the turn within this same response while the
     official server advances it one step later in the chain (live-reported:
-    "it plays 1 turn early"). Fans were already over the line at turn 23 in
-    that capture and it still waited for 24, so crossing-turn is wrong too
-    (#12 fired early, #23 fired four turns late).
+    "it plays 1 turn early"). Crossing the line earlier does not move it.
     """
     try:
         ci_goal = career_state["data"]["chara_info"]
@@ -10915,19 +11740,20 @@ def _announce_due_passive_goals(response: dict, full_state: dict, career_state: 
             entry = _goal_achieved_event(full_state, ci_goal, due[-1][1])
             if entry:
                 _record_goal_announced(full_state, due[-1][1])
-                # Clearing a goal PAYS -- capture-measured across the whole
-                # session: the only all-five stat bumps in it both follow a
-                # show_clear event, and this one paid exactly +3 to all five
-                # and +24 SP when the event resolved (turn 24 -> 25 in tx
-                # 0085 -> 0086). Bound to the event via the ctx queue so it
-                # lands on this screen and not a later one (the #17 rule).
+                # Clearing a goal PAYS (see _GOAL_CLEAR_STATS), at the Race
+                # Bonus of the turn acted on. Bound to the event via the ctx
+                # queue so it lands on this screen and not a later one (the
+                # #17 rule).
+                at = {**ci_goal, "turn": turn_acted}
+                stats = _scale_race_reward(_GOAL_CLEAR_STATS, at, full_state)
+                sp = _scale_race_reward(_GOAL_CLEAR_SP, at, full_state)
                 _push_career_ctx(full_state, {
                     "event_id": entry["event_id"], "story_id": entry["story_id"],
                     "source": "inline", "source_id": 0, "title": "Goal Achieved",
                     "trainee_card_id": ci_goal.get("card_id"),
                     "event": {"choices": [{"effects": [
-                        {"type": "all_stats", "value": f"+{_GOAL_CLEAR_STATS}"},
-                        {"type": "skill_points", "value": f"+{_GOAL_CLEAR_SP}"}]}]}})
+                        {"type": "all_stats", "value": f"+{stats}"},
+                        {"type": "skill_points", "value": f"+{sp}"}]}]}})
                 # FRONT, but only over a SCENARIO event: McQueen's turn-24 goal
                 # shares a beat with the turn-25 New Year's event and must play
                 # BEFORE it (user-confirmed, and the capture's order too);
@@ -10952,7 +11778,8 @@ def _announce_due_passive_goals(response: dict, full_state: dict, career_state: 
                 # tx 0084 action -> tx 0085 Goal Achieved -> tx 0086 New
                 # Year's). Park it in its own slot, which _drain_pending serves
                 # ahead of both queues, so it is always the VERY NEXT event
-                # after whatever the turn's own action is showing.
+                # after whatever the turn's own action is showing (recordings:
+                # 13 of 13, tools/fidelity/start.py goal_pay).
                 shown_now = response["data"].get("unchecked_event_array") or []
                 shown_id = shown_now[0].get("event_id") if shown_now else None
                 is_scenario_shown = shown_id is not None and any(
@@ -10967,6 +11794,20 @@ def _announce_due_passive_goals(response: dict, full_state: dict, career_state: 
                 _mark_goal_progress(response, ci_goal, history, due[-1][1], full_state)
     except Exception:
         log.exception("passive-goal announcement failed; skipping")
+
+
+# "Golshi the Fickle Maiden": Gold Ship picks this turn's training. One facility stays open, the others keep their
+# partners and preview, and only the reply that ends the story lists them as disabled (2 of 2 real).
+_ONE_FACILITY_STORIES = frozenset({501007525})
+
+
+def _open_one_facility(home_info: dict) -> list:
+    """Close every facility but one, drawn at random. Returns the closed command ids."""
+    rows = [c for c in home_info.get("command_info_array") or () if c.get("command_type") == 1 and c.get("is_enable")]
+    keep = random.choice(rows) if rows else None
+    for c in rows:
+        c["is_enable"] = int(c is keep)
+    return sorted(c["command_id"] for c in rows if c is not keep)
 
 
 def _command_disabled(home_info, payload: dict) -> bool:
@@ -11001,11 +11842,9 @@ def handle_exec_command(payload: dict) -> dict:
     # duel event id (no command_id) for every choice's win/lose reward. Return the
     # choice_reward_array only (no chara_info change -- nothing is applied yet).
     if payload.get("event_id") == single_mode_events.DUEL_EVENT_ID:
-        ctx = full_state.get(single_mode_events.DUEL_CTX_KEY) or {}
-        options = ctx.get("stat_options") or single_mode_events.duel_stat_options(
-            full_state.get(single_mode_events.VERSUS_LEVEL_KEY, 1))
         return {"response_code": 1, "data_headers": {"result_code": 1, "notifications": {}},
-                "data": {"choice_reward_array": single_mode_events.duel_preview(options)}}
+                "data": {"choice_reward_array": single_mode_events.duel_preview(
+                    full_state.get(single_mode_events.DUEL_CTX_KEY) or {})}}
 
     # DYNAMIC CAREER EVENT preview: exec_command(event_id, no command_id) asks for
     # each choice's rewards -- serve them from the engine, apply nothing (the
@@ -11020,7 +11859,7 @@ def handle_exec_command(payload: dict) -> dict:
             return {"response_code": 1, "data_headers": {"result_code": 1, "notifications": {}},
                     "data": {"choice_reward_array": event_engine.choice_reward_array(
                         ev, ci, dcid, partner, chances,
-                        source_card_id=_event_source_card(ctx))}}
+                        source_card_id=_event_source_card(ctx), full_state=full_state)}}
 
     # STALE CLIENT CACHE. Everything past this point ACTS on the run -- it
     # banks stat gains, burns energy, fires this turn's schedule and advances
@@ -11096,6 +11935,11 @@ def handle_exec_command(payload: dict) -> dict:
         friendship_bonus=_friendship_bonus(full_state, chara_before),
         specialty_bonus=_specialty_bonus(full_state, chara_before),
         full_state=full_state)
+    if response is None:
+        # The real client sends types 1, 3, 7 and 8 only (all of 11,206 requests).
+        log.warning("exec_command refused: unknown command %s/%s type %s", payload.get("command_id"),
+                    payload.get("command_group_id"), payload.get("command_type"))
+        return refuse()
     full_state[single_mode_events.UNLOCKED_NPCS_KEY] = unlocked
 
     # GRAND LIVE: bank the performance tokens for the facility just trained.
@@ -11124,7 +11968,8 @@ def handle_exec_command(payload: dict) -> dict:
     # If the player trained Happy Meek's facility on a duel turn, queue the
     # 3-choice duel event -- the client plays it, previews via exec_command(event),
     # then commits via get_choice_reward. (Still suppressed outright on an unlock
-    # turn -- she shouldn't duel the same turn she's introduced.)
+    # turn -- she shouldn't duel the same turn she's introduced -- and after a
+    # failed training: 0 of 2 real ones.)
     cmd = payload.get("command_id")
     # The stat an event's "last trained stat" reward hits (event_engine).
     if _COMMAND_TRAINED_STAT.get(cmd):
@@ -11135,21 +11980,24 @@ def handle_exec_command(payload: dict) -> dict:
     meek_fac = _happy_meek_facility(
         payload.get("current_turn"), full_state,
         career_state["data"].get("chara_info"))
-    if not scheduled and cmd is not None and meek_fac is not None and cmd == meek_fac:
+    if (not scheduled and cmd is not None and meek_fac is not None and cmd == meek_fac
+            and not (response.get("data") or {}).get("_training_failed")):
         vlevel = full_state.get(single_mode_events.VERSUS_LEVEL_KEY, 1)
-        options = single_mode_events.duel_stat_options(vlevel)
         duel_ci = career_state["data"]["chara_info"]
-        entry = single_mode_events.duel_event_entry(options, duel_ci, vlevel)
-        # duel_stat_options(vlevel) is a pure function of vlevel (no
-        # randomness), so the get_choice_reward preview branch can just
-        # recompute it the same way -- no ctx needed there. Event_id/story
-        # are fixed and a duel repeats across the career, so once_key must
-        # vary per occurrence (turn).
+        entry = single_mode_events.duel_event_entry(
+            single_mode_events.duel_options(_COMMAND_TRAINED_STAT[cmd]), duel_ci, vlevel)
+        # What the get_choice_reward preview shows.
+        full_state[single_mode_events.DUEL_CTX_KEY] = {
+            "versus_level": vlevel,
+            "options": [[c["gain_select_id_index"], c["select_icon"]]
+                        for c in entry["event_contents_info"]["choice_array"]]}
+        # Event_id/story are fixed and a duel repeats across the career, so
+        # once_key must vary per occurrence (turn).
         _emit_turn_event(response, full_state, career_events.Event(
             event_id=single_mode_events.DUEL_EVENT_ID, story_id=entry.get("story_id"),
             raw=entry, once_key=f"duel:{duel_ci.get('turn')}",
             priority=career_events.PRIO_SPECIAL, resolver="duel", source="duel",
-            payload={"stat_options": options, "versus_level": vlevel}))
+            payload={"versus_level": vlevel}))
 
     # TRAINING FAILURE (non-wit): queue the Top/Bottom infirmary event and stash
     # its context; the penalty is applied when the player commits via
@@ -11158,10 +12006,11 @@ def handle_exec_command(payload: dict) -> dict:
     rdata = response.get("data", {})
     training_failed = bool(rdata.get("_training_failed"))
     if rdata.pop("_training_failed", False):
-        worst = rdata.pop("_training_worst", False)
         fail_ci = career_state["data"]["chara_info"]
         player_chara = (fail_ci.get("card_id") or 0) // 100
-        eid = single_mode_events.WORST_FAIL_EVENT if worst else single_mode_events.NORMAL_FAIL_EVENT
+        eid = single_mode_events.roll_fail_event(
+            rdata.pop("_training_fail_rate"), cmd in _CAMP_BASE_BY_ID, fail_ci.get("scenario_id") or 0)
+        worst = eid in single_mode_events.WORST_FAIL_EVENTS
         stat = _COMMAND_TRAINED_STAT.get(cmd)
         # FAIL_CTX_KEY is kept (not just Event.payload) because the
         # get_choice_reward PREVIEW endpoint (a separate request, before the
@@ -11170,8 +12019,11 @@ def handle_exec_command(payload: dict) -> dict:
         # would mis-preview every non-speed facility's failure.
         full_state[single_mode_events.FAIL_CTX_KEY] = {
             "event_id": eid, "worst": worst, "stat": stat}
-        entry = single_mode_events.failure_event_entry(eid, player_chara, worst)
-        # Only 2 possible event_ids, reused every failure -- once_key must
+        # the Top choice's select_index 2 is only for careers without a
+        # recording: a real worst failure serves 1 (34 of 34)
+        entry = single_mode_events.failure_event_entry(
+            eid, player_chara, worst and fail_ci.get("scenario_id", 0) > 5)
+        # Only a few possible event_ids, reused every failure -- once_key must
         # vary per occurrence (turn) or emit() would dedupe a later failure
         # of the same severity away as "already fired".
         _emit_turn_event(response, full_state, career_events.Event(
@@ -11180,7 +12032,7 @@ def handle_exec_command(payload: dict) -> dict:
             priority=career_events.PRIO_SPECIAL, resolver="training_failure",
             source="training_failure", payload={"worst": worst, "stat": stat}))
     else:
-        rdata.pop("_training_worst", None)
+        rdata.pop("_training_fail_rate", None)
 
     # SLACKER no-show -> her 'Slacking Off' story, so the turn visibly goes to
     # the condition instead of the training just producing nothing.
@@ -11194,8 +12046,7 @@ def handle_exec_command(payload: dict) -> dict:
     # would have gone first -- and hence its position ABOVE every other
     # producer in this handler.
     #
-    # Ack-only: the energy the wasted turn costs is already applied inline by
-    # the training builder, and paying it again here would double-charge.
+    # Acknowledging it costs one mood (the real case went from 4 to 3).
     if rdata.pop("_slacked", False):
         ci_slack = career_state["data"]["chara_info"]
         chara_slack = (ci_slack.get("card_id") or 0) // 100
@@ -11208,10 +12059,14 @@ def handle_exec_command(payload: dict) -> dict:
         # It stays because a title without a story row is what softlocked the
         # debut twice: serving one tells the client to play a missing asset.
         if chara_slack and _story_exists(story):
-            _queue_turn_event(response, full_state, _scenario_event_entry(
+            entry = _scenario_event_entry(
                 _shared_beat_event_id(suffix, ci_slack.get("turn")), story,
-                play_timing=6, choices=[_ack_choice()], chara_id=chara_slack),
-                front=True)
+                play_timing=6, choices=[_ack_choice()], chara_id=chara_slack)
+            _queue_turn_event(response, full_state, entry, front=True)
+            _push_career_ctx(full_state, {
+                "event_id": entry["event_id"], "story_id": story, "source": "inline", "source_id": 0,
+                "title": event_engine.event_title(story) or "", "trainee_card_id": ci_slack.get("card_id"),
+                "event": {"choices": [{"effects": [{"type": "mood", "value": "-1"}]}]}})
 
     # REST flavor event: Rest plays a visible cutscene (Well-Rested! / Sleep
     # Deprived / All Refreshed). The energy is NOT applied yet -- it's the event's
@@ -11269,10 +12124,9 @@ def handle_exec_command(payload: dict) -> dict:
                 priority=career_events.PRIO_SPECIAL, source="hint_reveal"))
 
     # FACILITY LEVEL-UP: the Director's 'Training Level Up!' event (400000005,
-    # slot 1024 -- both verbatim from the user's own fresh real capture, txn
-    # 0028), fired the training that completed the 4th successful session.
-    # Pure story banner, no reward (not in EVENT_EFFECTS) -- no resolver
-    # needed. Fixed event_id/story repeat across facilities/turns, so
+    # one event id per facility), fired the training that completed the 4th
+    # successful session. Pure story banner, no reward (not in EVENT_EFFECTS) --
+    # no resolver needed. Fixed event_id/story repeat across turns, so
     # once_key must vary per occurrence (turn) same as the other fixed-id
     # families above.
     leveled_command = rdata.pop("_facility_leveled", False)
@@ -11413,7 +12267,8 @@ def handle_exec_command(payload: dict) -> dict:
             log.exception("unique skill level event queue failed; skipping")
     # DIRECTOR'S FAN randoms -- only once Akikawa's gauge is maxed
     try:
-        _maybe_fire_director_fan(full_state, career_state, response)
+        if region.CURRENT_REGION.get() != "global":
+            _maybe_fire_director_fan(full_state, career_state, response)
     except Exception:
         log.exception("director's fan event failed; skipping")
     # NEGATIVE CONDITION procs (Night Owl etc.) get their own event
@@ -11523,7 +12378,12 @@ def handle_exec_command(payload: dict) -> dict:
         #
         # A secret event still TAKES the turn's slot -- the coincidence roll is
         # skipped when one fires, which is what the old elif chain expressed.
-        if _maybe_fire_secret_event(full_state, career_state, response):
+        # An outing with a partner is no coincidence either: it always plays, first,
+        # and the secret event follows it (real: 114 of 114 Light Hello outings).
+        # On Global the story roll is its own step after all of these.
+        glob = region.CURRENT_REGION.get() == "global"
+        secret = _maybe_fire_secret_event(full_state, career_state, response)
+        if secret and payload.get("command_group_id") != _OUTING_COMMAND_GROUP:
             pass
         elif payload.get("command_group_id") == _OUTING_COMMAND_GROUP:
             # PAL/GROUP OUTING: recreation spent WITH a specific partner
@@ -11535,11 +12395,12 @@ def handle_exec_command(payload: dict) -> dict:
             scenario_beat = scenarios.for_chara(ci_out).partner_outing(
                 full_state, ci_out, sel, payload.get("current_turn"))
             card_id = _card_for_partner(full_state, ci_out, sel)
-            if ((card_id is None or not _queue_outing_event(
+            if (((card_id is None or not _queue_outing_event(
                     response, full_state, career_state, card_id, sel,
                     payload.get("current_turn"))) and not scenario_beat) \
-                    or scenarios.for_chara(ci_out).support_event_after_outing:
-                _maybe_fire_support_event(full_state, career_state, response)
+                    or scenarios.for_chara(ci_out).support_event_after_outing) and not glob and not secret:
+                if not _maybe_fire_chara_random_event(full_state, career_state, response, True):
+                    _maybe_fire_support_event(full_state, career_state, response)
         elif payload.get("command_group_id") in _RECREATION_GROUPS or payload.get("command_type") == 3:
             # Recreation (the URA riverbank outing) is where the trainee's date
             # events AND support-card date events fire -- roll a mix so it isn't
@@ -11550,17 +12411,30 @@ def handle_exec_command(payload: dict) -> dict:
             # deliberately NOT here -- the claw machine does not occur at camp
             # (user-confirmed).
             rec_turn = payload.get("current_turn")
+            # A shrine outing with a bad condition starts with a prayer for it (5 of 5 recorded).
+            ci_out = career_state["data"]["chara_info"]
+            if (response["data"].get("command_result") or {}).get("command_id") == _OUTING_SHRINE \
+                    and (ci_out.get("scenario_id") or 0) <= 5 \
+                    and conditions.any_negative(ci_out):
+                _maybe_fire_shared_beat(full_state, career_state, response, _SHRINE_SUFFIX, 1.0,
+                                        once_per_career=False)
             # _crane_available is checked HERE, not just inside _queue_crane_game:
             # once the career's crane is spent, a winning roll used to take this
             # branch, queue nothing, and leave the outing with no event at all.
             if (random.random() < _CRANE_CHANCE and not _is_camp_turn(rec_turn)
                     and (rec_turn or 0) >= _CRANE_FIRST_TURN
+                    and _outing_plays_story(career_state["data"]["chara_info"], rec_turn)
                     and _crane_available(full_state)):
                 _queue_crane_game(response, full_state, career_state)
+                fired = True
             else:
-                fired = _maybe_fire_outing_event(full_state, career_state, response)
-                if not fired:
-                    _maybe_fire_support_event(full_state, career_state, response)
+                fired = _maybe_fire_outing_event(full_state, career_state, response, rec_turn)
+            # The next turn opens as after any command: a support event follows 26-41% of real
+            # outings, story or not. Careers 6-15 keep it as the outing's replacement.
+            fired = fired and (career_state["data"]["chara_info"].get("scenario_id") or 0) > 5
+            if not glob and not _maybe_fire_chara_random_event(full_state, career_state, response, True) \
+                    and not fired:
+                _maybe_fire_support_event(full_state, career_state, response)
         elif cmd is not None and cmd != _RACE_COMMAND_ID:
             # A training turn's coincidence is either a PAL/GROUP card in the
             # trained facility (its first-meeting event, an outing-unlock roll
@@ -11572,8 +12446,8 @@ def handle_exec_command(payload: dict) -> dict:
             # never scans, so they need their own roll. Extra Training's stat
             # is the facility just trained.
             trained_stat = _COMMAND_TRAINED_STAT.get(cmd)
-            if _maybe_fire_shared_beat(full_state, career_state, response,
-                                       _ACUPUNCTURE_SUFFIX, _ACUPUNCTURE_CHANCE):
+            if (career_state["data"]["chara_info"].get("scenario_id") or 0) > 5 and _maybe_fire_shared_beat(
+                    full_state, career_state, response, _ACUPUNCTURE_SUFFIX, _ACUPUNCTURE_CHANCE):
                 pass
             elif (trained_stat and not training_failed
                   and not _is_camp_turn(payload.get("current_turn"))
@@ -11581,7 +12455,7 @@ def handle_exec_command(payload: dict) -> dict:
                   and _maybe_fire_shared_beat(
                       full_state, career_state, response, _EXTRA_TRAINING_SUFFIX,
                       _EXTRA_TRAINING_CHANCE, {"stat": trained_stat},
-                      once_per_career=False)):
+                      once_per_career=False) and not glob):
                 # User-confirmed 2026-08-24: Extra Training must NOT fire
                 # during summer camp (same "no chain-style coincidences during
                 # camp" rule the crane game and support chains already follow
@@ -11589,13 +12463,17 @@ def handle_exec_command(payload: dict) -> dict:
                 # facility ids (601-605) are covered by _COMMAND_TRAINED_STAT
                 # same as the base ids, so trained_stat resolved fine and
                 # nothing here previously excluded the roll.
-                pass
+                _maybe_fire_chara_random_event(full_state, career_state, response, True)
             # (SECRET events are no longer part of this chain -- they are
             # checked for every command at the top of this block.)
-            elif not _maybe_fire_pal_training_event(full_state, career_state, response,
-                                                    pal_partners, pal_command):
-                if not _maybe_fire_chara_random_event(full_state, career_state, response):
+            else:
+                pal = _maybe_fire_pal_training_event(full_state, career_state, response,
+                                                     pal_partners, pal_command)
+                if not glob and not _maybe_fire_chara_random_event(
+                        full_state, career_state, response, pal) and not pal:
                     _maybe_fire_support_event(full_state, career_state, response)
+        if glob:
+            _maybe_fire_turn_story(full_state, career_state, response)
     except Exception:
         log.exception("dynamic event firing failed (skipped)")
 
@@ -11628,7 +12506,12 @@ def handle_exec_command(payload: dict) -> dict:
         player_chara = (career_state["data"]["chara_info"].get("card_id") or 0) // 100
         shown = response["data"].get("unchecked_event_array")
         unlock = next((e for e in pending if single_mode_events.npcs_unlocked_by(e)), None)
-        if unlock is not None:
+        if unlock is not None and shown and shown[0].get("play_timing") == 6:
+            # Real URA: a hint, appraisal or rest result of the same turn leads (10 of 10).
+            full_state.setdefault(single_mode_events.EXTRA_EVENTS_KEY, [])[:0] = [
+                single_mode_events.event_entry(e, player_chara) for e in pending]
+            pending = []
+        elif unlock is not None:
             # An NPC-unlock cutscene must play ON ITS OWN TURN, in its own
             # right -- if it only claims the display slot when nothing else
             # wants it, it lingers in the queue and finally surfaces after
@@ -11684,6 +12567,7 @@ def handle_exec_command(payload: dict) -> dict:
     # out of order next turn) -- exactly the reported "recreation event
     # skipped, goal and concert scrambled" sequence.
     try:
+        _played_turn_first(response, full_state, career_state["data"]["chara_info"])
         _poll_career_events(response, full_state, career_state, payload,
                             endpoint="exec_command")
     except Exception:
@@ -11844,33 +12728,26 @@ _BOND_GAIN_PER_TRAINING = 7
 _PAL_BOND_GAIN_PER_TRAINING = 4
 _BOND_MAX = 100
 # Scenario NPCs build bond too, just slower: +2 per training in their facility
-# (capture-measured for the Director and the Reporter; Meek shares the rule).
-_NPC_TARGET_IDS = {102, 103, 2001}
+# (Director, reporter, Unity Cup's 106, Grand Live's 108; Happy Meek gains none).
+_NPC_TARGET_IDS = {102, 103, 2001}          # the ones every career starts with
 _NPC_BOND_GAIN = 2
 APPRAISAL_CTX_KEY = "appraisal_ctx"   # {'target_id', 'event_id', 'amount', 'stat'}
 _APPRAISAL_CHANCE = 0.25              # per training with 102/103 in the facility
-# ...measured per NPC instead, for the two that have it. Every full-body
-# capture's training in the facility the NPC stood in (home_info of the
-# response before the exec_command): the Director appraised on 34 of 46, the
-# Reporter on 46 of 56 -- and 19 of the 22 misses are turns where a support
-# card's own training event took the slot. 0.25 left the higher bond tiers
-# (1008-1010, 202062-064, ...) all but unreachable: none fired in 72 smoke
-# careers, against 175 / 46 / 49 Reporter tier-2..4 acks in 147 real Unity Cup
-# careers. Other appraisers (Beyond Dreams' advisor) keep 0.25.
+# ...measured per NPC instead. The Director and the Reporter appraise after
+# EVERY successful training with them in the facility: 360 of 364 real Global
+# trainings (the 4 misses had another event), in 1 of 5 one event later than
+# the training's own reply. Other appraisers (Beyond Dreams' advisor) keep 0.25.
 # UAF's Ryoka (111) appraises after EVERY successful training with her
 # (headless captures, every one).
 # Ramen's NPC Tazuna (101) and Onsen's NPC Kiyoko (114) appraise after EVERY
 # training with them too: 10/10 and 9/9 real (sweep 2026-10-11).
-_APPRAISAL_CHANCE_BY_NPC = {102: 34 / 46, 103: 46 / 56, 111: 1.0, 101: 1.0, 114: 1.0}
-# The Director in Onsen (12) and Ramen (14) appraised on 37 of 37 real
-# trainings with her (sweep 2026-10-11); user-approved as every training.
-_APPRAISAL_CHANCE_BY_SCENARIO_NPC = {(12, 102): 1.0, (14, 102): 1.0}
+# Unity Cup's Riko (106): 44 of 46 real trainings with her.
+# Grand Live's NPC Light Hello (108) too: 5 of 5.
+_APPRAISAL_CHANCE_BY_NPC = {101: 1.0, 102: 1.0, 103: 1.0, 106: 1.0, 108: 1.0, 111: 1.0, 114: 1.0}
 
 
 def _appraisal_chance(scenario_id, target_id) -> float:
-    return _APPRAISAL_CHANCE_BY_SCENARIO_NPC.get(
-        (scenario_id, target_id),
-        _APPRAISAL_CHANCE_BY_NPC.get(target_id, _APPRAISAL_CHANCE))
+    return _APPRAISAL_CHANCE_BY_NPC.get(target_id, _APPRAISAL_CHANCE)
 
 
 @career_events.resolver("appraisal")
@@ -11898,24 +12775,10 @@ def _resolve_appraisal(full_state, chara_info, event, choice_number, **kw):
     if tid:
         _ensure_npc_eval(chara_info, tid)
         _set_bond(chara_info, tid, min(_BOND_MAX, _bond_of(chara_info, tid)
-                                       + single_mode_events.appraisal_bond_gain(tid)))
+                                       + conditions.event_npc_bond(
+                                           chara_info, tid, single_mode_events.appraisal_bond_gain(tid))))
     not_up = [c for c in not_up if c]
     return {"not_up": not_up} if not_up else {}
-
-# chara_ids that are ALSO a scenario NPC gated behind a story-unlock event (see
-# single_mode_events.NPC_UNLOCKS) -- currently just Light Hello (9008, Grand
-# Live's own mascot, unlocked by event 202002). A handful of these NPCs (9001
-# Tazuna, 9004, 9006, ...) are separately real ownable support cards, but only
-# Light Hello's chara_id collides with one that's ALSO gated by NPC_UNLOCKS --
-# computed from that dict rather than hardcoded so a future gated NPC with a
-# real card is covered automatically.
-# SUPERSEDED by Scenario.gated_npc_charas(). Deriving the set from every
-# scenario's unlock table at once made the gate global: Light Hello's card was
-# hidden in URA too, where 202002 never fires and nothing would ever have
-# released her. Kept only as the union, for reference.
-_GATED_NPC_CHARA_IDS = frozenset(
-    chara_id for unlocks in single_mode_events.NPC_UNLOCKS.values()
-    for _, chara_id in unlocks)
 
 
 def _deck_position_for_chara(chara_info: dict, chara_id: int):
@@ -11928,7 +12791,7 @@ def _deck_position_for_chara(chara_info: dict, chara_id: int):
 
 
 def _hide_ungated_support_card_rows(chara_info: dict) -> None:
-    """A deck position whose card's character is one of _GATED_NPC_CHARA_IDS
+    """A deck position whose card's character is one of the career's gated_npc_charas()
     must not appear as a training partner before that character's own
     story-unlock event fires -- same rule as her NPC-band row.
 
@@ -12121,13 +12984,12 @@ _MAX_HINT_LEVEL = 5              # the ladder _HINT_SP_DISCOUNT tops out at
 # card's own pool, so the odds are the card's rather than a flat constant:
 # Tokai Teio's SSR has nine skill groups and one stat group, i.e. 1-in-10.
 #
-# _HINT_STAT_VARIANT_CHANCE / _HINT_STAT_VARIANT below are the FALLBACK for a
+# _HINT_STAT_VARIANT below is the FALLBACK for a
 # card with no rows at all (pals and group cards -- 30052 has none, and
 # GameTora confirms cards without hints roll an aptitude-based one instead).
 # The master rows agree with the user-supplied speed values exactly (+6 speed,
 # +2 power) and disagree for the others -- a guts card pays +6 stamina / +2
 # guts, a wit card +6 wit / +5 skill points -- so the per-card table wins.
-_HINT_STAT_VARIANT_CHANCE = 0.25
 _HINT_STAT_VARIANT = {
     "speed": [("speed", 6), ("power", 2)],
     "stamina": [("stamina", 6), ("guts", 2)],
@@ -12200,6 +13062,7 @@ def _build_hint_reveals(chara_info: dict, career_state: dict, command_id, turn) 
     # its pending-effects queue stay unchanged.
     hinting_positions = [random.choice(list(hinting_positions))]
     learned = {s.get("skill_id") for s in chara_info.get("skill_array", []) or []}
+    levels = _deck_support_card_levels(chara_info)
     reveals = []
     for pos in hinting_positions:
         sid = _card_id_at_position(chara_info, pos)
@@ -12256,8 +13119,10 @@ def _build_hint_reveals(chara_info: dict, career_state: dict, command_id, turn) 
                 # HINT LEVEL UP (effect type 17, carried by 144 cards at +1..+4) --
                 # read from master but never applied, so a card whose whole selling
                 # point is better hints gave exactly the same hints as any other.
+                # At the card's own level, as every other effect (10006: 1 below level 20, then 2;
+                # it read the fully limit-broken value).
                 level += int(round(training_formula.master_effect(
-                    sid, training_formula.EFFECT_HINT_LEVEL)))
+                    sid, training_formula.EFFECT_HINT_LEVEL, levels.get(sid))))
                 current = (event_engine.skill_hint_level(chara_info, skill_id)
                            + pending_levels.get(skill_id, 0))
                 level = max(0, min(level, _MAX_HINT_LEVEL - current))
@@ -12316,7 +13181,8 @@ def _support_card_levels(full_state: dict) -> dict:
             c["support_card_id"], c.get("exp") or 0, c.get("limit_break_count"))
         for c in full_state.get(collection.SUPPORT_CARD_KEY) or []
         if isinstance(c, dict) and c.get("support_card_id")
-    }
+    } | _deck_support_card_levels(      # the borrowed card counts at the lender's level
+        ((full_state.get(STATE_KEY) or {}).get("data") or {}).get("chara_info") or {})
 
 
 def _friendship_stacks(full_state: dict) -> dict:
@@ -12384,8 +13250,7 @@ def _apply_initial_stats(chara_info: dict) -> dict:
     stat's cap. Runs once at career start (on top of the trainee's base stats)."""
     totals: dict[str, int] = {}
     for c in chara_info.get("support_card_array", []):
-        bonuses = training_formula.initial_stat_bonuses(
-            c.get("support_card_id"), c.get("limit_break_count", 0))
+        bonuses = training_formula.initial_stat_bonuses(c.get("support_card_id"), c.get("limit_break_count"))
         for stat, val in bonuses.items():
             totals[stat] = totals.get(stat, 0) + val
     # EFFECT_INITIAL_STAT_DECK_COMPOSITION (105, gametora-confirmed
@@ -12477,14 +13342,15 @@ _RED_GROUP_TO_APT = {
     33: "proper_distance_middle", 34: "proper_distance_long",
 }
 _APT_INHERIT_CAP = 7      # A
-# ...but the MID-RUN inspiration goes to S. Real Grand Live run (UmaDumpy
-# 20260728_183307, turn 55 commit): a 2* Medium spark (factor 3302) fired and
-# proper_distance_middle went 7 -> 8. The turn-1 cap has no capture against it
-# and stays at A.
+# ...but the MID-RUN inspiration goes to S. Real: 19 of 21 recorded red procs
+# took an A aptitude to S (the other two B -> A). The turn-1 cap at A agrees
+# with every recorded start (tools/fidelity/start.py starts).
 _APT_MIDRUN_CAP = 8       # S
 
 
 def _red_rank_up(star: int) -> int:
+    # +2 at 3 stars is a wiki claim: the one recorded 3-star proc started from A
+    # and could only reach S, so the recordings cannot settle it.
     return 2 if star >= 3 else 1
 
 
@@ -12498,10 +13364,12 @@ _BLUE_GROUP_TO_STAT = {1: "speed", 2: "stamina", 3: "power", 4: "guts", 5: "wiz"
 _CAP_TARGET_TO_STAT = {61: "speed", 62: "stamina", 63: "power", 64: "guts", 65: "wiz"}
 
 
-def _spark_cap_bonuses(factor_group_id, star: int) -> dict:
+def _spark_cap_bonuses(factor_group_id, step: int) -> dict:
     """{stat: cap_bonus} a spark contributes to stat caps (target_type 61-65),
-    read at the effect step for its star. Small per-spark amounts that sum across
-    the lineage into the variable cap boost the inspiration shows."""
+    read at the effect row for this step (a blue's rolled step 1..10, other
+    sparks' star). Small per-spark amounts that sum across the lineage into
+    the variable cap boost the inspiration shows."""
+    star = step
     out: dict[str, int] = {}
     rows = master_data.query(
         "SELECT target_type, effect_id, value_1 FROM succession_factor_effect "
@@ -12531,7 +13399,7 @@ def _roster_by_trained_id(viewer_id) -> dict:
     the house roster (legacy_roster, ids 2000001+) -- so search that first."""
     full = state_store.get_state(viewer_id) or {}
     out: dict = {}
-    sources = []
+    sources = [[full.get(trained_chara.RENTAL_PARENT_KEY)]]     # this career's borrowed parent
     # load_index is a lazy key in state.py (see its module docstring), so it is
     # NOT in the dict get_state returned -- it has to be asked for explicitly,
     # or the trained-chara collection the client actually picks parents from
@@ -12745,8 +13613,9 @@ def _resolve_inspiration_main(full_state, chara_info, event, choice_number, **kw
 def _apply_inspiration(chara_info: dict, payload: dict, full_state=None) -> None:
     """Pay one rolled inspiration onto chara_info -- the commit, and (on a copy)
     the JP client's preview of it, which must agree to the point."""
-    event_engine.apply_choice(chara_info, {"choices": [{"effects": payload.get("effects") or []}]}, 1,
-                              full_state=full_state)
+    if payload.get("effects"):           # an empty roll pays nothing (apply_choice's empty-event fallback is +5 SP; real: SP never moves here)
+        event_engine.apply_choice(chara_info, {"choices": [{"effects": payload["effects"]}]}, 1,
+                                  full_state=full_state)
     for field, ranks in (payload.get("aptitudes") or {}).items():
         _raise_aptitude(chara_info, field, ranks, _APT_MIDRUN_CAP)
     # NOTE: apply_choice's stat effects (above) already ran against the OLD
@@ -12847,39 +13716,69 @@ _INSPIRE_BASE_RATE = {
     2: (0.01, 0.03, 0.05),   # red aptitude sparks (guide's base 1/3/5%)
     3: (0.05, 0.10, 0.15),   # green unique-skill sparks
     4: (0.03, 0.06, 0.09),   # white skill sparks
-    # Race and scenario sparks are white sparks in the game too, and real JP
-    # inspirations fire them (49 race procs in 114 captured inspirations);
-    # ponytail: the skill-spark rate, no capture says theirs differs.
-    5: (0.03, 0.06, 0.09),   # race sparks: the race's stat + its skill hint +1
-    6: (0.03, 0.06, 0.09),   # scenario sparks: stats
+    # Race sparks fire at a third of the skill rate: 158 fired of 6,225 real
+    # rolls (391 inspirations) against 164 predicted by 1/2/3%, 368 by 3/6/9%.
+    5: (0.01, 0.02, 0.03),   # race sparks: the race's stat + its skill hint +1
+    6: (0.03, 0.06, 0.09),   # scenario sparks: stats (23 fired / 259, fits the white rate)
 }
-_INSPIRE_BLUE_MAX = {1: 10, 2: 16, 3: 28}   # mid-run blue roll: 1..max by star
+# A fired blue spark pays one of the effect table's ten steps 1,4,7,..,28, the
+# step picked by star (counted from 313 real single-blue gains: 2* mean 11.7,
+# 3* mean 18.1; the 1* row rests on 15 cases). Its stat-cap bonus is that
+# step's row (gain 1-7 -> +1, 10-16 -> +2, 19-25 -> +3, 28 -> +4; 58/58 real).
+_INSPIRE_BLUE_STEPS = tuple(range(1, 29, 3))
+_INSPIRE_BLUE_WEIGHTS = {1: (4, 4, 4, 2, 0, 0, 0, 0, 0, 0),
+                         2: (6, 9, 11, 22, 50, 10, 8, 1, 3, 0),
+                         3: (0, 1, 1, 14, 19, 35, 51, 49, 4, 4)}
 # Hint levels a procced skill spark adds, by stars: weights for +1..+5. Counted
-# from 114 real JP inspirations (MQA api_library check_event captures,
-# 2026-12, sparks on a skill with no hint yet): white 1* n=72, 2* n=104,
-# 3* n=34. Green from Lv0/uncapped rolls (1* n=23, 2* n=39, 3* n=2 -- the
-# 3* row is thin). The old flat +1..+5 gave a 1* spark as much as a 3*.
+# from real inspirations (MQA api_library check_event captures, sparks on a
+# skill with no hint yet): white 1* n=176, 2* n=318, 3* n=38 on the current
+# game build (2026-12; an older build paid 3* below +3 far more often). Green
+# from Lv0/uncapped rolls (1* n=23, 2* n=39, 3* n=2 -- the 3* row is thin).
+# The old flat +1..+5 gave a 1* spark as much as a 3*.
 _INSPIRE_HINT_WEIGHTS = {
-    4: {1: (32, 20, 11, 5, 4), 2: (14, 32, 38, 14, 6), 3: (0, 1, 16, 13, 4)},
+    4: {1: (69, 53, 29, 15, 8), 2: (47, 92, 120, 39, 17), 3: (1, 2, 17, 13, 5)},
     3: {1: (17, 2, 4, 0, 0), 2: (11, 21, 7, 0, 0), 3: (0, 1, 1, 0, 0)},
 }
 
 
-@functools.lru_cache(maxsize=512)
-def _pair_compat_points(chara_a: int, chara_b: int) -> int:
-    """Compatibility points between two characters -- sum of relation_point
-    over every succession_relation both belong to (verified worked example:
-    1001+1002=27, 1001+1003=25, 1002+1003=20 -> total 72 = rank 2 'circle')."""
-    if not chara_a or not chara_b:
+@functools.lru_cache(maxsize=4096)
+def _compat_points(*charas: int) -> int:
+    """Compatibility points shared by 2 or 3 characters -- sum of relation_point
+    over every succession_relation ALL of them belong to (verified worked
+    example: 1001+1002=27, 1001+1003=25, 1002+1003=20 -> total 72 = rank 2
+    'circle'). The 3-way sum is the trainee-parent-grandparent term of the
+    game's affinity formula (How Affinity Works doc). The real server accepts
+    a career start only when the client's affinity number lies within 49 of
+    that formula's family total (checked on accepted and refused real starts)."""
+    if not all(charas):
         return 0
     row = master_data.query_one(
-        "SELECT COALESCE(SUM(r.relation_point), 0) AS pts FROM succession_relation r "
-        "WHERE EXISTS (SELECT 1 FROM succession_relation_member m "
-        "  WHERE m.relation_type=r.relation_type AND m.chara_id=?) "
-        "AND EXISTS (SELECT 1 FROM succession_relation_member m "
-        "  WHERE m.relation_type=r.relation_type AND m.chara_id=?)",
-        (chara_a, chara_b))
+        "SELECT COALESCE(SUM(r.relation_point), 0) AS pts FROM succession_relation r WHERE "
+        # IN, not a correlated EXISTS: the same rows, read through the chara_id index (36 ms -> 0.2 ms)
+        + " AND ".join(["r.relation_type IN (SELECT m.relation_type FROM succession_relation_member m "
+                        "WHERE m.chara_id=?)"] * len(charas)),
+        charas)
     return row["pts"] if row else 0
+
+
+@functools.lru_cache(maxsize=1)
+def _g1_saddle_group() -> dict:
+    """win_saddle_id -> race group for every G1 saddle (win_saddle_type 3). Two
+    ids of one race (Takarazuka Kinen at either course, each JBC venue) share a
+    group, and the real server counts a shared G1 once per race, not per id."""
+    col = ("relation_group_id" if master_data.has_column("single_mode_wins_saddle", "relation_group_id")
+           else "group_id")
+    return {r["id"]: r["g"] for r in master_data.query(
+        f"SELECT id, {col} AS g FROM single_mode_wins_saddle WHERE win_saddle_type=3")}
+
+
+def _shared_g1(a: dict, b: dict) -> int:
+    """Distinct G1 races both lineage members won: each adds 3 affinity to the
+    link (the current rule on Global; the old +1 per G1/G2/G3 fits 0 of 61
+    pinned real families)."""
+    grp = _g1_saddle_group()
+    wins = lambda m: {grp[s] for s in (m or {}).get("win_saddle_id_array") or () if s in grp}  # noqa: E731
+    return len(wins(a) & wins(b))
 
 
 # JP trainer-skill hooks on the mid-run inspiration (app/jp/features/
@@ -12892,21 +13791,63 @@ SENIOR_UNIQUE_HOOKS: list = []
 SENIOR_INSPIRATION_TURN = 55
 
 
+def _lineage_affinity(trainee_chara: int, parents: list) -> list:
+    """[(position, factor_info_array, affinity)] for the 2 parents (10/20) and
+    their 4 parents (11/12/21/22), each member's own affinity by the game's
+    formula (see _roll_inspiration). The two parents' values minus the
+    parent-parent link (which both include) is the family's overall affinity
+    the career-start screen marks."""
+    parent_charas = [(p.get("card_id") or 0) // 100 for p in parents]
+    pp = (_compat_points(*parent_charas) + 3 * _shared_g1(parents[0], parents[1])
+          if len(parents) == 2 else 0)
+    members = []
+    for i, parent in enumerate(parents):
+        pos = 10 * (i + 1)                       # 10 / 20
+        score = _compat_points(trainee_chara, parent_charas[i]) + pp
+        # BUG FIXED 2026-08-27: grandparents are each parent's own POSITION
+        # 10 AND 20 entries (her own two parents), not 11/12/21/22 (her own
+        # grandparents -- this trainee's great-grandparents, one generation
+        # past what the game tracks). See _apply_inheritance's matching fix
+        # and trained_chara._real_ancestry, which already documents this
+        # convention correctly on the WRITE side.
+        by_pos = {a.get("position_id"): a for a in parent.get("succession_chara_array") or []
+                  if isinstance(a, dict)}
+        gps = []
+        for offset, src_pos in ((1, 10), (2, 20)):
+            a = by_pos.get(src_pos)
+            if a:
+                gc = (a.get("card_id") or 0) // 100
+                g_score = ((0 if gc == trainee_chara else _compat_points(trainee_chara, parent_charas[i], gc))
+                           + 3 * _shared_g1(parent, a))
+                score += g_score
+                gps.append((pos + offset, a.get("factor_info_array") or [], g_score))
+        members.append((pos, parent.get("factor_info_array") or [], score))
+        members.extend(gps)
+    return members
+
+
 def _roll_inspiration(chara_info: dict, viewer_id, start_chara: dict,
                       turn: int | None = None) -> dict | None:
     """Roll one mid-run inspiration: every spark of all 6 lineage members
     (2 parents + 4 grandparents) rolls independently at
-    base_rate(star) * (1 + member_compatibility/100). The member score is the
-    documented approximation of the guide's hidden per-member points:
-    parent_i = pts(trainee, parent_i) + pts(parent_1, parent_2)/2;
-    grandparents use half their parent's score (the guide's observed ~half
-    proc rate for GPs). Procced blue sparks roll 1-10/1-16/1-28 stats by
-    star; green/white sparks grant that member's skill hint, +1..+5 weighted by
-    star (_INSPIRE_HINT_WEIGHTS), race sparks their stat and a +1 hint (a
-    skill already LEARNED converts to a small 1-9 stat gain instead, per the
-    guide). Returns {"effects", "factors", "gold"} -- gold means a 3-star
-    spark procced (the guide's finding: the gold cutscene is an indicator,
-    not a bonus) -- or None when no parents exist to inherit from."""
+    base_rate(star) * (1 + member_affinity/100). The member affinity is the
+    game's own per-member value (How Affinity Works doc; on 115 captured
+    inspirations / 7,107 non-blue spark rolls it predicts 502 procs against
+    505 real, chi-square p=0.64, and 2.74 white procs per inspiration against
+    2.76; the old 2-way-only score predicted 425, p=3e-18, and sat 4x too low
+    for parents):
+      grandparent G of parent P = pts(trainee, P, G) [0 when G is the
+        trainee's own character] + 3 x G1 races P and G both won;
+      parent P (other parent Q) = pts(trainee, P) + pts(P, Q) + 3 x G1 races
+        P and Q both won + both her grandparents' values.
+    Procced blue sparks draw from the effect table's 1,4,..,28 steps weighted
+    by star; green/white sparks grant that member's skill hint, +1..+5
+    weighted by star (_INSPIRE_HINT_WEIGHTS), race sparks their stat and a +1
+    hint (a skill already LEARNED converts to a 1..star stat gain instead).
+    Returns {"effects", "factors", "gold"} -- gold is the cutscene only (real:
+    30% of inspirations, never under 3 non-blue procs; the guide's finding
+    that it is an indicator, not a bonus) -- or None when no parents exist
+    to inherit from."""
     roster = _roster_by_trained_id(viewer_id)
     trainee_chara = (chara_info.get("card_id") or 0) // 100
     learned = {s.get("skill_id") for s in chara_info.get("skill_array") or []}
@@ -12924,34 +13865,14 @@ def _roll_inspiration(chara_info: dict, viewer_id, start_chara: dict,
     forced_uniques = (sum(h(viewer_id) for h in SENIOR_UNIQUE_HOOKS)
                       if turn == SENIOR_INSPIRATION_TURN else 0)
 
-    # (position, factor_info_array, member_score) for all 6 lineage members.
-    members = []
-    for i, parent in enumerate(parents):
-        pos = 10 * (i + 1)                       # 10 / 20
-        score = _pair_compat_points(trainee_chara, parent_charas[i])
-        if len(parent_charas) == 2:
-            score += _pair_compat_points(parent_charas[0], parent_charas[1]) // 2
-        members.append((pos, parent.get("factor_info_array") or [], score + compat_bonus))
-        # BUG FIXED 2026-08-27: grandparents are each parent's own POSITION
-        # 10 AND 20 entries (her own two parents), not 11/12/21/22 (her own
-        # grandparents -- this trainee's great-grandparents, one generation
-        # past what the game tracks). See _apply_inheritance's matching fix
-        # and trained_chara._real_ancestry, which already documents this
-        # convention correctly on the WRITE side.
-        by_pos = {a.get("position_id"): a for a in parent.get("succession_chara_array") or []
-                  if isinstance(a, dict)}
-        for offset, src_pos in ((1, 10), (2, 20)):
-            a = by_pos.get(src_pos)
-            if a:
-                members.append((pos + offset, a.get("factor_info_array") or [],
-                                score // 2 + compat_bonus))
+    members = [(pos, fl, aff + compat_bonus) for pos, fl, aff in _lineage_affinity(trainee_chara, parents)]
 
     blue_totals: dict[str, int] = {}
     cap_totals: dict[str, int] = {}
     red_ups: dict[str, int] = {}
     effects: list = []
     factors: dict[int, list] = {}
-    gold = False
+    nonblue = 0
     unproced_uniques: list = []
     for pos, factor_list, score in members:
         for f in factor_list:
@@ -12966,12 +13887,12 @@ def _roll_inspiration(chara_info: dict, viewer_id, start_chara: dict,
                 if sf["factor_type"] == 3:
                     unproced_uniques.append((pos, f, sf, star))
                 continue
-            gold = _proc_spark(pos, f, sf, star, chara_info, learned, blue_totals,
-                               cap_totals, red_ups, effects, factors) or gold
+            nonblue += _proc_spark(pos, f, sf, star, chara_info, learned, blue_totals,
+                                   cap_totals, red_ups, effects, factors)
     random.shuffle(unproced_uniques)
     for pos, f, sf, star in unproced_uniques[:forced_uniques]:
-        gold = _proc_spark(pos, f, sf, star, chara_info, learned, blue_totals, cap_totals,
-                           red_ups, effects, factors, trainer_skill=7) or gold
+        nonblue += _proc_spark(pos, f, sf, star, chara_info, learned, blue_totals, cap_totals,
+                               red_ups, effects, factors, trainer_skill=7)
 
     effects = [{"type": s, "value": v} for s, v in blue_totals.items()] + effects
     return {
@@ -12982,36 +13903,37 @@ def _roll_inspiration(chara_info: dict, viewer_id, start_chara: dict,
         "aptitudes": red_ups,
         "caps": cap_totals,
         "factors": [{"position": p, "factor_info_array": fl} for p, fl in sorted(factors.items())],
-        "gold": gold,
+        # The gold cutscene is display only: real 34 of 115 inspirations, never
+        # with fewer than 3 non-blue procs, 40% with 3 or more. Not "a 3-star
+        # fired" (that is 93% of rolls).
+        "gold": nonblue >= 3 and random.random() < 0.4,
     }
 
 
 def _proc_spark(pos, f, sf, star, chara_info, learned, blue_totals, cap_totals, red_ups,
                 effects, factors, trainer_skill: int = 0) -> bool:
-    """Apply one procced spark to the running totals. True if it was gold."""
+    """Apply one procced spark to the running totals. True if it was a
+    non-blue spark (what the gold presentation counts)."""
     # STAT CAPS (user-reported 2026-08-26: "stat caps are wrong
-    # completely"). BUG FIXED: every procced spark of ANY type can
-    # carry a real succession_factor_effect target_type 61-65 row
-    # (confirmed against the live master.mdb -- e.g. group 1's blue
-    # Speed spark pairs a current-stat row with a MaxSpeed row at
-    # every tier, and green/unique groups like 100701 "Anchors
-    # Aweigh!" carry max-stat rows alongside their skill row too).
-    # _apply_inheritance (the turn-1 START inheritance, a separate but
-    # structurally identical roll) already reads this via
-    # _spark_cap_bonuses -- this mid-run roll never called it at all,
-    # so no spark here has EVER raised a cap, on top of the current
-    # code's cap contributions being entirely absent rather than just
-    # wrong. Best-per-stat, not summed, matching _apply_inheritance's
-    # own established rule (summing exploded a cheat parent's speed
-    # cap to 1501 against real captures' 1400-1420).
-    for stat, cbonus in _spark_cap_bonuses(sf["factor_group_id"], star).items():
-        cap_totals[stat] = max(cap_totals.get(stat, 0), cbonus)
+    # completely"). Every procced spark of ANY type can carry a real
+    # succession_factor_effect target_type 61-65 row (e.g. group 1's blue
+    # Speed spark pairs a current-stat row with a MaxSpeed row at every
+    # tier, and green/unique groups like 100701 "Anchors Aweigh!" carry
+    # max-stat rows alongside their skill row too). Mid-run the bonuses of
+    # every fired spark ADD UP (real: 2 blues of one stat +3.5 cap, 4
+    # blues +9.2, 15.7 cap points per inspiration over 93 captured);
+    # a blue reads the row of the step it rolled, the rest their star.
+    step = star
     if sf["factor_type"] == 1:
         stat = _BLUE_GROUP_TO_STAT.get(sf["factor_group_id"])
         if not stat:
             return False
-        blue_totals[stat] = blue_totals.get(stat, 0) + \
-            random.randint(1, _INSPIRE_BLUE_MAX[star])
+        step = random.choices(range(1, 11), _INSPIRE_BLUE_WEIGHTS[star])[0]
+        blue_totals[stat] = blue_totals.get(stat, 0) + _INSPIRE_BLUE_STEPS[step - 1]
+    for stat, cbonus in _spark_cap_bonuses(sf["factor_group_id"], step).items():
+        cap_totals[stat] = cap_totals.get(stat, 0) + cbonus
+    if sf["factor_type"] == 1:
+        pass                             # paid above
     elif sf["factor_type"] == 2:         # red -> aptitude grade up
         field = _RED_GROUP_TO_APT.get(sf["factor_group_id"])
         # Already at the inheritance ceiling: nothing to give, so don't
@@ -13035,9 +13957,14 @@ def _proc_spark(pos, f, sf, star, chara_info, learned, blue_totals, cap_totals, 
             (sf["factor_group_id"],))
         if not eff or not eff["value_1"]:
             return False
-        if eff["value_1"] in learned:    # learned already: small stat instead
+        if sf["factor_group_id"] == chara_info.get("card_id"):
+            pass                         # the inherited copy of the trainee's OWN unique: no hint (0 in 5 real procs), cap bonus only
+        elif (eff["value_1"] in learned
+              or event_engine.skill_hint_level(chara_info, eff["value_1"]) >= event_engine.MAX_SKILL_HINT_LEVEL):
+            # Learned already, or hint 5 already: a 1..star consolation stat
+            # (real: 28 small gains in 64 such procs, +1..+3)
             stat = random.choice(_ALL_STATS)
-            blue_totals[stat] = blue_totals.get(stat, 0) + random.randint(1, 9)
+            blue_totals[stat] = blue_totals.get(stat, 0) + random.randint(1, star)
         else:
             effects.append({"type": "skill_hint", "skill_id": eff["value_1"],
                             "value": random.choices(range(1, 6), _INSPIRE_HINT_WEIGHTS[sf["factor_type"]][star])[0]})
@@ -13045,7 +13972,7 @@ def _proc_spark(pos, f, sf, star, chara_info, learned, blue_totals, cap_totals, 
     if trainer_skill:
         entry["effected_trainer_skill_id_array"] = [trainer_skill]
     factors.setdefault(pos, []).append(entry)
-    return star >= 3
+    return sf["factor_type"] != 1
 
 
 def _maybe_queue_inspiration(response: dict, full_state: dict, career: dict,
@@ -13493,6 +14420,24 @@ def _forced_race_turns(route_race_id_array: tuple) -> frozenset:
     return frozenset(row[0] for row in _route_goal_rows(route_race_id_array))
 
 
+def _opens_next_turn(row: dict) -> bool:
+    """Whether this queued pipeline event goes out with play_timing 1 (a raw one carries its own)."""
+    return ((row.get("raw") or row).get("play_timing") == 1) and not row.get("timing_from_endpoint")
+
+
+def _played_turn_first(response: dict, full_state: dict, chara_info: dict) -> None:
+    """What closes the turn just played (timing 6) plays before what opens the next one
+    (timing 1), whichever was queued first: 0 of 390 real chains go back. Global careers."""
+    if (chara_info.get("scenario_id") or 0) > 5:
+        return
+    shown = response["data"].get("unchecked_event_array") or []
+    fixed = shown if career_events.active(full_state) is not None else []     # the pipeline's own stays
+    rows = [*fixed, *sorted([*shown[len(fixed):], *(full_state.get(single_mode_events.EXTRA_EVENTS_KEY) or ())],
+                            key=lambda e: int(e.get("play_timing") or 0) == 1)]
+    response["data"]["unchecked_event_array"] = rows[:len(shown)]
+    full_state[single_mode_events.EXTRA_EVENTS_KEY] = rows[len(shown):]
+
+
 def _poll_career_events(response: dict, full_state: dict, career: dict,
                         payload: dict, turn=None, endpoint: str = "") -> list:
     """Ask every registered producer what fires this turn, then let the first
@@ -13550,13 +14495,21 @@ def _poll_career_events(response: dict, full_state: dict, career: dict,
     # event -- see career_events.note_endpoint.
     career_events.note_endpoint(full_state, endpoint)
     accepted = career_events.poll(ctx)
+    if (chara_info.get("scenario_id") or 0) <= 5:      # see _played_turn_first
+        career_events.state(full_state)["queue"].sort(key=_opens_next_turn)
     if not accepted:
         return []
     shown = response.get("data", {}).get("unchecked_event_array") or []
-    if not shown:
+    # A timing-1 event opens the NEXT turn, and nothing of the turn just played
+    # follows it: 0 of 390 real chains, all five Global careers. So the beats
+    # accepted here go first.
+    parked = (shown if shown and endpoint == "exec_command" and int(chara_info.get("scenario_id") or 0) <= 5
+              and int(shown[0].get("play_timing") or 0) == 1 and career_events.active(full_state) is None else [])
+    if not shown or parked:
         wire, _ev = career_events.serve_next(full_state, endpoint)
         if wire is not None:
             response.setdefault("data", {})["unchecked_event_array"] = [wire]
+            full_state.setdefault(single_mode_events.EXTRA_EVENTS_KEY, [])[:0] = parked
     return accepted
 
 
@@ -13752,6 +14705,9 @@ def _build_training_command_info(chara_info: dict, template_command_info, distri
         for s in training_formula.STAT_NAMES:
             if gains.get(s) and conditions.blocks_stat(chara_info, s):
                 gains[s] = 0
+        if full_state is not None and "song_bonus" in gains:      # Grand Live: served and paid apart
+            full_state.setdefault("song_bonus", {})[str(cmd)] = {
+                s: v for s, v in gains["song_bonus"].items() if not conditions.blocks_stat(chara_info, s)}
         forced = _forced_training_gain()
         mult = _training_gain_multiplier()
         if forced is None and mult is not None:
@@ -13780,20 +14736,13 @@ def _build_training_command_info(chara_info: dict, template_command_info, distri
                       for s in training_formula.STAT_NAMES]
             params.append({"target_type": 30, "value": forced})
         params.append({"target_type": 10, "value": gains.get("energy_cost", -20)})
-        # THE SCENARIO'S LAST WORD on this facility's numbers. exec_command
-        # applies exactly what the preview shows (_preview_gains_for), so a
-        # scenario that scales the button here gets the award for free and the
-        # two cannot disagree -- which is what lets both halves of a Trackblazer
-        # ankle weight (+50% gain, +20% energy cost) be one edit.
-        params = scenarios.for_chara(chara_info).scale_training_preview(
-            full_state or {}, chara_info, cmd, params)
         fail = training_formula.failure_rate(
             chara_info.get("vital", 100), command_id=cmd, facility_level=level,
             conditions=chara_info.get("chara_effect_id_array"),
             facility_cards=_facility_failure_cards(chara_info, partners))
         # Nakayama Festa (30108): 20% of her screens read 0%. Seeded, so a reload shows the same.
         if fail and training_formula.training_failure_zero_proc(
-                [sid for sid, _b in in_facility], support_card_levels, random.Random(
+                [sid for sid, _b in in_facility], support_card_levels, lambda: random.Random(
                     f"fail0:{chara_info.get('start_time')}:{turn}:{cmd}")):
             fail = 0
         # A scenario may override it outright -- Unity Cup's purple burst makes
@@ -13847,11 +14796,10 @@ def _build_training_command_info(chara_info: dict, template_command_info, distri
     # byte-for-byte match of is_enable/race_entry_restriction/disable_command_id
     # against a real capture that still rendered wrong. Diffing a captured real
     # LOCKED response found the actual difference: training_partner_array is
-    # EMPTY and failure_rate is 0 on every locked facility (no support
-    # cards/NPCs standing in a facility nobody can train at, no failure % for a
-    # roll that can't happen) -- ours kept the normal preview's partners/rate
+    # EMPTY on every locked facility -- ours kept the normal preview's partners
     # alongside is_enable=0, which is what made the buttons look merely
-    # "grayed" instead of genuinely empty/gone.
+    # "grayed" instead of genuinely empty/gone. The failure rate stays (158 of
+    # 344 real locked screens show one; the rest simply had the energy).
     forced_turns = _forced_race_turns(tuple(chara_info.get("route_race_id_array") or ()))
     unlock_turn = min(forced_turns) if forced_turns else None
     # A LOST DEBUT does NOT lock training (user-corrected): you keep training
@@ -13864,11 +14812,13 @@ def _build_training_command_info(chara_info: dict, template_command_info, distri
             c["is_enable"] = 0
             c["training_partner_array"] = []
             c["tips_event_partner_array"] = []
-            c["failure_rate"] = 0
     for c in non_training:
         cid = c.get("command_id")
         if cid == _RACE_COMMAND_ID:
-            c["is_enable"] = 1 if (unlock_turn is not None and turn >= unlock_turn) else 0
+            # From turn 73 only a race turn opens it (real: 0 of 108 screens of the other Global careers
+            # on 73 / 75 / 77, 0 of 152 in Grand Masters on 73-77; every race turn does).
+            c["is_enable"] = 1 if (unlock_turn is not None and turn >= unlock_turn and (
+                turn < 73 or is_forced_turn or int(chara_info.get("scenario_id") or 1) > 5)) else 0
         elif cid in _FORCEABLE_NON_TRAINING_IDS and not (camp and cid == 701):
             c["is_enable"] = 0 if is_forced_turn else 1
 
@@ -13892,16 +14842,12 @@ def _refresh_failure_rates(chara_info: dict, home_info: dict,
     deferred energy at event-resolution time, so the training previews reflect the
     NEW energy -- otherwise the pre-rest failure rates stay on screen.
 
-    Skips facilities the mandatory-race lock disabled (is_enable=0) -- those must
-    stay at 0 (a locked facility has nothing to preview), which this function
-    would otherwise blindly overwrite with a freshly-computed nonzero rate,
-    undoing the "genuinely empty, not just grayed" clearing in
-    _build_training_command_info."""
+    A facility the mandatory-race lock disabled keeps its rate too."""
     conds = chara_info.get("chara_effect_id_array")
     vital = chara_info.get("vital", 100)
     scenario = scenarios.for_chara(chara_info)
     for c in home_info.get("command_info_array") or []:
-        if c.get("command_type") == 1 and c.get("command_id") is not None and c.get("is_enable"):
+        if c.get("command_type") == 1 and c.get("command_id") is not None:
             cmd = c["command_id"]
             base = scenario.base_command(cmd)
             # THE LEVEL THE FACILITY ACTUALLY IS. Recomputing at a flat level 1
@@ -13989,7 +14935,10 @@ def _sync_infirmary_lock(chara_info: dict, home_info: dict, turn: int | None = N
     cmds = home_info.get("command_info_array")
     if cmds is None:
         return
-    treatable = conditions.any_negative(chara_info)
+    # ...and never on a race day (982 of 982 real replies) or in summer camp (13 of 13), ill or not.
+    on = {c.get("command_type") for c in cmds if c.get("is_enable")}
+    treatable = (conditions.any_negative(chara_info) and not (4 in on and 1 not in on)
+                 and not (turn is not None and _is_camp_turn(turn)))
     found = next((c for c in cmds if c.get("command_id") == _INFIRMARY_COMMAND_ID), None)
     if found is not None:
         found["is_enable"] = 1 if treatable else 0
@@ -14204,9 +15153,9 @@ PAL_EVENT_CTX_KEY = "pal_event_ctx"
 # bond 60 and 17/25 = 68% at 60+. Not exact -- the server's roll is not in master.
 _PAL_UNLOCK_CHANCE_LOW = 0.15  # bond < 60
 _PAL_UNLOCK_CHANCE_HIGH = 0.68  # bond >= 60
-# The Grand Masters goddesses are far slower: 30 of 814 turns below 60, 36 of 190 from 60
-# (66 real careers, 2026-12-15; median unlock T20).
-_PAL_UNLOCK_CHANCE_BY_CARD = {30137: (0.037, 0.19)}
+# The Grand Masters goddesses are far slower: 156 of 3018 turns below 60, 104 of 556 from 60
+# (260 real careers; median unlock T18).
+_PAL_UNLOCK_CHANCE_BY_CARD = {30137: (0.052, 0.19)}
 
 
 def pal_unlock_chance(card_id: int, bond: int) -> float:
@@ -14872,6 +15821,16 @@ def handle_minigame_end(payload: dict) -> dict:
         career_home = career["data"].get("home_info")
         if isinstance(career_home, dict):
             data["home_info"] = copy.deepcopy(career_home)
+    if region.CURRENT_REGION.get() == "global":
+        # Real: the trainee, the outcome event and the scenario's own data set (122
+        # of 122, all five careers) -- not the seed's training screen, whose own
+        # event kept the outcome waiting for the next check_event. URA's set is the
+        # career's (nobody else persists the key; the scenario attach adds the
+        # others), and a lost game's null detail stays null.
+        uds = career["data"].get("ura_data_set")
+        response["data"] = {"chara_info": data["chara_info"], "unchecked_event_array": [],
+                            **({"ura_data_set": copy.deepcopy(uds)} if isinstance(uds, dict) else {})}
+        entry["minigame_result"]["result_detail_array"] = detail or result.get("result_detail_array")
     # Rewards apply at the ACK of this outcome event (real-server timing) --
     # the tier rides on the Event's own payload for that check_event (the
     # "crane_outcome" resolver) instead of a separate ctx key.
@@ -14919,11 +15878,15 @@ def _roll_career_factors(chara_info: dict, race_history, lineage_groups=None,
 
     BLUE: 1 of 5 stats uniform; 3-star needs the stat >=600, ~6% at 600-1099,
     ~11% at 1100+. RED: uniform among aptitudes at A(7)+; fixed 20/70/10.
-    GREEN (own unique): guaranteed; star by rank-score band (<6500: 90/10/0,
-    <17500: 50/45/5, else 20/70/10). WHITE: each LEARNED skill ~20% to
-    appear, star by the same band. RACE: each G1 won in 1st ~20%, id =
-    (9000+race_id)*100+star. SCENARIO: URA completed (state==3) -> group
-    30001 at ~20%.
+    GREEN (own unique): guaranteed on a 3-star+ card; star by rank-score band
+    (<6500: 90/10/0, <17500: 50/45/5, else 20/70/10). WHITE: each LEARNED
+    skill 20% (double-circle 25%, gold 40%) x 1.1 per lineage carrier, star by
+    the same band; negative skills never. RACE: each distinct G1 won in 1st
+    20% x 1.1 per carrier, keyed by race name (_RACE_SPARK_GROUP). SCENARIO:
+    the career's own scenario spark at 20% (Grand Masters 30%) x 1.1 per
+    carrier, once completed (URA and Grand Masters: final won). Every rule
+    re-measured on 2,663 real factor_select rolls, 2026-12 (the blue, red and
+    star-band rules matched to the digit; the rest were the fixes above).
 
     `missed`, when given, collects the generic (white/race/scenario)
     candidates whose roll failed, each already starred -- what trainer skill
@@ -14961,14 +15924,27 @@ def _roll_career_factors(chara_info: dict, race_history, lineage_groups=None,
         return random.choices((1, 2, 3), (20, 70, 10))[0]
 
     card = chara_info.get("card_id") or 0
-    if master_data.query_one(
+    if (chara_info.get("rarity") or 3) >= 3 and master_data.query_one(
             "SELECT factor_id FROM succession_factor WHERE factor_group_id=? AND factor_type=3 "
-            "LIMIT 1", (card,)):
+            "LIMIT 1", (card,)):           # real: 2,641/2,641 on 3-star+ cards, 0/15 below
         rolled.append(card * 100 + band_star())
 
     lineage = lineage_groups or {}
     for s in chara_info.get("skill_array") or []:
         sid = s.get("skill_id")
+        sk = master_data.query_one("SELECT rarity, group_rate FROM skill_data WHERE id=?", (sid,))
+        if sk and sk["group_rate"] == -1:
+            continue                        # negative skills never spark (real 0/104)
+        if sk and sk["rarity"] == 6:
+            # An evolved skill sparks as the gold skill it grew from (real
+            # 127/286 = 44%): skill_upgrade_description.rank is the
+            # available_skill_set.need_rank of that gold skill.
+            up = master_data.query_one(
+                "SELECT a.skill_id FROM skill_upgrade_description d JOIN available_skill_set a "
+                "ON a.available_skill_set_id=d.card_id AND a.need_rank=d.rank "
+                "WHERE d.skill_id=? LIMIT 1", (sid,))
+            if up:
+                sid, sk = up["skill_id"], {"rarity": 2, "group_rate": 1}
         row = master_data.query_one(
             "SELECT sfe.factor_group_id AS g FROM succession_factor_effect sfe "
             "JOIN succession_factor sf ON sf.factor_group_id=sfe.factor_group_id "
@@ -14981,11 +15957,13 @@ def _roll_career_factors(chara_info: dict, race_history, lineage_groups=None,
             g = sid // 10
         if not g:
             continue
-        # Guide-verified appearance model: base x 1.1^N (N = parents/GPs
-        # carrying the SAME skill gene). Base 20% cap 35% for normal skills;
-        # a learned GOLD version (skill_data.rarity=2) rolls at 40% cap 70%.
-        rar = master_data.query_one("SELECT rarity FROM skill_data WHERE id=?", (sid,))
-        base, cap = (0.40, 0.70) if (rar and rar["rarity"] == 2) else (0.20, 0.35)
+        # Appearance model, measured on 30,259 real learned skills: base x
+        # 1.10^N (N = parents/GPs carrying the SAME skill gene). Base 20.2%
+        # for normal skills, 25.1% for the double-circle version
+        # (skill_data.group_rate 2), 40.9% for a GOLD one (rarity 2). The caps
+        # are the six-carrier values (base x 1.1^6); real data never reached them.
+        base, cap = ((0.40, 0.70) if sk and sk["rarity"] == 2
+                     else (0.25, 0.44) if sk and sk["group_rate"] == 2 else (0.20, 0.35))
         chance = min(cap, base * (1.1 ** lineage.get(g, 0)))
         if random.random() < chance:
             rolled.append(g * 100 + band_star())
@@ -14997,27 +15975,56 @@ def _roll_career_factors(chara_info: dict, race_history, lineage_groups=None,
         if h.get("result_rank") != 1:
             continue
         row = master_data.query_one(
-            "SELECT ri.race_id AS rid, r.grade AS grade FROM single_mode_program p "
-            "JOIN race_instance ri ON ri.id=p.race_instance_id "
-            "JOIN race r ON r.id=ri.race_id WHERE p.id=?", (h.get("program_id"),))
-        if (row and row["grade"] == 100 and 1001 <= row["rid"] <= 1024
-                and row["rid"] not in seen_races):
-            seen_races.add(row["rid"])
-            if random.random() < 0.20:
-                rolled.append((9000 + row["rid"]) * 100 + band_star())
+            "SELECT ri.race_id AS rid FROM single_mode_program p "
+            "JOIN race_instance ri ON ri.id=p.race_instance_id WHERE p.id=?", (h.get("program_id"),))
+        g = _RACE_SPARK_GROUP.get(row["rid"]) if row else None
+        if g and g not in seen_races:        # the same G1 won twice adds nothing (real 19.2% vs 19.8%)
+            seen_races.add(g)
+            if random.random() < min(0.35, 0.20 * 1.1 ** lineage.get(g, 0)):
+                rolled.append(g * 100 + band_star())
             elif missed is not None:
-                missed.append((9000 + row["rid"]) * 100 + band_star())
+                missed.append(g * 100 + band_star())
 
-    if chara_info.get("state") == 3:
-        if random.random() < 0.20:
-            rolled.append(3000100 + band_star())
+    sid = int(chara_info.get("scenario_id") or 1)
+    g = _SCENARIO_SPARK_GROUP.get(sid)
+    # Real: 0/32 URA careers whose final was lost got the spark, 0/70 that
+    # ended at an earlier round; Grand Masters 206/684 with the final won.
+    final_won = (race_history or [{}])[-1].get("result_rank") == 1 if sid in (1, 5) else True
+    # A Grand Live career that failed its turn-72 goal still rolls (real: 1 of 4 got it, 0 of 10 that ended before).
+    cleared = chara_info.get("state") == 3 or (sid == 3 and int(chara_info.get("turn") or 0) >= 72)
+    if g and cleared and final_won:
+        # Real turn-78 rolls: Trackblazer 329 of 1,455 and Unity Cup 64 of 201 (20% x carriers), Grand Live
+        # 20 of 81; Grand Masters 206 of 701 with no carrier, the same for any week, card, score or goddess level.
+        base = 0.30 if sid == 5 else 0.20
+        if random.random() < min(0.50, base * 1.1 ** lineage.get(g, 0)):
+            rolled.append(g * 100 + band_star())
         elif missed is not None:
-            missed.append(3000100 + band_star())
+            missed.append(g * 100 + band_star())
     if missed is not None:
         got = {fid // 100 for fid in rolled}
         missed[:] = [f for f in _valid_factor_ids(missed) if f // 100 not in got]
     return [{"factor_id": fid, "level": 0} for fid in _valid_factor_ids(rolled)]
 
+
+# race_id -> race spark group. The spark is keyed by the race's NAME, so a G1
+# run at its alternate course (1025-1029) and each JBC venue share the group
+# of the race it is (names checked against text_data on both regions; 3,455
+# real race sparks all trace to a first place in one of these).
+_RACE_SPARK_GROUP = {
+    **{rid: 9000 + rid for rid in range(1001, 1025)},
+    1025: 10012, 1026: 10015, 1027: 10006, 1028: 10005, 1029: 10016,
+    1030: 10031, 1031: 10019, 1032: 10013, 1033: 10018, 1034: 10017,    # JP-only alternate courses
+    1101: 10025, 1102: 10026, 1106: 10030, 1107: 10034, 1108: 10033, 1109: 10032, 1110: 10031,
+    **{rid: 10027 for rid in (1103, 1111, 1114, 1117)},      # JBC Ladies' Classic
+    **{rid: 10028 for rid in (1104, 1112, 1115, 1118)},      # JBC Sprint
+    **{rid: 10029 for rid in (1105, 1113, 1116, 1119)},      # JBC Classic
+}
+# scenario_id -> its scenario spark group (627 real sparks, always the
+# career's own: 1 URA, 2 Unity Cup, 3 Grand Live, 4 Trackblazer, 5 GM). JP
+# scenarios with one spark group follow; UAF/Cook/Mecha (7-9) pick one of
+# several by a rule not known here, so they roll none rather than URA's.
+_SCENARIO_SPARK_GROUP = {1: 30001, 2: 30002, 3: 30004, 4: 30003, 5: 30005,
+                         6: 30006, 10: 31026, 11: 31027, 12: 31028, 13: 31029, 14: 31030}
 
 # fn(full_state, factors, missed) -> factors, run on every end-of-career roll
 # (the free one and each re-roll). JP trainer skills 4/5 register here.
@@ -15058,16 +16065,21 @@ def handle_factor_select(payload: dict) -> dict:
     after BOTH a failed and a completed career, before finish; captured live:
     request {is_force_delete, current_turn, factor_lottery_id} -> response
     single_mode_factor_select_common with the rolled 3-factor set + rank).
-    Rolls via trained_chara's real factor generator and stashes the result so
-    the flow is stable across re-serves. (The finish-built legacy currently
-    rolls its own factors -- aligning the two is a noted follow-up.)"""
+    Rolls via _career_roll and stashes the result so the flow is stable across
+    re-serves; handle_finish banks the selected roll into the veteran
+    (trained_chara's _generate_sparks is only the fallback when no roll was
+    stashed)."""
     viewer_id = payload["viewer_id"]
+    if region.CURRENT_REGION.get() != "jp":       # JP applies its own, app/jp/features/skill_upgrade.py
+        from .. import skill_evolution
+        try:        # as dispatch guards the rows: a condition text no rule reads must not hold the career's end
+            skill_evolution.apply_picks(viewer_id, payload.get("skill_id_array"))
+        except Exception:
+            log.exception("skill evolution pick failed; the spark screen goes on without it")
     full_state = state_store.get_state(viewer_id) or {}
     stashed = _ensure_factor_roll(viewer_id, full_state)
-    # The request's factor_lottery_id IS the player's pick once more than one
-    # roll exists (single_mode/factor_lottery buys the extra rolls). Recording
-    # it here is what makes handle_finish bank the set the player chose instead
-    # of always the first one -- see _selected_factors.
+    # Kept for a client that names its pick here; the real one names it on
+    # single_mode/finish (handle_finish).
     picked = payload.get("factor_lottery_id")
     if picked and any(r["lottery_id"] == int(picked) for r in stashed["rolls"]):
         stashed["selected_lottery_id"] = int(picked)
@@ -15091,10 +16103,38 @@ def handle_factor_select(payload: dict) -> dict:
 # screen, so it is a house number rather than a wire fact. The TP charge is NOT
 # invented the same way: the client states what it means to spend in the
 # request's own use_tp, and that is exactly what gets deducted.
-_FACTOR_RELOTTERY_LIMIT = 2
+# Real Global serves lottery_remain_num 1 (1,227 of 1,227).
+_FACTOR_RELOTTERY_LIMIT = 1
 
-# The career-scoped skip/fast-forward setting (single_mode/change_short_cut).
+# The event-shortening setting (single_mode/change_short_cut). It belongs to the
+# account: real careers start with the value the last one had.
 SHORT_CUT_KEY = "career_short_cut_state"
+
+
+def _short_cut_story_id(story_id: int, state: int, event_id: int = 0) -> int:
+    """The story the client is served under the event-shortening setting: 1
+    shortens every event, 0 none, 2 only the scenario's, 3 only the trainee's
+    own. Real: 9,426 of 9,426 events that have both ids, under all four values."""
+    trainee = 500000000 <= story_id < 600000000
+    if state == 1 or state == (3 if trainee else 2):
+        return event_engine.wire_story_id(story_id)
+    return _reference_story_id(story_id, event_id)
+
+
+def _stamp_short_cut(viewer_id, response: dict) -> None:
+    """Every served event under the story id the player's setting asks for, and
+    the setting itself on chara_info. JP rewrites its own (jp/story_ids.py)."""
+    data = (response or {}).get("data")
+    if not isinstance(data, dict) or region.CURRENT_REGION.get() == "jp":
+        return
+    state = int((state_store.get_state(viewer_id) or {}).get(SHORT_CUT_KEY, 1))
+    for holder in (data, data.get("single_mode_load_common"), data.get("single_mode_start_common")):
+        if isinstance(holder, dict) and isinstance(holder.get("chara_info"), dict):
+            holder["chara_info"]["short_cut_state"] = state
+    for entry in career_events._response_events(data):
+        if entry.get("story_id"):
+            entry["story_id"] = _short_cut_story_id(
+                int(entry["story_id"]), state, int(entry.get("event_id") or 0))
 
 
 def _ensure_factor_roll(viewer_id, full_state: dict) -> dict:
@@ -15340,7 +16380,6 @@ def _jp_factor_select(viewer_id, full_state: dict, stashed: dict, payload: dict)
     full_state[SKILL_UPGRADE_KEY] = {
         "skill_id_array": list(payload.get("skill_id_array") or []),
         "gain_skill_upgrade_info_array": list(payload.get("gain_skill_upgrade_info_array") or [])}
-    stashed["jp_flow"] = True
     career = full_state.get(STATE_KEY)
     ci = career["data"]["chara_info"] if isinstance(career, dict) else {}
     if not _jp_place_order(full_state, stashed, ci, payload.get("factor_order_request")):
@@ -15361,8 +16400,9 @@ def _jp_factor_select(viewer_id, full_state: dict, stashed: dict, payload: dict)
                     "factor_select_info_array": _jp_factor_rolls(stashed),
                     "factor_relottery_info_array": [],
                     "next_lottery_info": _jp_next_lottery(full_state, stashed)},
-                "single_mode_factor_order_common": _jp_order_common(
-                    full_state, paid_features.ORDER_TICKET_ITEM)}}
+                "single_mode_factor_order_common": dict(
+                    _jp_order_common(full_state, paid_features.ORDER_TICKET_ITEM),
+                    factor_order_info=_jp_order_info(full_state, stashed))}}
 
 
 def _jp_factor_lottery(viewer_id, full_state: dict, career: dict, stashed: dict,
@@ -15389,7 +16429,8 @@ def _jp_factor_lottery(viewer_id, full_state: dict, career: dict, stashed: dict,
             log.warning("factor_lottery refused: no 因子再獲得チケット")
             return refuse()
     lottery_id = _jp_add_roll(viewer_id, full_state, career, stashed)
-    stashed["jp_flow"] = True
+    used = stashed.setdefault("rerolls_by_type", {})
+    used[str(kind)] = used.get(str(kind), 0) + 1
     log.info("factor_lottery (JP type %s): roll %s", kind, lottery_id)
     state_store.save_state(viewer_id, full_state)
     return jp_factor_lottery_reply(full_state, stashed)
@@ -15407,7 +16448,10 @@ def jp_factor_lottery_reply(full_state: dict, stashed: dict) -> dict:
                 "lottery_remain_num": _jp_rerolls_left(stashed),
                 "lottery_count": len(stashed["rolls"]),
                 "factor_select_info_array": _jp_factor_rolls(stashed),
-                "factor_relottery_info_array": [],
+                # The real reply has entries of this shape (response_schema.json, Hot Spring and Ramen) but
+                # no values were kept; one entry per request_lottery_type used is the reading taken here.
+                "factor_relottery_info_array": [{"use_type": int(k), "use_count": n} for k, n in
+                                                (stashed.get("rerolls_by_type") or {}).items()],
                 "next_lottery_info": _jp_next_lottery(full_state, stashed)}}}
 
 
@@ -15438,13 +16482,10 @@ def handle_change_short_cut(payload: dict) -> dict:
     {chara_info, unchecked_event_array, <scenario>_data_set}, and NOOP_SUCCESS's
     empty `data` deserializes all three to null in the middle of a live career
     -- the same shape behind present/index's blank tab and the familiar
-    null-data_set softlocks. So: persist the flag, hand back the standard
-    training-state envelope, and let the outbound sync_chara_info attach
-    whichever data_set the running scenario owns.
-
-    Never captured (no logged session has posted it), so the response shape is
-    dump.cs's declaration rather than a wire fact -- but a well-formed career
-    snapshot is the safe end of that uncertainty."""
+    null-data_set softlocks. So: persist the flag and hand back those three (the
+    outbound sync_chara_info attaches whichever data_set the running scenario
+    owns). Real JP replies carry exactly them, no home_info
+    (data/jp/response_schema.json, single_mode_venus/change_short_cut)."""
     viewer_id = payload["viewer_id"]
     full_state = state_store.get_state(viewer_id) or {}
     career = full_state.get(STATE_KEY)
@@ -15456,14 +16497,11 @@ def handle_change_short_cut(payload: dict) -> dict:
     response = _load_ura_race_seed("train_check_event")
     data = response["data"]
     data["chara_info"] = copy.deepcopy(chara_info)
-    career_home = career["data"].get("home_info")
-    if isinstance(career_home, dict):
-        data["home_info"] = copy.deepcopy(career_home)
     # No events: this is a settings toggle, and re-emitting the turn's pending
     # chain here would play it a second time.
     data["unchecked_event_array"] = []
     # The seed is a race-turn capture; a settings toggle sends none of that.
-    for key in ("race_condition_array", "race_start_info", "race_running_style",
+    for key in ("home_info", "race_condition_array", "race_start_info", "race_running_style",
                 "event_effected_factor_array", "not_down_parameter_info"):
         data.pop(key, None)
     state_store.save_state(viewer_id, full_state)
@@ -15472,14 +16510,23 @@ def handle_change_short_cut(payload: dict) -> dict:
 
 _ALARM_CLOCK_ITEM = 95          # text_data category 23 index 95 = 'Alarm Clock'
 _FREE_CONTINUE_ALLOWANCE = 1    # capture home_info: free_continue_num 1
-_PAID_CONTINUE_ALLOWANCE = 3    # capture home_info: available_continue_num 3
-# fn(full_state) -> extra alarm-clock retries per race (JP trainer skill 3,
+# Retries PER CAREER, free ones included (real: 869 of 869 accepted continue replies count
+# 2, 1, 0 across the turns of a career; Trackblazer 4, 3, 2, 1, 0). 12 = the real JP Hot Spring
+# start seed; the other JP careers are unrecorded and keep 3.
+_CONTINUE_ALLOWANCE = {4: 5, 12: 5}
+_CONTINUE_ALLOWANCE_DEFAULT = 3
+CONTINUES_USED_KEY = "career_continues_used"      # per career
+FREE_CONTINUE_TIME_KEY = "free_continue_time"     # account-wide: the free one is daily
+_FREE_CONTINUE_RESET_UTC_HOUR = 15                # real: back at 15:00:00 UTC, 3 of 3 seen to the second
+# fn(full_state) -> extra alarm-clock retries per career (JP trainer skill 3,
 # "レースでコンティニューできる回数を10回増やす").
 CONTINUE_BONUS_HOOKS: list = []
 
 
 def _paid_continue_allowance(full_state: dict) -> int:
-    return _PAID_CONTINUE_ALLOWANCE + sum(h(full_state) for h in CONTINUE_BONUS_HOOKS)
+    ci = ((full_state.get(STATE_KEY) or {}).get("data") or {}).get("chara_info") or {}
+    return (_CONTINUE_ALLOWANCE.get(ci.get("scenario_id"), _CONTINUE_ALLOWANCE_DEFAULT)
+            + sum(h(full_state) for h in CONTINUE_BONUS_HOOKS))
 
 
 def _alarm_clock_stock(full_state: dict) -> int:
@@ -15498,20 +16545,52 @@ def _spend_alarm_clock(full_state: dict) -> bool:
     return False
 
 
-def _continue_counts(full_state: dict, ctx: dict | None) -> dict:
-    """The four retry fields a real career's home_info carries. Both budgets are
-    scoped to the race currently on the table (they live on RACE_CTX_KEY, which
-    race_out clears), and the alarm-clock count is capped by what the player
-    actually owns -- offering a retry they can't pay for is how the button ends
-    up doing nothing."""
-    ctx = ctx or {}
-    free_left = max(0, _FREE_CONTINUE_ALLOWANCE - int(ctx.get("continue_free_used") or 0))
-    paid_left = max(0, _paid_continue_allowance(full_state) - int(ctx.get("continue_paid_used") or 0))
+def _continue_counts(full_state: dict) -> dict:
+    """The four retry fields of home_info. Not capped by the clocks owned: the
+    real field still says 4 with 0 left in stock, and the request is refused."""
+    used_at = int(full_state.get(FREE_CONTINUE_TIME_KEY) or 0)
+    day = lambda t: (t - _FREE_CONTINUE_RESET_UTC_HOUR * 3600) // 86400
     return {
-        "available_free_continue_num": free_left,
-        "available_continue_num": min(paid_left, _alarm_clock_stock(full_state)),
+        "available_continue_num": max(0, _paid_continue_allowance(full_state)
+                                      - int(full_state.get(CONTINUES_USED_KEY) or 0)),
+        "available_free_continue_num": int(day(used_at) < day(patch._servertime())),
         "free_continue_num": _FREE_CONTINUE_ALLOWANCE,
+        "free_continue_time": used_at,
     }
+
+
+def _take_continue(full_state: dict, continue_type) -> bool:
+    """Pay one retry (2 = alarm clock, else the daily free one) out of the
+    career's budget; False when it can't be paid. Every continue endpoint."""
+    counts = _continue_counts(full_state)
+    if counts["available_continue_num"] <= 0:
+        return False
+    if continue_type == 2:
+        if not _spend_alarm_clock(full_state):
+            return False
+    elif counts["available_free_continue_num"] <= 0:
+        return False
+    else:
+        full_state[FREE_CONTINUE_TIME_KEY] = patch._servertime()
+    full_state[CONTINUES_USED_KEY] = int(full_state.get(CONTINUES_USED_KEY) or 0) + 1
+    return True
+
+
+def _continue_offered(chara_info: dict, ctx: dict, race_history) -> bool:
+    """Whether this race may be retried at all. Global: only a goal that was
+    missed or Grand Masters' own final (real: 52 of 52 accepted, 0 of 217 other
+    losses); any loss in Trackblazer (59 of 59). ponytail: JP keeps any loss, unrecorded."""
+    rank = int(ctx.get("player_finish_order") or 1)
+    if rank == 1:
+        return False
+    if (region.CURRENT_REGION.get() == "jp" or chara_info.get("scenario_id") == 4
+            or scenarios.for_chara(chara_info).owns_goal_race_result(chara_info, ctx.get("program_id"))):
+        return True
+    route = tuple(chara_info.get("route_race_id_array") or ())
+    missed = ctx.get("is_goal") and any(t == ctx.get("turn") and cv1 and rank > cv1
+                                        for t, _cid, _kind, cv1 in _route_goal_rows(route))
+    # ...or a fan / grade goal still short on its deadline: the same career-ending loss
+    return bool(missed) or _race_failed_goal(chara_info, ctx, rank, race_history)
 
 
 def handle_continue(payload: dict) -> dict:
@@ -15526,10 +16605,7 @@ def handle_continue(payload: dict) -> dict:
     It cost nothing and reported nothing: no Alarm Clock was consumed and
     `available_continue_num` -- the field the client actually reads to decide
     whether a paid retry is on offer -- was never sent, so it kept whatever the
-    career-start fixture froze it at. Worse, the one line that did touch the
-    counters HANDED BACK a free retry on every alarm-clock use
-    (`available_free_continue_num = 0 if type == 1 else 1`). Both budgets are
-    now tracked per race and spent for real."""
+    career-start fixture froze it at. One budget per career, see _take_continue."""
     viewer_id = payload["viewer_id"]
     full_state = state_store.get_state(viewer_id) or {}
     ctx = full_state.get(RACE_CTX_KEY)
@@ -15539,34 +16615,36 @@ def handle_continue(payload: dict) -> dict:
     # retry (it always has: the result screen IS race_end). The old guard
     # refused on end_committed, i.e. on every real retry, so the button never
     # worked (live-reported). Instead, roll the committed loss back.
-    if not ctx or chara_info is None or ctx.get("won"):
+    if not ctx or chara_info is None:
+        return refuse()
+    cd = full_state[STATE_KEY]["data"]
+    history = cd.get("race_history") or []
+    if not ctx.get("end_committed"):
+        history = history + [{"turn": ctx.get("turn"), "program_id": ctx.get("program_id"),
+                              "result_rank": ctx.get("player_finish_order")}]
+    if not _continue_offered(chara_info, ctx, history):
         return refuse()
     # Pay for it before anything is rolled back -- a refused retry must leave
     # the lost race exactly as it stands.
     continue_type = payload.get("continue_type")
-    counts = _continue_counts(full_state, ctx)
-    if continue_type == 2:
-        if counts["available_continue_num"] <= 0 or not _spend_alarm_clock(full_state):
-            return refuse()
-        ctx["continue_paid_used"] = int(ctx.get("continue_paid_used") or 0) + 1
-    else:
-        if counts["available_free_continue_num"] <= 0:
-            return refuse()
-        ctx["continue_free_used"] = int(ctx.get("continue_free_used") or 0) + 1
-    career = full_state.get(STATE_KEY)
-    if ctx.get("end_committed") and isinstance(career, dict):
-        cd = career["data"]
-        hist = cd.get("race_history") or []
-        if hist and hist[-1].get("program_id") == ctx.get("program_id"):
-            hist.pop()
-        ci_live = cd["chara_info"]
-        ci_live["fans"] = max(0, (ci_live.get("fans") or 0)
-                              - (ctx.get("gained_fans_committed") or 0))
-        ci_live["playing_state"] = 2   # back to the pre-race state
-        ctx.pop("pending_reward", None)
-        ctx.pop("gained_fans_committed", None)
+    if not _take_continue(full_state, continue_type):
+        return refuse()
+    if ctx.get("end_committed"):
+        # Everything the lost race_end banked in the career goes back, and its
+        # drops leave the account, so the next race_end pays the race once.
+        before = ctx.pop("before_end", None) or {}
+        epithets_met = cd["chara_info"].get("nickname_id_array") or []
+        cd.update(before.get("career") or {})
+        cd["chara_info"]["nickname_id_array"] = epithets_met     # a retry takes none back
+        full_state.update(before.get("state") or {})
+        for it in (ctx.get(RACE_REWARD_CREDITED_KEY) or {}).get("add_item_list") or []:
+            presents._add_item(full_state, it["item_id"], -it["number"])
+        for key in (RACE_REWARD_CREDITED_KEY, RACE_TROPHY_KEY, "reward_info", "pending_reward",
+                    "gained_fans_committed"):
+            ctx.pop(key, None)
         ctx["end_committed"] = False
-        chara_info = copy.deepcopy(ci_live)
+        cd["chara_info"]["playing_state"] = 2   # back to the pre-race state
+        chara_info = copy.deepcopy(cd["chara_info"])
     race_info = _race_info_for_program(ctx.get("program_id")) or {}
     sim = None
     if race_info.get("race_instance_id"):
@@ -15576,7 +16654,6 @@ def handle_continue(payload: dict) -> dict:
             # a CONTINUE re-runs the race -- Happy Meek must still be in it
             with_happy_meek=_meek_in_finals(full_state, chara_info,
                                             ctx.get("finals_round")),
-            happy_meek_level=_happy_meek_finals_level(full_state),
             finals_rivals=_scenario_finals_rivals(
                 chara_info, ctx.get("finals_round")))
     prev_finish = ctx.get("player_finish_order")
@@ -15589,7 +16666,8 @@ def handle_continue(payload: dict) -> dict:
                    player_finish_time=sim.get("player_finish_time"),
                    player_popularity=sim.get("player_popularity"),
                    rival_finish_orders=sim.get("rival_finish_orders"),
-                   beat_happy_meek=sim.get("beat_happy_meek", False))
+                   beat_happy_meek=sim.get("beat_happy_meek", False),
+                   **{k: sim.get(k) for k in _RACE_RUN_FACTS})
     # LOUD ON PURPOSE. A retry that re-rolls nothing is invisible from the
     # outside -- the client just replays a race that looks identical -- so the
     # seed and the new finish order go in the log every time (user-reported
@@ -15623,21 +16701,25 @@ def handle_continue(payload: dict) -> dict:
     race_ci["race_program_id"] = ctx.get("program_id")
     data["chara_info"] = race_ci
     if ctx.get("race_start_info"):
+        # which attempt at this race it is (real: race_start before it + 1, 111 of 111)
+        ctx["race_start_info"]["continue_num"] = ctx["continue_used"]
         data["race_start_info"] = copy.deepcopy(ctx["race_start_info"])
     data["unchecked_event_array"] = []
     if isinstance(career, dict) and isinstance(career["data"].get("home_info"), dict):
         # Persist the spent budgets on the career's own home_info, not just this
         # response: every later response serves that copy back, so a
         # response-only edit was undone by the next call.
-        career["data"]["home_info"].update(_continue_counts(full_state, ctx))
+        career["data"]["home_info"].update(_continue_counts(full_state))
         data["home_info"] = copy.deepcopy(career["data"]["home_info"])
-        # home_info in the response makes the shared backfill attach
-        # ura_data_set, the sixth field of the contract.
-    if continue_type == 2:
-        # `user_item` is ONE {item_id, number} -- the alarm clock's new count --
-        # not a list, which is why the spend never showed up in the client.
-        data["user_item"] = {"item_id": _ALARM_CLOCK_ITEM,
-                             "number": _alarm_clock_stock(full_state)}
+    # ura_data_set, the sixth field of the contract: URA only (nobody else
+    # persists the key), in 448 of 448 real replies.
+    if isinstance(career, dict) and isinstance(career["data"].get("ura_data_set"), dict):
+        data["ura_data_set"] = copy.deepcopy(career["data"]["ura_data_set"])
+    # `user_item` is ONE {item_id, number} -- the alarm clock's new count --
+    # not a list, which is why the spend never showed up in the client. The
+    # free retry says null (real: 25 of 25), never leaves it out.
+    data["user_item"] = ({"item_id": _ALARM_CLOCK_ITEM, "number": _alarm_clock_stock(full_state)}
+                         if continue_type == 2 else None)
     state_store.save_state(viewer_id, full_state)
     return {"response_code": 1, "data_headers": {"result_code": 1, "notifications": {}},
             "data": data}
@@ -15659,7 +16741,7 @@ def _apply_camp_rest(chara_info: dict, current_vital: int, group: int = _CAMP_OU
 
 def _apply_recreation(chara_info: dict, current_vital: int):
     """Apply a Recreation outing with the real outcome rates (Percentages-of-Events
-    guide) and return (command_result.command_id, energy_capped) -- the CHOSEN
+    guide) and return (command_result.command_id, energy_capped, sub_id) -- the CHOSEN
     outing group (301 Riverbank / 302 Karaoke / 303 Shrine), which is what makes
     the client play that outing's animation, and whether an energy gain the
     outing rolled was wasted on an already-full vital bar (Karaoke never rolls
@@ -15681,17 +16763,14 @@ def _apply_recreation(chara_info: dict, current_vital: int):
     r = random.random()
     if r < 0.35:                 # Karaoke
         add_mood(2)
-        return _OUTING_KARAOKE, capped
+        return _OUTING_KARAOKE, capped, 1
     if r < 0.65:                 # Riverbank stroll
         add_mood(1); add_energy(10)
-        return _OUTING_RIVERBANK, capped
-    if r < 0.85:                 # Shrine +10
-        add_mood(1); add_energy(10)
-    elif r < 0.95:               # Shrine +20
-        add_mood(1); add_energy(20)
-    else:                        # Shrine +30
-        add_mood(1); add_energy(30)
-    return _OUTING_SHRINE, capped
+        return _OUTING_RIVERBANK, capped, 1
+    # Shrine: the paper drawn is sub_id 1 for +30, 2 for +20, 3 for +10 (116 real outings)
+    draw = 3 if r < 0.85 else 2 if r < 0.95 else 1
+    add_mood(1); add_energy(10 * (4 - draw))
+    return _OUTING_SHRINE, capped, draw if (chara_info.get("scenario_id") or 0) <= 5 else 1
 
 
 def _facility_failure_cards(chara_info: dict, partners) -> list:
@@ -15707,11 +16786,11 @@ def _facility_failure_cards(chara_info: dict, partners) -> list:
 def _roll_training_failure(command_id, current_vital: int, conditions=None, deck=(),
                            in_facility_ids=(), support_card_levels: dict = None,
                            shown_rate=None):
-    """Roll whether a training FAILS (no apply). Returns (failed, is_worst).
-    Facility-aware failure_rate; escalates to the 'Worst' (Don't Overdo It) event
-    at >= 80%, else 'Normal' (Get Well Soon). The outcome is applied later when
-    the player commits the Top/Bottom choice (see resolve_failure). Wit (106)
-    can 'fail' too but has no infirmary event -- handled by the caller.
+    """Roll whether a training FAILS (no apply). Returns (failed, rate in %);
+    the rate picks the infirmary event (single_mode_events.roll_fail_event).
+    The outcome is applied later when the player commits the Top/Bottom choice
+    (see resolve_failure). Wit (106) can 'fail' too but has no infirmary event
+    -- handled by the caller.
 
     in_facility_ids/support_card_levels: EFFECT_FAILURE_RATE_ZERO_CHANCE (112,
     gametora-confirmed) -- an unlocked card actually placed in this facility
@@ -15719,21 +16798,21 @@ def _roll_training_failure(command_id, current_vital: int, conditions=None, deck
     shows that (shown_rate); it is rolled here only without one."""
     stat = _COMMAND_TRAINED_STAT.get(command_id)
     if stat is None:
-        return False, False
+        return False, 0
     if shown_rate is None and training_formula.training_failure_zero_proc(
             in_facility_ids, support_card_levels):
-        return False, False
+        return False, 0
     # THE RATE THE BUTTON SHOWED, when there is one: it already carries the
     # facility's level, the cards standing there and any scenario override.
     # Recomputing here read the facility at level 1 with the whole deck's
     # failure-rate down, so the roll and the button could disagree.
+    # ponytail: with no shown rate the facility is read at level 1 (its level is not passed in here)
     fail_pct = shown_rate if shown_rate is not None else training_formula.failure_rate(
-        current_vital, command_id=command_id, conditions=conditions, deck=deck)
+        current_vital, command_id=command_id, conditions=conditions,
+        facility_cards=[(sid, (support_card_levels or {}).get(sid)) for sid in in_facility_ids])
     if training_formula.forced_failure_rate() is not None:
         fail_pct = training_formula.forced_failure_rate()
-    if fail_pct <= 0 or random.random() * 100 >= fail_pct:
-        return False, False
-    return True, fail_pct >= 80
+    return random.random() * 100 < fail_pct, fail_pct
 
 
 def _simulate_exec_command(career_state: dict, payload: dict, unlocked_npcs=(),
@@ -15762,6 +16841,10 @@ def _simulate_exec_command(career_state: dict, payload: dict, unlocked_npcs=(),
     extra team_data_set field into every single training turn."""
     template_pair = fixtures.first("single_mode/exec_command") or fixtures.first("single_mode_team/exec_command")
     response = template_pair.response_copy()
+    # The capture's own "nothing happened" lines: the UmaDumpy one says "Energy
+    # is full", which every training then repeated.
+    nothing = response["data"].get("not_up_parameter_info") or {}
+    nothing.update({field: [] for field in nothing})
     chara_info = copy.deepcopy(career_state["data"]["chara_info"])
     # BUG FOUND 2026-08-20 (user-prompted -- "do we still send static data if
     # it's close enough?"): the preferred single_mode/exec_command capture
@@ -15816,7 +16899,7 @@ def _simulate_exec_command(career_state: dict, payload: dict, unlocked_npcs=(),
     # Roll a training failure FIRST (only for real facility training). On failure
     # the stat gains are forfeited; the mood/stat penalty is applied later when
     # the player picks the Top/Bottom infirmary choice (handle_exec_command
-    # queues the 7014/7015 event + stores the context). EXCEPTION: wit (106) has
+    # queues the failure event + stores the context). EXCEPTION: wit (106) has
     # no infirmary event -- it just fails with its usual +5 energy, no penalty.
     # Camp facilities (601-605) share the base facility's failure behaviour --
     # and so do a scenario's own camp ids (Design Your Island's 3601-3605).
@@ -15827,13 +16910,14 @@ def _simulate_exec_command(career_state: dict, payload: dict, unlocked_npcs=(),
     shown = next((c.get("failure_rate") for c in
                    (career_state.get("data", {}).get("home_info", {}).get("command_info_array") or [])
                    if c.get("command_id") == command_id and c.get("command_type") == 1), None)
-    failed, worst = _roll_training_failure(
+    failed, fail_rate = _roll_training_failure(
         base_command, current_vital, conditions=chara_info.get("chara_effect_id_array"),
         deck=_career_deck(chara_info), in_facility_ids=in_facility_ids,
         support_card_levels=support_card_levels,
         shown_rate=int(shown) if shown is not None and current_vital == chara_info.get("vital", current_vital) else None)
 
     outing_group = None   # recreation: the chosen outing (301/302/303) to report
+    outing_draw = 1
     data_infirmary = False  # infirmary visit -> queue event 7016 (see caller)
     slacked = False       # Slacker no-show -> queue her 'Slacking Off' story
     rest_outcome = None   # rest: the rolled-but-unapplied outcome (energy is deferred)
@@ -15865,6 +16949,7 @@ def _simulate_exec_command(career_state: dict, payload: dict, unlocked_npcs=(),
     # (6, see the crane game) and any stat the gains land on that is already at
     # its cap (1-5, "<stat> is in superb form") -- see _note_not_up.
     not_up = []
+    full_bonds = []       # charas trained with whose bond was already 100
     # A command only the scenario has (Onsen's PR): its gains come from the
     # scenario, and none of the branches below apply. None everywhere else.
     scenario_params = (scenarios.for_chara(chara_info).scenario_command(
@@ -15893,7 +16978,7 @@ def _simulate_exec_command(career_state: dict, payload: dict, unlocked_npcs=(),
         rest_outcome = _roll_rest_outcome()
         outing_group = 701
     elif is_recreation:
-        outing_group, energy_capped = _apply_recreation(chara_info, current_vital)
+        outing_group, energy_capped, outing_draw = _apply_recreation(chara_info, current_vital)
         if energy_capped:
             not_up.append(6)
     elif command_id == _INFIRMARY_COMMAND_ID or command_type == _INFIRMARY_COMMAND_TYPE:
@@ -15901,9 +16986,10 @@ def _simulate_exec_command(career_state: dict, payload: dict, unlocked_npcs=(),
         # energy/cure land when event 7016 resolves. Flagged for the caller.
         data_infirmary = True
         outing_group = _INFIRMARY_COMMAND_ID
-    elif conditions.skips_training(chara_info):
-        # SLACKER: 'may not show up to training' -- the facility is clicked but
-        # nothing is gained this turn (energy still goes, like a wasted turn).
+    elif preview and conditions.skips_training(chara_info):
+        # SLACKER: 'may not show up to training' -- the facility is clicked and
+        # the turn is gone, but nothing is gained and no energy is spent (the one
+        # real case, Grand Live turn 42: 100 -> 100, result_state 10).
         #
         # ...and it PLAYS HER 'Slacking Off' STORY (suffix 712) rather than
         # silently eating the turn (live-reported). Same correction the other
@@ -15916,8 +17002,6 @@ def _simulate_exec_command(career_state: dict, payload: dict, unlocked_npcs=(),
         # _CONDITION_PROC_CHANCE on purpose, since its trigger is "a facility
         # was clicked", not "a turn passed" -- so this is the only place its
         # story can come from.
-        chara_info["vital"] = max(0, current_vital - 5)
-        applied = False
         slacked = True
         log.info("slacker: trainee skipped training this turn")
     else:
@@ -15933,13 +17017,17 @@ def _simulate_exec_command(career_state: dict, payload: dict, unlocked_npcs=(),
         # capped ones).
         if applied:
             _note_capped_facility_stats(chara_info, command_id, not_up)
+            # Wit's energy on a full bar: "Energy is full" (120 of 120 real).
+            if (region.CURRENT_REGION.get() == "global" and current_vital >= chara_info.get("max_vital", 100)
+                    and any(p.get("target_type") == 10 and p.get("value", 0) > 0 for p in preview)):
+                not_up.append(6)
         if applied:
             # Bond gain: every support card placed in the trained facility this
             # turn gains bond (cap 100). At bond >= 80 in its own-type facility it
             # starts triggering friendship (rainbow) training, which the next
             # preview picks up automatically (previews read live bonds).
-            # Scenario NPCs sharing the facility (Director 102 / Reporter 103 /
-            # Meek 2001) gain their own, slower +2 (capture-measured) -- their
+            # Scenario NPCs sharing the facility (anyone who is no deck card)
+            # gain their own, slower +2 (capture-measured) -- their
             # evaluation rows are ensured on the fly so careers started before
             # the rows were seeded still accrue.
             fac_index = training_formula._facility_index_for(command_id)
@@ -15976,9 +17064,12 @@ def _simulate_exec_command(career_state: dict, payload: dict, unlocked_npcs=(),
                 full_state[SHARED_NEXT_TURN_KEY] = {
                     "turn": int(chara_info.get("turn") or 0) + 1, "positions": shared}
             for pos in trained_here:
-                if pos in gl_supporters:
+                # A teammate's or Happy Meek's bond never moves from training (real 2,046 of 2,046).
+                if pos in gl_supporters or (pos or 0) >= 1000:
                     continue
-                if pos in _NPC_TARGET_IDS:
+                # Director, reporter, a career's own: Unity Cup's Riko 106 (real 44 of 44), Light Hello 108 ...
+                npc = pos not in pos_to_sid
+                if npc:
                     _ensure_npc_eval(chara_info, pos)
                     gain = _NPC_BOND_GAIN
                 else:
@@ -15986,8 +17077,12 @@ def _simulate_exec_command(career_state: dict, payload: dict, unlocked_npcs=(),
                         scenarios.for_chara(chara_info).training_bond_bonus(full_state, chara_info)
                         if full_state is not None else 0)
                 # Charming: +2 friendship with each training partner.
-                gain = conditions.bond_gain(chara_info, gain, npc=pos in _NPC_TARGET_IDS)
+                gain = conditions.bond_gain(chara_info, gain, npc=npc)
                 bond_before = _bond_of(chara_info, pos)
+                named = (event_engine.card_chara_id(pos_to_sid[pos]) if pos in pos_to_sid
+                         else event_engine._NPC_BOND_CHARAS.get(pos))
+                if bond_before >= _BOND_MAX and named:   # a teammate's real bond stays 0
+                    full_bonds.append(named)
                 _set_bond(chara_info, pos, min(_BOND_MAX, bond_before + gain))
                 # EFFECT_FRIENDSHIP_STACKING (106, gametora-confirmed) -- a real
                 # commit only (never a preview), using the SAME friendship
@@ -16031,8 +17126,7 @@ def _simulate_exec_command(career_state: dict, payload: dict, unlocked_npcs=(),
                 hint_reveals = scenarios.for_chara(chara_info).hint_reveals(
                     full_state, chara_info, command_id, hint_reveals)
         else:
-            # Some other non-training command (race entry etc.) -- spend vital.
-            chara_info["vital"] = max(0, current_vital - 20)
+            return None       # a command no screen offers; the caller refuses it
 
     # Per-turn condition risks are NOT applied here any more: they play as their
     # own event (see _maybe_fire_condition_event), so the cost shows on its own
@@ -16051,15 +17145,19 @@ def _simulate_exec_command(career_state: dict, payload: dict, unlocked_npcs=(),
     data["chara_info"] = chara_info
     data["unchecked_event_array"] = []
     _note_not_up(data, not_up)
+    if full_bonds and region.CURRENT_REGION.get() == "global":
+        # In partner order, on a successful training only (3,684 of 3,684 real).
+        data.setdefault("not_up_parameter_info", {})["evaluation_chara_id_array"] = full_bonds
     # result_state 2 = success, 1 = failure (the client plays the failure
     # cutscene). The infirmary event (non-wit) is queued by handle_exec_command.
     # Recreation's command_id is 0, so echo its command_group_id instead.
     data["command_result"] = {"command_id": outing_group or command_id or command_group_id or 0,
                               "sub_id": (int(payload.get("select_id") or 1)
-                                         if outing_group == _OUTING_COMMAND_GROUP else 1),
-                              "result_state": 1 if failed else 2}
+                                         if outing_group == _OUTING_COMMAND_GROUP else outing_draw),
+                              # 10 = a Slacker's no-show
+                              "result_state": 1 if failed else 10 if slacked else 2}
     data["_training_failed"] = failed and base_command != 106  # handoff flag (stripped later)
-    data["_training_worst"] = worst
+    data["_training_fail_rate"] = fail_rate
     data["_rest_outcome"] = rest_outcome   # handoff: rest event + deferred energy
     data["_trip_stories"] = trip_stories   # handoff: forced-rest chapter beats
     data["_hint_reveals"] = hint_reveals   # handoff: [(event_entry, effects), ...]
@@ -16157,6 +17255,40 @@ def _upsert_chara_collection(full_state: dict, final_chara_info: dict) -> None:
                            training_num=1, fan=max(1, fans), max_grade=grade))
 
 
+def _career_campaigns(scenario_id) -> list:
+    """The running career campaigns that pay at the finish: campaign_data
+    effect 1 multiplies Monies and Support Points, 11 the bond. target_id
+    names one scenario, or 0 for all. Rows with an open_flag_id are for some
+    accounts only (253 ran through 92 recorded finishes and applied to none)."""
+    now = patch._servertime()
+    return [dict(r) for r in master_data.query(
+        "SELECT campaign_id, effect_type_1, effect_value_1 FROM campaign_data "
+        "WHERE target_type=1 AND effect_type_1 IN (1, 11) AND open_flag_id=0 "
+        "AND target_id IN (0, ?) AND start_time<=? AND end_time>=? ORDER BY campaign_id",
+        (int(scenario_id or 0), now, now))]
+
+
+def _campaign_rate(campaigns: list, effect_type: int) -> float:
+    return max([c["effect_value_1"] / 100 for c in campaigns
+                if c["effect_type_1"] == effect_type], default=1)
+
+
+def _finish_rewards(record: dict, campaigns: list) -> list:
+    """add_item_list of a completed Global career (real: 151 of 151 finishes).
+    Monies (item 59) go by the fan grade, Support Points (110) by the rank
+    letter (E 500+150 .. SS 500+450, UG and up 1,050) plus the races won.
+    Fan grades 1, 2, 5, 7 and 5-7 wins were never recorded: those continue
+    the same steps."""
+    grade, rank = record.get("chara_grade") or 0, record.get("rank") or 0
+    money = {9: 10000, 10: 12500}.get(grade, 1250 * max(0, grade - 2))
+    wins = sum(1 for r in record.get("race_result_list") or () if r.get("result_rank") == 1)
+    points = 1050 if rank >= 19 else 500 + 50 * ((rank + 1) // 2)
+    points += 50 * sum(wins >= n for n in (4, 7, 10))
+    rate = _campaign_rate(campaigns, 1)
+    return [{"item_id": 59, "number": int(money * rate)},
+            {"item_id": 110, "number": int(points * rate)}]
+
+
 def handle_finish(payload: dict) -> dict:
     """single_mode/finish: ends the active career. ALWAYS clears the career (so
     the in-game "delete data" / give-up button reliably resets it -- previously
@@ -16167,7 +17299,8 @@ def handle_finish(payload: dict) -> dict:
     viewer_id = payload["viewer_id"]
     full_state = state_store.get_state(viewer_id) or {}
     career_state = full_state.get(STATE_KEY)
-    # JP names the kept spark roll here rather than on factor_select.
+    # The kept spark roll is named here, not on factor_select (real: 151 of 151
+    # finishes, Global and JP alike).
     picked = payload.get("factor_lottery_id")
 
     roster = None
@@ -16178,6 +17311,8 @@ def handle_finish(payload: dict) -> dict:
     scenario_record_rewards = []
     training_challenge_result = None
     story_event_info = None
+    campaigns = []
+    add_item_list = []
     if isinstance(career_state, dict):
         final_chara_info = career_state.get("data", {}).get("chara_info")
         turn = (final_chara_info or {}).get("turn", 0) or 0
@@ -16196,7 +17331,7 @@ def handle_finish(payload: dict) -> dict:
                 full_state = state_store.get_state(viewer_id)
                 career_state = full_state[STATE_KEY]
                 stashed_roll = full_state.pop("career_factor_roll", None)
-                if (isinstance(stashed_roll, dict) and stashed_roll.get("jp_flow") and picked
+                if (isinstance(stashed_roll, dict) and picked
                         and any(r.get("lottery_id") == int(picked)
                                 for r in stashed_roll.get("rolls") or ())):
                     stashed_roll["selected_lottery_id"] = int(picked)
@@ -16232,6 +17367,13 @@ def handle_finish(payload: dict) -> dict:
                 scenario_record_rewards = archive_directory.settle_scenario_record(
                     full_state, directory_before, new_record)
                 _upsert_chara_collection(full_state, final_chara_info)
+                campaigns = _career_campaigns(new_record.get("scenario_id"))
+                # JP pays Club Points as well and another amount of Monies (its
+                # one recording: 37,500 and 200), so its reply stays as it was.
+                if region.CURRENT_REGION.get() == "global":
+                    add_item_list = _finish_rewards(new_record, campaigns)
+                    for item in add_item_list:
+                        shop.add_item(full_state, item["item_id"], item["number"])
                 # BOND. A completed career pays the trainee permanent bond
                 # points on the run's final RANK -- see bond.career_love_points
                 # for the captured ladder (B->15, A->16, SS->18). Only a run
@@ -16243,7 +17385,8 @@ def handle_finish(payload: dict) -> dict:
                 rank_id = (new_record or {}).get("rank") or 0
                 if love_chara_id and rank_id:
                     love_point_info, new_chara_profile_array = bond.grant(
-                        full_state, love_chara_id, bond.career_love_points(rank_id))
+                        full_state, love_chara_id,
+                        int(bond.career_love_points(rank_id) * _campaign_rate(campaigns, 11) + 0.5))
                 state_store.save_state(viewer_id, full_state)
             except Exception:
                 # Logged, not swallowed: this used to fail silently, and its
@@ -16261,20 +17404,24 @@ def handle_finish(payload: dict) -> dict:
                 full_state = state_store.get_state(viewer_id) or {}
                 career_data = (career_state or {}).get("data") or {}
                 facts = epithets.build_facts(career_data, final_chara_info, full_state)
-                earned = epithets.award_for_career(
+                facts["career_complete"] = True
+                earned = sorted(set(epithets.earned_ids(facts))
+                                | set((final_chara_info or {}).get("nickname_id_array") or ()))
+                if final_chara_info is not None:
+                    final_chara_info["nickname_id_array"] = earned
+                epithets.award_for_career(
                     full_state, career_data, final_chara_info, facts=facts)
                 if earned:
                     if isinstance(new_record, dict):
-                        # The client reads nickname_id_array off the
-                        # trained_chara for the epithet display / profile badge.
-                        existing = list(new_record.get("nickname_id_array") or ())
-                        new_record["nickname_id_array"] = existing + [
-                            i for i in earned if i not in existing]
+                        # The veteran lists every epithet of THIS run, owned
+                        # before or not, and wears the best one (real: 150 of 150).
+                        worn = {"nickname_id_array": earned, "nickname_id": epithets.best_id(earned)}
+                        new_record.update(worn)
                         roster_now = full_state.get(trained_chara.ROSTER_KEY)
                         if isinstance(roster_now, list):
                             for rec in roster_now:
                                 if rec.get("trained_chara_id") == new_record.get("trained_chara_id"):
-                                    rec["nickname_id_array"] = new_record["nickname_id_array"]
+                                    rec.update(worn)
                                     break
                     state_store.save_state(viewer_id, full_state)
             except Exception:
@@ -16334,8 +17481,9 @@ def handle_finish(payload: dict) -> dict:
         # (live-reported 2026-08-28: parent 1319, an id this server has never
         # issued, rejected at single_mode_live/start).
         smfc["trained_chara"] = copy.deepcopy(
-            roster if roster is not None
-            else trained_chara._get_or_seed_roster(viewer_id))
+            [{k: v for k, v in rec.items() if k not in trained_chara.PRIVATE_KEYS}
+             for rec in (roster if roster is not None
+                         else trained_chara._get_or_seed_roster(viewer_id))])
         # The same leak one field over: the template's 1871 is an id INSIDE
         # those 237 -- "your new veteran is <a horse you do not own>". 0 is the
         # only honest value when no legacy was created, since whatever id goes
@@ -16344,6 +17492,8 @@ def handle_finish(payload: dict) -> dict:
                                     if new_record is not None else 0)
         if final_chara_info is not None:
             smfc["chara_info"] = copy.deepcopy(final_chara_info)
+            if new_record is not None:
+                smfc["chara_info"].update(state=4, playing_state=11)      # real: 151 of 151
         # The same frozen-fixture leak as trained_chara above, one field over:
         # the template's love_point_info/update_user_chara_info are the CAPTURE
         # account's bond numbers for the CAPTURE account's trainee (3,200-odd
@@ -16375,6 +17525,9 @@ def handle_finish(payload: dict) -> dict:
                    or (final_chara_info or {}).get("card_id") or 0)
         smfc["directory_card_array"] = (
             archive_directory.card_array(viewer_id, horses, card_id) if card_id else [])
+        for card in smfc["directory_card_array"]:       # fields no real one has (927 of 927)
+            for key in ("arrive_route_race_id", "chara_seed", "register_time", "use_type", "wins"):
+                card["trained_chara"].pop(key, None)
         smfc["directory_ranking"] = (
             archive_directory.ranking_of(horses, new_record["trained_chara_id"])
             if new_record is not None else 0)
@@ -16396,6 +17549,19 @@ def handle_finish(payload: dict) -> dict:
         smfc["transfer_event_info"] = transfer.transfer_event_info(viewer_id)
         smfc["training_challenge_result"] = training_challenge_result
         smfc["story_event_info"] = story_event_info
+        # The club's points this month: a career adds its fans (real: twice the
+        # total moved by exactly the fans of the career just finished).
+        circle = social.circle_of(viewer_id)
+        smfc["circle_point"] = social.add_circle_point(
+            circle["circle_id"], (new_record or {}).get("fans") or 0) if circle else 0
+        # The running career campaigns of effect 1 (race rewards) and 11: 150 of 150
+        # real finishes. Effects 4, 7, 9 and 13 ran too and are not named; 3, 5 and
+        # 12 never ran while recording.
+        smfc["campaign_id_array"] = _race_reward_campaigns(
+            (final_chara_info or {}).get("scenario_id"), patch._servertime(), "(1, 11)")[0]
+        smfc["limited_shop_info"] = limited_shop.snapshot_info(saved)
+        if region.CURRENT_REGION.get() == "global" and isinstance(smfc.get("reward_item_info"), dict):
+            smfc["reward_item_info"]["add_item_list"] = add_item_list
     return response
 
 
@@ -16468,7 +17634,6 @@ def handle_race_analyze(payload: dict) -> dict:
                 chara_info, viewer_id, race_info["race_instance_id"],
                 running_style=style, program_id=race_info.get("program_id"),
                 with_happy_meek=_meek_in_finals(full_state, chara_info, finals_round),
-                happy_meek_level=_happy_meek_finals_level(full_state),
                 finals_rivals=_scenario_finals_rivals(chara_info, finals_round))
             if sim:
                 horses = copy.deepcopy(sim.get("race_horse_data") or [])

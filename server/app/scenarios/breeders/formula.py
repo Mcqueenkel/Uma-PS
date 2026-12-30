@@ -70,24 +70,15 @@ def home_line(chara_info: dict, command_id: int, level: int, partners, card_leve
     out = {}
     for tt, value in raw.items():
         cap = sp_cap if tt == TARGET_SP else main_cap
-        pre = min(cap, int(math.floor(value + 1e-9)))
+        pre = min(cap, tf.floor_gain(value))
         if sub_pct != 100 and tt != TARGET_SP and tt != MAIN_TARGET.get(base_cmd):
             pre = max(1, pre * sub_pct // 100) if pre > 0 else 0
         out[tt] = pre
     return out
 
 
-def energy_down_factors(chara_info: dict, partners, card_levels=None) -> list:
-    out = []
-    for sid, bond in RF.facility_cards(chara_info, partners):
-        lv = int((card_levels or {}).get(sid) or RF.max_level(sid))
-        base = RF.card_effect(sid, tf.EFFECT_ENERGY_COST_DOWN, lv)
-        if base > 0:
-            out.append(1 - base / 100)
-        gated = tf.bond_gated_effect(sid, tf.EFFECT_ENERGY_COST_DOWN, bond, lv)
-        if gated > 0:
-            out.append(1 - gated / 100)
-    return out
+def energy_down_factors(chara_info: dict, partners, card_levels=None, rainbow: bool = False) -> list:
+    return RF.energy_down_factors(chara_info, partners, card_levels, rainbow)
 
 
 def base_energy(command_id: int, level: int) -> int:
@@ -103,7 +94,8 @@ def energy(chara_info: dict, command_id: int, level: int, partners, card_levels=
     base = base_energy(command_id, level)
     if base < 0:
         mult = 1.0
-        for f in energy_down_factors(chara_info, partners, card_levels):
+        for f in energy_down_factors(chara_info, partners, card_levels,
+                                     RF.is_friendship_training(chara_info, command_id, partners)):
             mult *= f
         return -int(math.floor(-base * mult + 1e-9))
     base_cmd = SUMMER_TO_BASE.get(command_id, command_id)

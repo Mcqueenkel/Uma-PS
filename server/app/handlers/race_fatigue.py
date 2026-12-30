@@ -66,6 +66,10 @@ below). The measurement agrees with the table wherever it can see it:
     streak 3, n=5,078). The table says it should (90% vs 60%). The corpus
     wins -- it is the real server -- see below.
 
+RECOUNTED on 1,849 logged careers: 3 in a row 58.7% of 5,603, 4 or
+more 100% (7004: 40% of 3,080), 1-2 in a row 0 of 38,737, turns 24/48/72 0 of
+5,303 whatever the streak -- and those three turns still count towards it.
+
 ONE KNOWN DISAGREEMENT. The table's 0-energy column is the only part the
 corpus contradicts, and the only part of it we act on is the streak-3 Mood Down
 cell (90% vs a measured 60.1%, n=690). The 1-2 race 0-energy cells (15%/33%

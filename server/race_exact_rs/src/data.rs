@@ -73,9 +73,13 @@ impl<'a> Tree<'a> {
     }
 }
 
+#[derive(Default)]
 pub struct Assets {
     pub root: Value,
+    /// Course and lane geometry already decoded, by course set.
+    pub tracks: std::sync::Mutex<HashMap<i32, Track>>,
 }
+pub type Track = (std::sync::Arc<crate::course::Course>, std::sync::Arc<crate::geometry::Geometry>);
 
 impl Assets {
     pub fn load(path: &str) -> Result<Self, String> {
@@ -84,7 +88,16 @@ impl Assets {
         if root["source_region"] != "Global" && root["source_region"] != "JP" {
             return Err(format!("{path}: race assets require source_region Global or JP"));
         }
-        Ok(Assets { root })
+        Ok(Assets { root, tracks: Default::default() })
+    }
+    /// Decoding the lane keys costs milliseconds, and nothing in a race changes them.
+    pub fn track(&self, id: i32) -> Result<Track, String> {
+        if let Some(t) = self.tracks.lock().unwrap().get(&id) { return Ok(t.clone()); }
+        let course = crate::course::Course::load(self, id)?;
+        let geometry = crate::geometry::Geometry::load(self, &course, self.root["source_region"] == "JP")?;
+        let t = (std::sync::Arc::new(course), std::sync::Arc::new(geometry));
+        self.tracks.lock().unwrap().insert(id, t.clone());
+        Ok(t)
     }
     pub fn params(&self) -> Tree<'_> {
         Tree(&self.root["race_param_define"]["objects"][0]["fields"])
@@ -98,17 +111,22 @@ impl Assets {
 }
 
 /// master.mdb tables as row maps (see gl_prepare.py TABLES).
+#[derive(Default)]
 pub struct Master {
     pub tables: HashMap<String, Vec<HashMap<String, Value>>>,
     /// skill_data id -> first row, built on first use.
     pub skills: std::sync::OnceLock<HashMap<i64, std::sync::Arc<HashMap<String, Value>>>>,
+    /// skill_level_value: (ability type, level) -> coefficient, built on first use.
+    pub levels: std::sync::OnceLock<HashMap<(i64, i64), i64>>,
+    /// (table, column) -> value -> first row, built on first use.
+    pub index: std::sync::Mutex<HashMap<(&'static str, &'static str), HashMap<i64, usize>>>,
 }
 
 impl Master {
     pub fn load(path: &str) -> Result<Self, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
         let tables = serde_json::from_slice(&bytes).map_err(|e| format!("{path}: {e}"))?;
-        Ok(Master { tables, skills: Default::default() })
+        Ok(Master { tables, skills: Default::default(), levels: Default::default(), index: Default::default() })
     }
     pub fn rows(&self, t: &str) -> &Vec<HashMap<String, Value>> {
         self.tables.get(t).unwrap_or_else(|| panic!("missing table {t}"))
@@ -128,8 +146,25 @@ impl Master {
             m
         }).get(&id)
     }
-    pub fn find(&self, t: &str, key: &str, val: i64) -> Option<&HashMap<String, Value>> {
-        self.rows(t).iter().find(|r| r.get(key).and_then(|v| v.as_i64()) == Some(val))
+    pub fn level_coef(&self, kind: i64, level: i64) -> Option<i64> {
+        self.levels.get_or_init(|| {
+            let mut m = HashMap::new();
+            for r in self.rows("skill_level_value") {
+                m.entry((ival(r, "ability_type"), ival(r, "level"))).or_insert_with(|| ival(r, "float_ability_value_coef"));
+            }
+            m
+        }).get(&(kind, level)).copied()
+    }
+    pub fn find(&self, t: &'static str, key: &'static str, val: i64) -> Option<&HashMap<String, Value>> {
+        let rows = self.rows(t);
+        let i = *self.index.lock().unwrap().entry((t, key)).or_insert_with(|| {
+            let mut m = HashMap::new();
+            for (i, r) in rows.iter().enumerate() {
+                if let Some(v) = r.get(key).and_then(|v| v.as_i64()) { m.entry(v).or_insert(i); }
+            }
+            m
+        }).get(&val)?;
+        rows.get(i)
     }
 }
 

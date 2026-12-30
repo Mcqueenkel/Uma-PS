@@ -227,15 +227,8 @@ def handle_race_continue(payload: dict) -> dict:
     if int(chara_info.get("playing_state") or 1) != 31 or int(sp.get("player_finish_order") or 1) == 1:
         return _refused("legend_race_continue", "nothing to retry")
     ctype = int(payload.get("continue_type") or 1)
-    counts = smt._continue_counts(full_state, sp)
-    if ctype == 2:
-        if counts["available_continue_num"] <= 0 or not smt._spend_alarm_clock(full_state):
-            return _refused("legend_race_continue", "no alarm clock")
-        sp["continue_paid_used"] = int(sp.get("continue_paid_used") or 0) + 1
-    else:
-        if counts["available_free_continue_num"] <= 0:
-            return _refused("legend_race_continue", "no free retry")
-        sp["continue_free_used"] = int(sp.get("continue_free_used") or 0) + 1
+    if not smt._take_continue(full_state, ctype):
+        return _refused("legend_race_continue", "no retry left, or no clock to pay for it")
     cd = career["data"]
     if sp.get("end_committed"):
         turn = int(sp.get("turn") or 0)
@@ -253,11 +246,11 @@ def handle_race_continue(payload: dict) -> dict:
     sp["stage"] = "entered"
     chara_info["playing_state"] = 29
     if isinstance(cd.get("home_info"), dict):
-        cd["home_info"].update(smt._continue_counts(full_state, sp))
+        cd["home_info"].update(smt._continue_counts(full_state))
     response = _envelope(career, chara_info, ("chara_info", "home_info"))
     response["data"]["race_start_info"] = copy.deepcopy(sp.get("race_start_info") or {})
     response["data"]["user_item"] = {"item_id": smt._ALARM_CLOCK_ITEM,
-                                     "number": smt._alarm_clock_stock(full_state)}
+                                     "number": smt._alarm_clock_stock(full_state)} if ctype == 2 else None
     return _finish(viewer_id, full_state, career, chara_info, response)
 
 

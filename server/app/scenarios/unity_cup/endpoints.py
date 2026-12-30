@@ -21,7 +21,7 @@ import logging
 import random
 
 from ... import career_events as CE
-from ... import master_data
+from ... import master_data, rating_formula
 from ...handlers import race_mobs
 from ...simulation import race_simulator
 from . import impl as unity_cup
@@ -118,14 +118,16 @@ def _envelope(full_state: dict, career: dict, endpoint: str = "") -> dict:
 
 # ============================================================ opponent_list ==
 
-# Which team_race_set rank each of the five races draws its candidates from.
-# Straight from the capture's own team_race_history_array: sets 305, 400, 607,
-# 805, 902 -- i.e. ranks 3, 4, 6, 8 and finally 100 (Boss).
-# The TOP ordinary tier of each of the five boards. Race 4 tops out at 7, not
-# 8: rank 8 is the elite band (impl.ELITE_RANK -- the twelve Greek-god teams),
-# and it is appended as a FOURTH offer rather than heading the ordinary three.
-RACE_RANKS = (3, 4, 6, 7, unity_cup.BOSS_RANK)
-OPPONENT_CHOICES = 3
+# The ladder moves (win, lose, draw) each offer carries, relative to our own rank, keyed by the
+# MIDDLE offer's tier: the harder offer(s), the middle one, the easier one. Real: 380 boards of
+# 76 careers at ranks 30, 28, 22, 20, 15, 14 and 8, every triple; no rule behind the numbers is known.
+LADDER_MOVES = {
+    2: ((-8, 0, -2), (-5, 1, -1), (-2, 1, 0)),
+    3: ((-8, 0, -2), (-5, 1, -1), (-2, 1, 0)),
+    4: ((-6, 1, -2), (-4, 2, -1), (-2, 2, 0)),
+    5: ((-6, 1, -2), (-4, 2, -1), (-2, 3, 0)),
+    6: ((-6, 1, -1), (-4, 2, 0), (-1, 3, 1)),
+}
 
 
 def handle_opponent_list(payload: dict) -> dict:
@@ -189,52 +191,29 @@ def _race_index(st: dict, turn: int) -> int:
     number already run, so an off-schedule call still gets a sane tier."""
     if turn in unity_cup.TEAM_RACE_TURNS:
         return unity_cup.TEAM_RACE_TURNS.index(turn)
-    return min(len(st.get("races") or ()), len(RACE_RANKS) - 1)
+    return min(len(st.get("races") or ()), len(unity_cup.TEAM_RACE_TURNS) - 1)
 
 
 def _roll_opponents(st: dict, turn: int, exclude=()) -> list:
-    """The board of teams to choose between.
+    """The board of teams to choose between, strongest first.
 
-    A BOARD IS THREE DIFFERENT TIERS, NOT THREE TEAMS OF ONE TIER. Every
-    captured board descends: at rank 30 the offers are tiers 3/2/1, at 22 they
-    are 4/3/2, at 14 they are 6/5/4. Rolling three sets of the same tier gave
-    three cards with the same class badge and win rewards that read backwards
-    -- the "Rank 23" card promising a worse outcome than the "Rank 25" one,
-    because the reward ran by offer position while the displayed rank was
-    rolled independently (user-reported 2026-09-05, with a screenshot of three
-    E-class teams). RACE_RANKS is the TOP tier for each race; the board is that
-    tier and the two below it, strongest first, which is also the order the
-    win/lose/draw rules below assume."""
+    THE LADDER RANK PICKS THE TIERS, not the race number: the middle offer is
+    the tier whose rank band (impl.OPPONENT_RANK_BAND) holds our own rank, with
+    one harder and one easier offer around it. A team that keeps losing keeps
+    being offered tiers 3/2/1. Real: 246 of 246 three-offer boards."""
     index = _race_index(st, turn)
-    rank = RACE_RANKS[index]
     rng = random.Random(f"{st.get('seed', 0)}:opponents:{turn}")
     current = int(st.get("team_rank") or 30)
+    # No uma runs twice on one board: ours are taken from the start, each
+    # offer's named runners for the offers after it.
+    taken = set(exclude)
 
-    def one_set(tier: int):
-        ids = list(unity_cup.team_race_sets_of_rank(tier))
-        rng.shuffle(ids)
-        return ids[0] if ids else None
-
-    set_ids = []
-    for tier in range(rank, 0, -1):
-        if len(set_ids) >= OPPONENT_CHOICES:
-            break
-        chosen = one_set(tier)
-        if chosen is not None:
-            set_ids.append((tier, chosen))
-    if not set_ids:
-        set_ids = [(3, one_set(3))]
-
-    # THE FINAL RACE MOVES NOTHING. It offers a single Boss team (team_power
-    # 100/101, team_rank 1) and the capture serves win_up_rank == lose_down_rank
-    # == draw_rank == the player's current rank, in all three runs that reached
-    # it. The ladder is already settled by then; what race 5 does is flip
-    # team_rank_state to 1 and hand over the graduation bonus.
-    if rank >= unity_cup.BOSS_RANK:
-        # ...and it is a STRENGTHENED Zenith (rank 101, set 1000) for a team
-        # that beat an elite team on race 4.
+    # THE FINAL RACE MOVES NOTHING: one Boss team at team_rank 1, all three
+    # ladder outcomes our current rank. It is the STRENGTHENED Zenith (rank
+    # 101, set 1000) for a team that beat an elite team on race 4.
+    if index >= len(unity_cup.TEAM_RACE_TURNS) - 1:
         rank = unity_cup.finals_rank(st)
-        boss = one_set(rank)
+        boss = unity_cup.team_race_sets_of_rank(rank)[0]
         return [{
             "team_race_set_id": boss,
             "team_power": rank,
@@ -242,67 +221,36 @@ def _roll_opponents(st: dict, turn: int, exclude=()) -> list:
             "win_up_rank": current,
             "lose_down_rank": current,
             "draw_rank": current,
-            "team_data_array": _opponent_lineup(boss, st, rng, exclude),
+            "team_data_array": _opponent_lineup(boss, rng, taken),
         }]
 
-    # Per-offer ladder outcomes, read straight off the capture's own
-    # opponent_list responses (the server ships all three with each offer, so
-    # these numbers ARE the rule -- the race only picks which to apply).
-    # Offers run strongest-first. Two bands, splitting at rank 20:
-    #
-    #   my_rank  win            lose            draw
-    #   30       22 25 28       30 30 30        28 29 30
-    #   22       14 17 20       22 23 23        20 21 22
-    #   15        9 11 13       16 17 18        13 14 15
-    #   14        8 10 12       15 16 17        12 13 14
-    #
-    # The rules below reproduce every one of those twelve triples exactly.
-    # KNOWN GAP: one capture reached rank 8 and was offered FOUR teams, whose
-    # numbers these rules do not reproduce (they give 5/6/7/8 for the draw where
-    # the server sent 7/7/7/8). A four-offer board only appears near the top of
-    # the ladder and has been seen once; the three-offer board covers races 1-4
-    # in every observed run.
-    high = current >= 20
-    win_deltas = (-8, -5, -2) if high else (-6, -4, -2)
-    lose_deltas = (0, 1, 1) if high else (1, 2, 3)
+    middle = max(2, min(6, next(
+        (tier for tier, (lo, hi) in unity_cup.OPPONENT_RANK_BAND.items()
+         if lo <= current <= hi), 6)))
+    board = [(middle + 1, 0), (middle, 1), (middle - 1, 2)]
+    # THE FOURTH CARD. With an elite team earned (impl.elite_available) the
+    # board is the elite, TWO teams of the harder tier and one of the middle
+    # tier. Real: 62 of 62 boards, 8/7/7/6, all but the last with the same moves.
+    if unity_cup.elite_available(st, index):
+        board = [(unity_cup.ELITE_RANK, 0), (middle + 1, 0), (middle + 1, 0),
+                 (middle, 1)]
 
     out = []
-    offers = set_ids[:OPPONENT_CHOICES]
-    for offer, (tier, set_id) in enumerate(offers):
-        last = len(offers) - 1
+    for tier, moves in board:
+        # ponytail: every set of a tier is equally likely; the real server
+        # favours some (set 807 was 45 of 62 elite offers), rule unknown.
+        set_id = rng.choice([s for s in unity_cup.team_race_sets_of_rank(tier)
+                             if s not in {o["team_race_set_id"] for o in out}])
+        win, lose, draw = LADDER_MOVES[middle][moves]
         out.append({
             "team_race_set_id": set_id,
             "team_power": tier,
             "team_rank": _opponent_rank(tier, rng),
-            "win_up_rank": max(1, current + win_deltas[min(offer, 2)]),
-            "lose_down_rank": min(30, current + lose_deltas[min(offer, 2)]),
-            # Strongest offer gains the most on a draw; the weakest gains
-            # nothing. Exact in all four observed three-offer boards.
-            "draw_rank": max(1, current - (last - offer)),
-            "team_data_array": _opponent_lineup(set_id, st, rng, exclude),
+            "win_up_rank": max(1, current + win),
+            "lose_down_rank": min(30, current + lose),
+            "draw_rank": min(30, current + draw),
+            "team_data_array": _opponent_lineup(set_id, rng, taken),
         })
-
-    # THE FOURTH CARD. An elite team is offered on top of the ordinary three
-    # when the run has earned it (impl.elite_available): league rank 10 or
-    # better, team rank A or better, and at least one Extreme Spirit Burst.
-    # Beating it pays extra and unlocks the strengthened Zenith in the finals.
-    if unity_cup.elite_available(st, index):
-        elite_ids = list(unity_cup.elite_set_ids())
-        rng.shuffle(elite_ids)
-        if elite_ids:
-            out.insert(0, {
-                "team_race_set_id": elite_ids[0],
-                "team_power": unity_cup.ELITE_RANK,
-                "team_rank": _opponent_rank(unity_cup.ELITE_RANK, rng),
-                # It is the strongest card on the board, so it gains the most
-                # and costs nothing extra to lose to -- the same shape the
-                # top ordinary offer has.
-                "win_up_rank": max(1, current + win_deltas[0] - 2),
-                "lose_down_rank": min(30, current + lose_deltas[0]),
-                "draw_rank": max(1, current - len(out)),
-                "team_data_array": _opponent_lineup(elite_ids[0], st, rng,
-                                                    exclude),
-            })
     return out
 
 
@@ -317,104 +265,68 @@ def _opponent_rank(rank: int, rng: random.Random) -> int:
     return rng.randint(lo, hi)
 
 
-def _opponent_lineup(set_id: int, st: dict, rng: random.Random,
-                     exclude=()) -> list:
-    """The opposing team, as up to five distance groups of up to three.
+def _opponent_lineup(set_id: int, rng: random.Random, taken: set) -> list:
+    """The opposing team, seat for seat: the set's fixed cast (impl.opponent_casts),
+    with every named runner who is in `taken` (on our own team or in an earlier
+    offer) replaced by another named one who suits the seat's distance. The new
+    face is npc_id, the cast's own stays base_npc_id. `taken` grows by the names
+    fielded here. Real: 1,063 of 1,063 offers, 328 replacements, no uma twice.
 
-    Every npc_id here is a real single_mode_npc row -- see the comment over
-    impl.mob_npc_pool for the crash that fabricating them causes. Three id
-    spaces, picked by the set's own rank: the Boss tiers field their fixed
-    fifteen, rank 8 fields an all-named themed team, and everything below
-    fields a handful of named trainees leading a mob field.
+    One difference on purpose: the real server also fields characters who are not
+    released on Global (Twin Turbo, Sirius Symboli ...). The client draws a blank
+    white card for them (user-reported 2026-09-07), so they count as taken.
 
-    The named runners take the LOW member_ids: the corpus puts 169 of 243 of
-    them at member_id 1 and only 24 at member_id 3, i.e. each group is led by
-    its strongest runner. The team is not a full 5x3 -- group sizes vary per
-    set (a rank-3 team is ten runners, a rank-8 themed team only eight), so the
-    shape is rolled per set and stays put for as long as the offer stands."""
+    The boss team's two undrawable runners keep their seat, style and stats; only
+    the id they are drawn by changes -- see impl.boss_art_substitute."""
+    cast = unity_cup.opponent_casts().get(int(set_id)) or _unrecorded_cast(set_id, rng)
+
+    own = {_named(npc) for _d, _m, npc in cast}
+    out = []
+    for distance_type, member_id, base in cast:
+        npc_id = base
+        if _named(base) and (_named(base) in taken
+                             or not master_data.has_portrait_art(_named(base))):
+            npc_id = rng.choice(_suited(distance_type, taken | own) or [base])
+        taken.add(_named(npc_id))
+        out.append({"distance_type": distance_type, "member_id": member_id,
+                    "base_npc_id": unity_cup.boss_art_substitute(base),
+                    "npc_id": unity_cup.boss_art_substitute(npc_id),
+                    # any of her best styles (real: 12,602 of 12,602 runners)
+                    "running_style": rng.choice(unity_cup.npc_running_styles(npc_id))})
+    return out
+
+
+def _named(npc_id: int) -> int:
+    """The character of a named runner's npc id, 0 for a mob or a boss."""
+    return npc_id // 1000 if 1000000 <= npc_id < 2000000 else 0
+
+
+def _suited(distance_type: int, avoid) -> list:
+    """Named runners outside `avoid` with aptitude B or better for a round's
+    distance (real: 322 of 328 replacements)."""
+    column = unity_cup._DISTANCE_APTITUDE[distance_type]
+    return [i for i in unity_cup.named_npc_pool()
+            if _named(i) not in avoid and unity_cup.npc_row(i)[column] >= 6]
+
+
+def _unrecorded_cast(set_id: int, rng: random.Random) -> list:
+    """A made-up cast for the 12 sets no recording shows: the seats of a recorded
+    team of the same tier, other runners in them. An elite team keeps its star."""
     row = unity_cup.team_race_set(set_id) or {}
-    rank = int(row.get("rank") or 1)
-    total, n_named = unity_cup.OPPONENT_TEAM_SHAPE.get(
-        rank, unity_cup.OPPONENT_TEAM_SHAPE[1])
-
-    if rank >= unity_cup.BOSS_RANK:
-        picks = list(unity_cup.boss_npc_ids(rank))[:total]
-    elif rank >= 8:
-        # A themed team: the super chara leads, in her dress variant, and the
-        # rest of the team wears one too.
-        pool = [i for i in unity_cup.named_npc_pool(101)
-                if i // 1000 not in exclude]
-        super_chara = int(row.get("super_team_chara_id") or 0)
-        lead = super_chara * 1000 + 101
-        picks = [lead] if lead in pool else []
-        picks += rng.sample([i for i in pool if i not in picks],
-                            min(total - len(picks), max(0, len(pool) - len(picks))))
-    else:
-        named = [i for i in unity_cup.named_npc_pool(100)
-                 if i // 1000 not in exclude]
-        mobs = unity_cup.mob_npc_pool()
-        picks = rng.sample(sorted(named), min(n_named, len(named)))
-        picks += rng.sample(sorted(mobs), min(total - len(picks), len(mobs)))
-    if not picks:
-        return []
-
-    # THE BOSS TEAM'S SEATING IS THE CAPTURE'S, POSITION FOR POSITION, and it
-    # is not cosmetic. Capture 0469 (set 902) seats the fifteen Zenith rows as
-    #     group g: member 1 = picks[2g], member 2 = picks[2g+1],
-    #              member 3 = picks[10 + g]
-    # which puts the team's only two NAMED runners (npc rows *04 and *06,
-    # charas 2002/2003) at group 3 and group 4 -- i.e. OUT of the first six
-    # seats. The generic leaders-first fill below scatters them instead, and
-    # ours landed 3006101 sixth.
-    #
-    # That crashes the S+ upgrade cutscene. SingleModeScenarioTeamRaceOpponent-
-    # SelectViewController.LoadBossPlusCutt3DCharacter builds its models by
-    # mapping each of BOSS_TEAM_MEMBER_COUNT = 6 boss members through
-    # single_mode_npc -> MOB DATA; a named runner has no mob row, so it drops
-    # out of the list and the timeline asks for a sixth model that is not
-    # there:
-    #     ArgumentOutOfRangeException
-    #       at SingleModeRushInCutInHelper.GetPreInstantiatedUserModelController
-    #       at SingleModeScenarioTeamFirstPlusCutInController.Show
-    #       at ...OpponentSelectViewController+<PlayChangeBossPlus>.MoveNext
-    # (the player's own Player.log, 2026-09-06: the blue-flame animation
-    # stopped partway through).
-    if rank >= unity_cup.BOSS_RANK and len(picks) == 15:
-        # The seat keeps its POSITION and its running style; only the id it is
-        # drawn by changes, and only for the two the client cannot draw. See
-        # impl.boss_art_substitute -- the panel resolves the portrait from this
-        # id itself, so anonymising the race body alone left it blank.
-        out = [{"distance_type": g + 1, "member_id": m + 1,
-                "base_npc_id": unity_cup.boss_art_substitute(npc),
-                "npc_id": unity_cup.boss_art_substitute(npc),
-                "running_style": unity_cup.npc_running_style(npc)}
-               for g in range(5)
-               for m, npc in enumerate((picks[2 * g], picks[2 * g + 1],
-                                        picks[10 + g]))]
-        out.sort(key=lambda t: (t["distance_type"], t["member_id"]))
-        return out
-
-    # Group sizes: five groups, one to three each, summing to the team's size.
-    sizes = [1] * 5
-    shape = random.Random("%s:shape" % set_id)
-    for _ in range(max(0, min(len(picks), 15) - 5)):
-        candidates = [g for g in range(5) if sizes[g] < 3]
-        sizes[shape.choice(candidates)] += 1
-
-    out, i = [], 0
-    for member_id in (1, 2, 3):                 # leaders first, then the rest
-        for group in range(5):
-            if sizes[group] < member_id or i >= len(picks):
-                continue
-            npc_id = picks[i]
-            i += 1
-            # Identity only (a no-op for every id outside the boss fifteen);
-            # the running style still comes from the row actually being fielded.
-            out.append({"distance_type": group + 1, "member_id": member_id,
-                        "base_npc_id": unity_cup.boss_art_substitute(npc_id),
-                        "npc_id": unity_cup.boss_art_substitute(npc_id),
-                        "running_style": unity_cup.npc_running_style(npc_id)})
-    out.sort(key=lambda t: (t["distance_type"], t["member_id"]))
+    casts = unity_cup.opponent_casts()
+    seats = casts[next((s for s in unity_cup.team_race_sets_of_rank(row.get("rank") or 1)
+                        if s in casts), min(casts))]
+    star = int(row.get("super_team_chara_id") or 0)
+    used, out = {star}, []
+    for distance_type, member_id, npc in seats:
+        if npc < 1000000:
+            npc = rng.choice(unity_cup.mob_npc_pool())
+        elif star and star * 1000 + 100 in _suited(distance_type, ()):
+            npc, star = star * 1000 + 101, 0
+        else:
+            npc = rng.choice(_suited(distance_type, used))
+            used.add(_named(npc))
+        out.append([distance_type, member_id, npc])
     return out
 
 
@@ -469,44 +381,32 @@ def handle_team_race_analyze(payload: dict) -> dict:
     if career is None:
         return _refused()
     st = unity_cup.state(full_state)
-    set_id = int(payload.get("race_set_id") or 0)
+    chara_info = career["data"]["chara_info"]
+    race_set = unity_cup.team_race_set(int(payload.get("race_set_id") or 0)) or {}
+    offer = next((o for o in unity_cup.offers(st) if o["team_race_set_id"] == race_set.get("id")), {})
+    team = {m["chara_id"]: m for m in unity_cup.active_members(st)}
+    team[int(chara_info.get("card_id") or 0) // 100] = chara_info
     marks = []
     for distance_type in (1, 2, 3, 4, 5):
-        ours = _group_strength(st, distance_type)
-        theirs = _opponent_strength(st, set_id, distance_type)
-        ratio = ours / theirs if theirs else 1.0
-        if ratio >= 1.25:
-            mark = 1
-        elif ratio >= 1.0:
-            mark = 2
-        elif ratio >= 0.8:
-            mark = 3
-        else:
-            mark = 4
-        marks.append({"distance_type": distance_type, "mark_type": mark})
+        ours = [[team[s["chara_id"]].get(k) for k in unity_cup.STATS]
+                for s in unity_cup.lineup_of(st, chara_info)
+                if s["distance_type"] == distance_type and s["chara_id"] in team]
+        theirs = [_opponent_horse(s, race_set) for s in offer.get("team_data_array") or ()
+                  if s["distance_type"] == distance_type]
+        marks.append({"distance_type": distance_type, "mark_type": _analyze_mark(
+            ours, [[h[k] for k in ("speed", "stamina", "pow", "wiz", "guts")] for h in theirs])})
     return {"response_code": 1,
             "data_headers": {"result_code": 1, "notifications": {}},
             "data": {"analyze_mark_array": marks}}
 
 
-def _group_strength(st: dict, distance_type: int) -> float:
-    members = {m["chara_id"]: m for m in unity_cup.active_members(st)}
-    total = 0
-    for slot in unity_cup.lineup_of(st):
-        if slot.get("distance_type") != distance_type:
-            continue
-        member = members.get(slot.get("chara_id"))
-        if member:
-            total += sum(member.get(s, 0) or 0 for s in unity_cup.STATS)
-    return float(total or 1)
-
-
-def _opponent_strength(st: dict, set_id: int, distance_type: int) -> float:
-    row = unity_cup.team_race_set(set_id) or {}
-    correction = int(row.get("status_correction") or 0)
-    # status_correction is a whole-team offset in the same units the roster's
-    # summed stats are, spread over the three runners in each distance group.
-    return max(1.0, 3 * 600 + correction / 5.0)
+def _analyze_mark(ours: list, theirs: list) -> int:
+    """1 (clearly ahead) .. 4, from the stats of the two sides' runners.
+    ponytail: the real rule is not known. The rating of all runners' stats, summed per side, orders 1,925
+    real marks best of some thirty measures tried; with these cut-offs 63% are exact and 92% within one."""
+    ratio = (sum(rating_formula.get_rating(s) for s in ours)
+             / max(1, sum(rating_formula.get_rating(s) for s in theirs)))
+    return 1 + sum(ratio < cut for cut in (1.2, 1.05, 0.75))
 
 
 # ========================================================== the team race ==
@@ -554,6 +454,14 @@ def handle_team_race_start(payload: dict) -> dict:
         log.exception("unity cup: team race simulation failed")
         return _refused()
 
+    # The trainee's own row brings her career's races, and goes by her chara id
+    # (134 of 134 real team_race_start).
+    for race in block["race_result_array"]:
+        for horse in race["race_horse_data_array"]:
+            if horse.get("card_id") == chara_info.get("card_id") and horse.get("team_id") == 1:
+                smt._fill_race_record({"race_horse_data": [horse]}, chara_info,
+                                      career["data"].get("race_history"))
+                horse["single_mode_chara_id"] = horse["chara_id"]
     st["pending"] = block
     st["pending"]["set_id"] = set_id
     st["pending"]["turn"] = turn
@@ -591,7 +499,7 @@ def _offer_for(st: dict, chara_info: dict, set_id: int, turn: int) -> dict:
     if offer is None:
         offer = {"team_race_set_id": set_id,
                  "team_data_array": _opponent_lineup(
-                     set_id, st,
+                     set_id,
                      random.Random("%s:%s" % (st.get("seed"), turn)),
                      _our_charas(st, chara_info))}
     log.info("unity cup: re-rolled the opponent board for set %s", set_id)
@@ -611,17 +519,6 @@ def _run_team_race(st: dict, chara_info: dict, viewer_id, race_set: dict,
     members = {m["chara_id"]: m for m in unity_cup.active_members(st)}
     lineup = unity_cup.lineup_of(st, chara_info)
     trainee = unity_cup.trainee_chara(chara_info)
-    correction = int(race_set.get("status_correction") or 0)
-    opponent_team = unity_cup.opponent_team_name(int(race_set["id"]))
-    # status_correction is the set's WHOLE-TEAM strength offset, so it spreads
-    # over every stat of every runner the team fields -- not over one round's
-    # three. Dividing by three instead put a rank-8 team at +1400 per stat,
-    # around triple what the trainee could reach, and made the top of the
-    # ladder unwinnable rather than hard. The Boss tiers correct by 0 and get
-    # their wall from their own npc rows instead (speed 753 at rank 100, 985 at
-    # rank 101), which is the same design read a different way.
-    per_stat = correction / float(max(1, len(their_lineup)) * len(unity_cup.STATS))
-    set_rank = int(race_set.get("rank") or 1)
 
     frame_order_info_array = []
     race_result_array = []
@@ -660,6 +557,7 @@ def _run_team_race(st: dict, chara_info: dict, viewer_id, race_set: dict,
         if ours[0] is chara_info:
             player = smt._career_player_race_chara(chara_info, viewer_id)
             smt.conditions.apply_race_buffs(player, None)
+            player["motivation"] = _trainee_motivation(st.get("seed", 0), turn, player["motivation"])
         else:
             player = _team_horse(
                 ours[0], styles, viewer_id, chara_info,
@@ -673,8 +571,7 @@ def _run_team_race(st: dict, chara_info: dict, viewer_id, race_set: dict,
         their_seats = [t for t in their_lineup
                        if int(t.get("distance_type") or 0) == distance_type
                        ][:TEAM_RUNNERS]
-        theirs = [_opponent_horse(t, per_stat, opponent_team, set_rank,
-                                  st.get("seed", 0), turn)
+        theirs = [_opponent_horse(t, race_set, st.get("seed", 0), turn)
                   for t in their_seats]
         # NOBODY ALREADY ON THE TRACK GETS A SECOND BODY: the neutral filler
         # draws its faces from the whole uma pool, so without this a teammate
@@ -838,18 +735,6 @@ def _run_team_race(st: dict, chara_info: dict, viewer_id, race_set: dict,
             "final_win_type": final}
 
 
-# distance_type -> the trainee's own aptitude column, so she is entered in the
-# group she is actually built for rather than a fixed one.
-_TRAINEE_APTITUDE = {1: "proper_distance_short", 2: "proper_distance_mile",
-                     3: "proper_distance_middle", 4: "proper_distance_long",
-                     5: "proper_distance_middle"}
-
-
-def _trainee_distance_group(chara_info: dict) -> int:
-    return max(_TRAINEE_APTITUDE,
-               key=lambda d: chara_info.get(_TRAINEE_APTITUDE[d], 1))
-
-
 def _rank_map(horses: list, key) -> dict:
     order = sorted(range(len(horses)), key=lambda i: key(horses[i]))
     return {idx: rank + 1 for rank, idx in enumerate(order)}
@@ -909,6 +794,12 @@ def _entrant_motivation(seed, turn, ident, opposing: bool = False) -> int:
     return weights[-1][0]
 
 
+def _trainee_motivation(seed, turn, mood: int) -> int:
+    """She races at 4 or 5, or at her career mood when that is better. Real, by career mood: 5 -> 5 (103
+    of 103), 4 -> 4/5 (13/11), 3 -> 4/5 (2/3), 2 -> 5 (2). ponytail: 31 races below mood 5, an even roll fits."""
+    return max(int(mood or 0), random.Random("%s:motivation:%s:trainee" % (seed, turn)).choice((4, 5)))
+
+
 def _team_horse(member: dict, styles: dict, viewer_id, chara_info: dict,
                 motivation: int = 3) -> dict:
     """One of OUR teammates as a race entry.
@@ -954,8 +845,7 @@ def _team_horse(member: dict, styles: dict, viewer_id, chara_info: dict,
     return horse
 
 
-def _opponent_horse(entry: dict, per_stat: float, team_name: str,
-                    set_rank: int = 1, seed=0, turn=0) -> dict:
+def _opponent_horse(entry: dict, race_set: dict, seed=0, turn=0) -> dict:
     """One member of the OPPOSING team, from the offer's own npc row.
 
     The wire shape is the capture's, verbatim. A MOB runs as chara_id 1 with
@@ -965,13 +855,13 @@ def _opponent_horse(entry: dict, per_stat: float, team_name: str,
     what the client looks the portrait up by -- inventing one (we shipped
     chara_id * 100) NullRefs the opponent panel.
 
-    Unlike the neutral field, the other team's runners carry an opposing
-    viewer_id and the team name, which is how the client tints them.
+    Unlike the neutral field, the other team's runners carry the race set id as
+    viewer_id and the team's name, which is how the client tints them (real:
+    1,596 of 1,596 runners).
 
-    per_stat is the set's status_correction already divided out over the whole
-    opposing team (see _run_team_race). The capture ships RAW npc stats on the
-    wire, so applying it at all is a deliberate difficulty choice, not a
-    reading of the capture."""
+    status_correction is a share of the npc row in 1/10,000: each stat is
+    row + int(row * correction / 10000). Real: 7,980 of 7,980 stats at tiers
+    3-8, 100 and 101; the negative tiers 1 and 2 are in no recording."""
     npc_id = int(entry.get("npc_id") or 0)
     row = unity_cup.npc_row(npc_id) or {}
     mob_id = int(row.get("mob_id") or 0)
@@ -981,7 +871,7 @@ def _opponent_horse(entry: dict, per_stat: float, team_name: str,
     # substitution is meant to change the face and nothing else. Identity
     # (chara/mob/dress) still comes from the row actually being fielded.
     stat_row = unity_cup.npc_row(
-        unity_cup.boss_stat_source(npc_id, set_rank)) or row
+        unity_cup.boss_stat_source(npc_id, int(race_set.get("rank") or 1))) or row
     # A NAMED RUNNER THIS BUILD CANNOT DRAW RUNS AS A MOB. Only the Boss team's
     # two story girls reach this now (Bitter Glasse 2002 and Little Cocon 2003
     # -- the ordinary teams are drawn from a pool that is already filtered, see
@@ -993,8 +883,8 @@ def _opponent_horse(entry: dict, per_stat: float, team_name: str,
         pool = _smt()._mob_id_pool()
         mob_id = pool[npc_id % len(pool)] if pool else 8000
     horse = {
-        "viewer_id": unity_cup.OPPONENT_VIEWER_ID,
-        "trainer_name": team_name,
+        "viewer_id": int(race_set["id"]),
+        "trainer_name": unity_cup.opponent_team_name(race_set["id"]),
         "owner_viewer_id": 0, "owner_trainer_name": "",
         "single_mode_chara_id": npc_id,
         "trained_chara_id": npc_id,
@@ -1012,7 +902,7 @@ def _opponent_horse(entry: dict, per_stat: float, team_name: str,
         "npc_type": 20,
         "npc_id": npc_id,
         "running_style": int(entry.get("running_style")
-                             or unity_cup.npc_running_style(npc_id)),
+                             or unity_cup.npc_running_styles(npc_id)[0]),
         # THE OTHER TEAM RUNS WITH ITS SKILLS. This was [] -- the exact bug
         # single_mode_team._npc_skill_array was written to fix for career-race
         # mobs in 2026-08-28, still unfixed on this side. race_simulator feeds
@@ -1032,9 +922,10 @@ def _opponent_horse(entry: dict, per_stat: float, team_name: str,
         "motivation": _entrant_motivation(seed, turn, npc_id, opposing=True),
         "rarity": 1 if mob_id else 3, "talent_level": 1,
     }
-    for stat, column in (("speed", "speed"), ("stamina", "stamina"),
-                         ("pow", "pow"), ("guts", "guts"), ("wiz", "wiz")):
-        horse[stat] = max(80, int((stat_row.get(column) or 120) + per_stat))
+    correction = int(race_set.get("status_correction") or 0) / 10000
+    for stat in ("speed", "stamina", "pow", "guts", "wiz"):
+        base = int(stat_row.get(stat) or 0)
+        horse[stat] = base + int(base * correction)
     horse["power"] = horse["pow"]
     for key in ("proper_distance_short", "proper_distance_mile",
                 "proper_distance_middle", "proper_distance_long",
@@ -1357,18 +1248,9 @@ def handle_team_race_continue(payload: dict) -> dict:
     if result not in (_RESULT_LOSE, _RESULT_DRAW):
         return _refused()
 
-    race_ctx = full_state.get(smt.RACE_CTX_KEY) or {}
-    counts = smt._continue_counts(full_state, race_ctx)
     continue_type = payload.get("continue_type")
-    if continue_type == 2:
-        if counts["available_continue_num"] <= 0 or not smt._spend_alarm_clock(full_state):
-            return _refused()
-        race_ctx["continue_paid_used"] = int(race_ctx.get("continue_paid_used") or 0) + 1
-    else:
-        if counts["available_free_continue_num"] <= 0:
-            return _refused()
-        race_ctx["continue_free_used"] = int(race_ctx.get("continue_free_used") or 0) + 1
-    full_state[smt.RACE_CTX_KEY] = race_ctx
+    if not smt._take_continue(full_state, continue_type):
+        return _refused()
 
     # Roll the attempt back BEFORE re-running: the history row and the ladder
     # drop both belong to a race that is about to be replaced. A block still
@@ -1410,11 +1292,10 @@ def handle_team_race_continue(payload: dict) -> dict:
     data = {"chara_info": copy.deepcopy(chara_info)}
     career_home = career["data"].get("home_info")
     if isinstance(career_home, dict):
-        career_home.update(smt._continue_counts(full_state, race_ctx))
+        career_home.update(smt._continue_counts(full_state))
         data["home_info"] = copy.deepcopy(career_home)
-    if continue_type == 2:
-        data["user_item"] = {"item_id": smt._ALARM_CLOCK_ITEM,
-                             "number": smt._alarm_clock_stock(full_state)}
+    data["user_item"] = {"item_id": smt._ALARM_CLOCK_ITEM,
+                         "number": smt._alarm_clock_stock(full_state)} if continue_type == 2 else None
     smt.state_store.save_state(viewer_id, full_state)
     return {"response_code": 1,
             "data_headers": {"result_code": 1, "notifications": {}}, "data": data}

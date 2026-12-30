@@ -58,7 +58,7 @@ from __future__ import annotations
 import datetime
 
 from .. import master_data
-from .. import patch
+from .. import patch, region
 from .. import state as state_store
 from . import daily_races, presents
 
@@ -83,7 +83,9 @@ def _parse_mdb_datetime(value) -> int | None:
         dt = datetime.datetime.strptime(value.strip(), "%Y/%m/%d %H:%M:%S")
     except ValueError:
         return None
-    return int(dt.timestamp())
+    # Global's dates are UTC, JP's are JST -- never this machine's own zone.
+    hours = 9 if region.CURRENT_REGION.get() == "jp" else 0
+    return int(dt.replace(tzinfo=datetime.timezone(datetime.timedelta(hours=hours))).timestamp())
 
 
 def _active_campaigns(now_ts: int) -> list:

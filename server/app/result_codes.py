@@ -337,19 +337,16 @@ class ResultCode(IntEnum):
 
 
 def refuse(code: int = ResultCode.PARAM_ERROR) -> dict:
-    """The full error envelope for `code`. response_code stays 1 -- the real
-    server reports errors in data_headers.result_code only.
-
-    JP differs: every real JP error reply (gacha/exec 218, pioneer
-    factor_order_load 201, skill_set/get_share_info 9851 in umacap) carries
-    response_code == result_code and no data key."""
+    """The full error envelope for `code`: the code in response_code and in
+    data_headers.result_code, and no data key. Every recorded Global refusal
+    and every real JP one (gacha/exec 218, pioneer factor_order_load 201,
+    skill_set/get_share_info 9851 in umacap) looks like this; Global's headers
+    carry no notifications either (patch.py adds sid, viewer_id, servertime)."""
     from . import region
+    headers = {"result_code": int(code)}
     if region.CURRENT_REGION.get() == "jp":
-        return {"response_code": int(code),
-                "data_headers": {"result_code": int(code), "notifications": {}}}
-    return {"response_code": 1,
-            "data_headers": {"result_code": int(code), "notifications": {}},
-            "data": {}}
+        headers["notifications"] = {}
+    return {"response_code": int(code), "data_headers": headers}
 
 
 @functools.lru_cache(maxsize=None)

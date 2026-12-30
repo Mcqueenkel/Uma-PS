@@ -22,11 +22,11 @@ Deriving beats instrumenting here: it means an epithet added later can be
 evaluated against careers that were already finished before anyone thought to
 record the fact, and there is one source of truth for "what race was that".
 
-The facts this CANNOT derive are the ones the race sim never wrote down --
-winning margin, favourite position, overtakes in the final stretch, whether the
-lead was held from 200m. Those keys are simply absent, every predicate reading
-them is falsy, and the epithets needing them stay unearned rather than being
-wrongly awarded. `unsupported_epithets()` reports exactly which ones those are.
+How a race was run (winning margin, favourite position, mood, overtakes) is
+written into race_history by single_mode_team._append_race_history. What nobody
+records -- whether the lead was held from 200m (164, 267), a training done at 30%
+failure (261) -- stays absent, every predicate reading it is falsy, and those
+epithets stay unearned. `unsupported_epithets()` reports exactly which.
 
 WHEN IT RUNS
 ------------
@@ -77,9 +77,22 @@ _BANDS = ((1400, "sprint"), (1800, "mile"), (2400, "medium"))
 _MOODS = {1: "Awful", 2: "Bad", 3: "Normal", 4: "Good", 5: "Great"}
 _MOOD_ORDER = {"Awful": 0, "Bad": 1, "Normal": 2, "Good": 3, "Great": 4}
 
-# "Win by a distance" is the widest margin the game names. Racing's own
-# convention: anything past ~10 lengths is reported as "a distance".
-_DISTANCE_MARGIN_LENGTHS = 10.0
+# The winning margins the game names, in lengths; past 10 it says "Distance"
+# (kept as 11). A second on the result screen is six lengths, and a margin
+# reads as the next name up: "3 lengths" starts at 2.5 (0.417 s), "7" at 6
+# (1.0 s), "Distance" at 10 (1.667 s). Real: 118 of 118 careers for each of
+# epithets 10, 18 and 133; the times that decide them leave 0.386-0.434,
+# 0.999-1.004 and 1.634-1.671 s.
+_MARGIN_NAMES = (0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 3.5, 4, 5, 6, 7, 8, 9, 10)
+_DISTANCE_MARGIN_LENGTHS = 11
+
+
+def win_margin_lengths(seconds: float):
+    """The named margin for a gap on the result screen's clock."""
+    lengths = seconds * 6
+    if lengths <= 0.25:
+        return 0                                  # nose, head, neck
+    return next((n for n in _MARGIN_NAMES if lengths <= n), _DISTANCE_MARGIN_LENGTHS)
 
 
 def _mood_name(code):
@@ -107,6 +120,12 @@ def _race_info(program_id: int) -> dict | None:
         "SELECT grade, course_set FROM race WHERE id=?", (inst["race_id"],))
     if race is None:
         return None
+    # A scenario's own races (URA Finale, TS Climax, Grand Masters: race ids
+    # 9xxx and 14xxx, graded 100) are wins, but no G1 or graded wins and no
+    # "standard distance" ones (real: 150 of 150 careers; 87 awards too many before).
+    grade = _GRADE_NAMES.get(race["grade"] or 0, "other")
+    if grade == "g1" and inst["race_id"] // 1000 in (9, 14):
+        grade = "scenario"
     course = master_data.query_one(
         "SELECT distance, ground, race_track_id FROM race_course_set WHERE id=?",
         (race["course_set"],))
@@ -120,7 +139,7 @@ def _race_info(program_id: int) -> dict | None:
         "instance_id": inst_id,
         "name": _text(28, inst_id),
         "short_name": _text(29, inst_id),
-        "grade": _GRADE_NAMES.get(race["grade"] or 0, "other"),
+        "grade": grade,
         "distance": distance,
         "band": band,
         "surface": _SURFACES.get(course["ground"] if course else 0, "turf"),
@@ -142,14 +161,35 @@ def catalogue() -> tuple:
     """((nickname_id, name, condition_text, parsed_condition), ...) for every
     epithet in master.mdb, parsed once."""
     out = []
-    for row in master_data.query("SELECT id FROM nickname ORDER BY id"):
+    for row in master_data.query("SELECT id, chara_data_id, scenario_id, receive_condition_type "
+                                 "FROM nickname ORDER BY id"):
         nid = row["id"]
         name = _text(130, nid)
         cond = _text(131, nid)
         if not cond:
             continue
-        out.append((nid, name, cond, ec.parse(cond)))
+        # 76 of Global's 269 belong to one character, 64 to one scenario.
+        gates = tuple(ec.Predicate(kind, (row[col],)) for kind, col in (
+            ("chara_is", "chara_data_id"), ("scenario_is", "scenario_id")) if row[col])
+        # Type 2 wants the career cleared, type 1 only over: two real careers that
+        # ended on turn 59 have 20 (type 1); one that ended on 66 with 11 songs and
+        # 300 points in three categories has none of 233-241 (type 2). Type 3 shows
+        # in the career as soon as it is met (real: 632,030 of 632,030 listed then).
+        if row["receive_condition_type"] == 2:
+            gates += (ec.Predicate("career_success"),)
+        if row["receive_condition_type"] in (1, 2):
+            gates += (ec.Predicate("career_complete"),)
+        tree = ec.parse(cond)
+        if nid in _ONE_YEAR:
+            tree = ec.All((ec.OneYear(tree),))
+        out.append((nid, name, cond, ec.All(gates + tree.parts)))
     return tuple(out)
+
+
+# Trackblazer's Fall Champion wants the three races in one year (real: 39 of 39
+# careers, 6 of them won the Arima Kinen a year early), though its text is that
+# of epithet 29, which does not. Spring Champion is its twin, never recorded.
+_ONE_YEAR = (203, 204)
 
 
 def unsupported_epithets() -> list:
@@ -169,6 +209,8 @@ def _walk(node):
     if isinstance(node, (ec.All, ec.Any_)):
         for p in node.parts:
             yield from _walk(p)
+    elif isinstance(node, ec.OneYear):
+        yield from _walk(node.inner)
     else:
         yield node
 
@@ -193,9 +235,10 @@ def build_facts(career_data: dict, chara_info: dict, full_state: dict) -> dict:
     f["stat_wits"] = f["stat_wit"] = chara_info.get("wiz") or chara_info.get("wisdom") or 0
     f["fans"] = chara_info.get("fans") or 0
     f["skill_count"] = len(chara_info.get("skill_array") or ())
-    f["career_complete"] = True
+    f["career_complete"] = chara_info.get("state") != 0
     f["scenario_name"] = _scenario_name(chara_info.get("scenario_id"))
     f["scenario_id"] = chara_info.get("scenario_id")
+    f["chara_id"] = (chara_info.get("card_id") or 0) // 100
     f["implemented_scenarios"] = implemented_scenarios()
 
     # --- per-race walk ---
@@ -213,6 +256,7 @@ def build_facts(career_data: dict, chara_info: dict, full_state: dict) -> dict:
     wins = losses = graded_runs = 0
     streak = best_streak = 0
     losing_streak = longest_losing_before_win = 0
+    win_rates = []
 
     for entry in history:
         info = _race_info(entry.get("program_id"))
@@ -220,6 +264,7 @@ def build_facts(career_data: dict, chara_info: dict, full_state: dict) -> dict:
         won = rank == 1
         f["races_run"] = f.get("races_run", 0) + 1
         worst_finish = max(worst_finish, rank)
+        win_rates.append(100 * (wins + won) / f["races_run"])
         weather = _weather_name(entry.get("weather"))
         if weather:
             _bump(f, "runs_weather_" + weather)
@@ -237,9 +282,8 @@ def build_facts(career_data: dict, chara_info: dict, full_state: dict) -> dict:
                 run_names.add(nm)
         style = _style_name(entry.get("running_style"))
 
-        # Margin / favourite / mood, recorded per race since 2026-09-03. Older
-        # entries carry None, which stays None rather than being read as zero.
-        fav = entry.get("favorite")
+        # Margin / favourite / mood, per race; None on entries without them.
+        fav = entry.get("popularity")
         if fav:
             f["best_favorite_position"] = min(f.get("best_favorite_position", 99), fav)
             f["worst_favorite_position"] = max(f.get("worst_favorite_position", 0), fav)
@@ -320,7 +364,9 @@ def build_facts(career_data: dict, chara_info: dict, full_state: dict) -> dict:
     f["racecourses_won"] = tuple(courses_won)
     f["graded_wins_by_course"] = graded_wins_by_course
     f["wins_grade_by_surface"] = grade_surface_wins
-    f["win_rate_pct"] = int(round(100 * wins / len(history))) if history else 0
+    f["win_rate_pct"] = 100 * wins / len(history) if history else 0
+    f["win_rates"] = win_rates
+    f["won_last_race"] = any(e.get("turn") == 78 and e.get("result_rank") == 1 for e in history)
     margins = f.pop("_margins", [])
     if margins:
         f["avg_win_margin"] = sum(margins) / len(margins)
@@ -338,7 +384,7 @@ def build_facts(career_data: dict, chara_info: dict, full_state: dict) -> dict:
     # --- training ---
     for stat, key in (("speed", "speed"), ("stamina", "stamina"), ("power", "power"),
                       ("guts", "guts"), ("wits", "wiz")):
-        lv = _training_level(career_data, key)
+        lv = _training_level(chara_info, key)
         if lv:
             f["training_level_" + stat] = lv
     levels = [v for k, v in f.items() if k.startswith("training_level_")]
@@ -447,22 +493,17 @@ def build_facts(career_data: dict, chara_info: dict, full_state: dict) -> dict:
         log.exception("epithets: scenario snapshot failed for scenario %s",
                       chara_info.get("scenario_id"))
 
-    # "Win against the duo in the URA Final" (epithet 162). Generic rather than
-    # Unity-Cup-specific: a scenario declares its OWN final challengers as
-    # finals_rival_npc_ids (base.Scenario), so this reads whoever those are and
-    # asks whether every one of them finished behind her. URA itself declares
-    # none, which correctly leaves the fact False there.
-    f["beat_ura_duo"] = _beat_finals_rivals(chara_info, f.get("wins_against") or {})
+    # "Win against the duo in the URA Final" (epithet 162): in fact the URA
+    # final won after the Unity Cup was won (real: 43 of 43 such careers have
+    # it, 0 of 2 that won the final but lost the Cup; no duo runs in it).
+    f["beat_ura_duo"] = bool(f.get("unity_cup_won") and f.get("won_ura_finals"))
 
-    # --- per-race views, for scoped clauses (epithet_conditions.ScopedRaces) ---
+    # --- per-race views, for scoped clauses (epithet_conditions.ScopedRaces
+    # and CountedWins) ---
     # "Win the Tulip Sho and Shuka Sho USING END CLOSER, and the Takarazuka
     # Kinen ... USING LATE SURGER" needs each modifier checked against the race
-    # it was written about, not against the run as a whole. Exposed as a
-    # builder so the AST can ask for one race's view without this function
-    # materialising 20 dicts every evaluation.
-    per_race = _per_race_records(history)
-    f["_race_view"] = lambda name: [
-        {**f, **rec} for rec in per_race.get(_fold_name(name), ())]
+    # it was written about, not against the run as a whole.
+    f["_wins"] = [{**f, **rec} for rec in _win_records(history)]
     # --- epithets this same career has already earned -----------------------
     # Some conditions are written in terms of OTHER epithets ("Obtain the Lady
     # epithet and win the Queen Elizabeth II Cup"). `has_epithet` reads this
@@ -507,30 +548,38 @@ def _owned_names(facts: dict) -> frozenset:
     return owned
 
 
-def _fold_name(name: str) -> str:
-    from . import epithet_conditions as _ec
-    return _ec._fold(_ec._QUALIFIER.sub("", name or "")).lower().strip()
-
-
-def _per_race_records(history) -> dict:
-    """{folded race name: (one facts-overlay per running of it, ...)}.
-
-    Keyed by BOTH the full and short name, and folded the same way the race
-    validator folds, so "Mile Ch." and "Mile Championship" both find it."""
-    out: dict = {}
+def _win_records(history) -> list:
+    """One facts-overlay per race won, in the order they were run."""
+    out: list = []
+    losses = 0
+    lost_at: dict = {}               # "without ever losing at the OP level or below"
     for entry in history:
         info = _race_info(entry.get("program_id"))
+        if (entry.get("result_rank") or 0) != 1:
+            losses += 1
+            if info:
+                lost_at = {**lost_at, **{g: 1 for g in _GRADE_NAMES.values()
+                                         if _grade_at_or_above(g, info["grade"])}}
+            continue
         if info is None:
             continue
-        won = (entry.get("result_rank") or 0) == 1
-        if not won:
-            continue
-        fav = entry.get("favorite")
+        fav = entry.get("popularity")
         margin = entry.get("win_margin_lengths") or 0
         style = _style_name(entry.get("running_style"))
         mood = _mood_name(entry.get("mood"))
+        weather = _weather_name(entry.get("weather"))
         overlay = {
             "races_won_names": (info["name"], info["short_name"]),
+            "race_grade": info["grade"],
+            "race_year": _career_year(entry.get("turn")),
+            "losses_before": losses,
+            "undefeated": not losses,
+            "winning_streak": True, "consecutive": True,      # CountedWins groups by losses_before
+            "losses_at_or_below": lost_at,
+            **{"runs_weather_" + w: int(w == weather) for w in ("sunny", "cloudy", "rainy", "snowy")},
+            "training_count_total": entry.get("trainings"),
+            "beaten_family_names": tuple(
+                _family_name(int(c)) for c, r in (entry.get("rival_ranks") or {}).items() if r and int(r) > 1),
             "best_win_margin": margin,
             "avg_win_margin": margin,
             "won_by_distance": margin >= _DISTANCE_MARGIN_LENGTHS,
@@ -549,10 +598,8 @@ def _per_race_records(history) -> dict:
             "max_overtakes_final_stretch": int(entry.get("overtakes") or 0),
             "max_skills_used_in_race": int(entry.get("skills_used") or 0),
         }
-        for nm in (info["name"], info["short_name"]):
-            if nm:
-                out.setdefault(_fold_name(nm), []).append(overlay)
-    return {k: tuple(v) for k, v in out.items()}
+        out.append(overlay)
+    return out
 
 
 # chara_info.state 2 = the run reached the end but FAILED its goals. The real
@@ -609,50 +656,9 @@ def _scenario_name(scenario_id):
 
 
 # Scenario gating ------------------------------------------------------------
-# 38 epithets carry a "(<Scenario> only)" clause. The label in the prose is a
-# SHORT name ("Trackblazer", "Unity Cup", "Our Grand Concert") while text_data
-# 119 holds the full title ("Trackblazer: Start of the Climax", and a
-# newline-wrapped "Brighter Together / Our Grand Concert"), so comparing them
-# directly is False for EVERY scenario -- including a legitimate Our Grand
-# Concert run, whose epithets could therefore never be earned.
-#
-# Resolving the label to a scenario_id fixes that, and gating on the server's
-# IMPLEMENTED scenario list makes the other half deliberate rather than
-# accidental (user-flagged 2026-09-03).
-#
-# WHAT THAT GATE LETS THROUGH NOW: all four of URA, Unity Cup, Our Grand Concert
-# and Trackblazer are implemented, so their "(X only)" epithets are earnable --
-# the gate is dynamic (implemented_scenarios reads the scenario registry), so
-# building a scenario is all it takes to open its epithets; nothing here needed
-# editing when Unity Cup and Trackblazer landed. The scenarios still NOT built
-# are the ones whose labels resolve to no scenario_id at all -- "Grandmasters"
-# (epithets 269-277) and "League of Heroes" (280) -- and _scenario_ok refuses a
-# None id outright, so those 10 stay correctly unearnable until someone writes
-# app/scenarios/grandmasters/ and app/scenarios/league_of_heroes/.
-
-@functools.lru_cache(maxsize=1)
-def _scenario_ids_by_label() -> dict:
-    out = {}
-    for row in master_data.query("SELECT id FROM single_mode_scenario ORDER BY id"):
-        title = _text(119, row["id"]) or ""
-        flat = " ".join(title.replace("\n", " ").split()).lower()
-        if flat:
-            out[flat] = row["id"]
-    return out
-
-
-def scenario_id_for_label(label: str):
-    """The scenario_id an epithet's "(X only)" label refers to, or None."""
-    want = " ".join((label or "").replace("\n", " ").split()).lower()
-    if not want:
-        return None
-    by_label = _scenario_ids_by_label()
-    for flat, sid in by_label.items():
-        # the prose label is a prefix or a contained phrase of the full title
-        if flat == want or flat.startswith(want) or want in flat:
-            return sid
-    return None
-
+# An epithet's scenario is nickname.scenario_id (see catalogue); the
+# "(Trackblazer only)" in its text is only a label. A scenario this server does
+# not implement or does not offer keeps its epithets closed.
 
 def implemented_scenarios() -> set:
     """Scenario ids this server actually implements.
@@ -802,7 +808,7 @@ def _race_facts(f: dict, history, chara_info: dict) -> None:
                     regional_won.add(track)
             elif track in _CENTRAL_TRACK_IDS and graded:
                 central_won.add(track)
-            if info["distance"]:
+            if info["distance"] and grade != "scenario":
                 kind = ("standard" if info["distance"] % _STANDARD_DISTANCE_STEP == 0
                         else "non_standard")
                 _bump(f, "wins_distance_" + kind)
@@ -837,7 +843,7 @@ def _race_facts(f: dict, history, chara_info: dict) -> None:
     f["max_skills_used_in_race"] = max(
         [int(e.get("skills_used") or 0) for e in history] or [0])
     # Most runners passed over the final straight in any one race. Also exposed
-    # per race in _per_race_records, because the prose attaches it to a NAMED
+    # per race in _win_records, because the prose attaches it to a NAMED
     # race as often as to the run ("win the Satsuki Sho by overtaking at least 4
     # runners in the final stretch").
     f["max_overtakes_final_stretch"] = max(
@@ -851,24 +857,6 @@ def _race_facts(f: dict, history, chara_info: dict) -> None:
     # the trainee, which is the route's own race list.
     offered = [r for r in (chara_info.get("route_race_id_array") or ()) if r]
     f["ran_all_races"] = bool(offered) and len(history) >= len(offered)
-
-
-def _beat_finals_rivals(chara_info: dict, wins_against: dict) -> bool:
-    """Did she finish ahead of EVERY one of this scenario's declared final
-    challengers? Empty declaration = False: URA names none, so the fact stays
-    off there rather than being vacuously true for every URA run."""
-    from . import scenarios
-    npc_ids = tuple(scenarios.for_chara(chara_info).finals_rival_npc_ids or ())
-    if not npc_ids:
-        return False
-    names = []
-    for npc_id in npc_ids:
-        row = master_data.query_one(
-            "SELECT chara_id FROM single_mode_npc WHERE id=?", (npc_id,))
-        if row is None:
-            return False          # a challenger we cannot identify: do not claim it
-        names.append(_text(6, row["chara_id"]))
-    return all(nm and int(wins_against.get(nm) or 0) >= 1 for nm in names)
 
 
 # --------------------------------------------------------------- legacies ---
@@ -890,7 +878,8 @@ def _legacy_records(chara_info: dict, full_state: dict) -> list:
     roster = (full_state or {}).get(_tc.ROSTER_KEY)
     if not isinstance(roster, list):
         return []
-    by_id = {c.get("trained_chara_id"): c for c in roster if isinstance(c, dict)}
+    by_id = {c.get("trained_chara_id"): c for c in [*roster, (full_state or {}).get(_tc.RENTAL_PARENT_KEY)]
+             if isinstance(c, dict)}
     out = []
     for key in ("succession_trained_chara_id_1", "succession_trained_chara_id_2"):
         rec = by_id.get((chara_info or {}).get(key) or 0)
@@ -1067,11 +1056,12 @@ def _legacy_facts(chara_info: dict, full_state: dict) -> dict:
     return f
 
 
-def _training_level(career_data: dict, key: str) -> int:
-    levels = ((career_data or {}).get("data") or career_data or {}).get("facility_levels")
-    if isinstance(levels, dict):
-        return levels.get(key) or 0
-    return 0
+_TRAINING_COMMAND = {"speed": 101, "power": 102, "guts": 103, "stamina": 105, "wiz": 106}
+
+
+def _training_level(chara_info: dict, key: str) -> int:
+    return next((e.get("level") or 0 for e in chara_info.get("training_level_info_array") or ()
+                 if e.get("command_id") == _TRAINING_COMMAND[key]), 0)
 
 
 # ----------------------------------------------------------- awarding ------
@@ -1079,6 +1069,14 @@ def _training_level(career_data: dict, key: str) -> int:
 def earned_ids(facts: dict) -> list:
     """Nickname ids whose parsed condition evaluates true against `facts`."""
     return [nid for nid, _name, _cond, tree in catalogue() if tree.evaluate(facts)]
+
+
+def best_id(ids) -> int:
+    """The epithet a new veteran wears: the highest rank, then the first in the
+    game's own list order (real: 150 of 150)."""
+    return master_data.query_one(
+        "SELECT id FROM nickname WHERE id IN (%s) ORDER BY rank DESC, disp_order LIMIT 1"
+        % ",".join(str(int(i)) for i in ids))["id"] if ids else 0
 
 
 def all_owned_ids(full_state: dict) -> list:

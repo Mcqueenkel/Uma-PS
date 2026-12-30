@@ -77,9 +77,8 @@ def handle_master_square(payload: dict) -> dict:
     the three offers -- the list refreshes on completion, which is what lets a
     player take several lessons in one turn.
 
-    An unaffordable or unknown square is refused with result_code 205 rather
-    than silently granted: the client re-reads live_data_set from the response
-    either way, so a refusal simply leaves the board as it was."""
+    A square that is unaffordable or not on the board is refused with
+    result_code 205 (1,858 of 1,859 real lessons were on the last board shown)."""
     smt = _smt()
     viewer_id = payload["viewer_id"]
     full_state = smt.state_store.get_state(viewer_id) or {}
@@ -133,30 +132,17 @@ _LIVE_END_EVENTS = {
     2:  (202012, 400003443),   # The Second Concert Ends!
     3:  (202020, 400003446),   # The Third Concert Ends!
     4:  (202027, 400003447),   # The Fourth Concert Ends!
-    # Grand Finale. The finale is the ONE Live whose ends-beat varies: across
-    # 38 real careers that played it, the ack is 202041 x32, 202046 x3, and
-    # 202044/202045/202049 once each. What selects the variant is NOT known --
-    # it tracks neither the trainee (1041 and 1026 each appear under two
-    # different variants) nor the career outcome. 202046 came from the single
-    # capture this table was read off and is the rare one; serve the modal id.
-    # producers.GRAND_CONCERT_ENDS_EVENTS accepts every variant either way, so
-    # whichever arrives still releases the held turn.
-    #
-    # master.mdb single_mode_story_data (whose `id` IS the event id for these
-    # scenario beats) shows the finale beats are TWO groups of five sharing a
-    # short_story_id -- 202041-202045 -> 400003417 and 202046-202050 ->
-    # 400003418 -- so the story has to move with the id: 34 of the 38 acks are
-    # in the 417 group, 32 of those on 202041.
-    10: (202041, 400003417),
 }
-# ...except that the two groups are the two VERSIONS of the concert: 202041-45
-# "Finale" (short story 400003417) and 202046-50 "Grand Finale" (400003418).
-# The one capture that played the special version (18 countable songs, +15
-# stats, 9000 fans) acked 202046; 34 of the 38 bot careers, which mostly miss
-# the song gate, sit in the Finale group. What picks among the five inside a
-# group is still unknown -- it is not the Closer Together choice (the capture
-# chose Suzuka, choice 4, and got the group's first).
-_GRAND_FINALE_SPECIAL = (202046, 400003418)
+
+
+def _grand_concert_ends(full_state, chara_info) -> tuple:
+    """The Grand Concert's ends beat goes by version (202041-45 "Finale", 202046-50
+    "Grand Finale") and trainee: Mihono Bourbon has the fourth of the five (17 of
+    17 real), every other recorded trainee the first (32 of 32). The rest are
+    presumably Falcon's, Tachyon's and Suzuka's -- never recorded as trainees."""
+    special = grand_live.special_grand_concert(full_state)
+    bourbon = int(chara_info.get("card_id") or 0) // 100 == 1026
+    return (202046 if special else 202041) + 3 * bourbon, 400003418 if special else 400003417
 
 # live_start answers with a REDUCED envelope -- only these four keys, verified
 # identical across all five Lives in the capture (no home_info, no race fields,
@@ -194,19 +180,15 @@ def handle_live_start(payload: dict) -> dict:
         live_turn = grand_live.live_turn_of(live_type) or turn
         result = grand_live.perform_live(full_state, chara_info, live_turn)
         log.info("grand live: LIVE %s on turn %s -> %s", live_type, turn, result)
-        # The Grand Live itself awards Girls' Legend U, which is why it is
-        # excluded from the 18-song count the event before it gates on.
         if live_type == grand_live.GRAND_LIVE_TYPE:
-            grand_live.grant_free_song(full_state, grand_live.GIRLS_LEGEND_U_LIVE_ID,
-                                       chara_info=chara_info)
-            # ...and unlocks it in the Concert Theater: master text_data 252
-            # gives each arrangement its own condition -- 1036 "Put on a Grand
-            # Concert", 1029 "Put on a special Grand Concert" (the >=18-song
-            # version perform_live reports as great). Once per account.
+            # Unlocks Girls' Legend U in the Concert Theater: master text_data
+            # 252 gives each arrangement its own condition -- 1036 "Put on a
+            # Grand Concert", 1029 "Put on a special Grand Concert". Once per
+            # account.
             from ... import concerts
             song = concerts.on_scenario(
                 full_state,
-                "special_grand_concert" if result.get("great") else "grand_concert")
+                "special_grand_concert" if result.get("special") else "grand_concert")
         career["data"]["chara_info"] = chara_info
     # Leave the backstage state -- but into 5 ("chain still running"), NOT 1.
     # The capture's live_start response carries 5, because the Concert Ends beat
@@ -236,8 +218,8 @@ def handle_live_start(payload: dict) -> dict:
             data["chara_info"]["turn"] = live_turn
 
     end = _LIVE_END_EVENTS.get(live_type)
-    if live_type == grand_live.GRAND_LIVE_TYPE and result.get("great"):
-        end = _GRAND_FINALE_SPECIAL
+    if live_type == grand_live.GRAND_LIVE_TYPE:
+        end = _grand_concert_ends(full_state, chara_info)
     if end:
         event_id, story_id = end
         ev = {"choices": [{"effects": []}]}
@@ -251,7 +233,8 @@ def handle_live_start(payload: dict) -> dict:
             "event_id": event_id, "story_id": story_id,
             "source": "inline", "source_id": 0,
             "title": event_engine.event_title(story_id) or "",
-            "trainee_card_id": chara_info.get("card_id"), "event": ev})
+            # no choices here: an empty one would pay apply_choice's +5 SP stand-in
+            "trainee_card_id": chara_info.get("card_id"), "event": {"choices": []}})
 
         # The turn's AFTER-THE-LIVE beats chain behind Concert Ends. They are
         # deliberately withheld from the turn's normal chain, because resolving

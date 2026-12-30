@@ -40,6 +40,7 @@ Effect -> display encoding (gain_param_array, decoded from real captures):
 
 from __future__ import annotations
 
+import collections
 import functools
 import json
 import logging
@@ -76,11 +77,9 @@ CAREER_EVENT_IDS = frozenset({SUPPORT_EVENT_ID, SUPPORT_RANDOM_EVENT_ID, CHARA_E
 # Begins!" is 501068103 AND 501068409, Special Week's is 501001103 and
 # 501001406. Only the suffix of the short one is per-trainee.
 #
-# The real server serves the SHORT id, with no exceptions: across the three
-# 20260905 sessions it served 249 distinct stories and NOT ONE of them was a
-# long id that has a short. _find_race_story_ids already reached the same
-# conclusion the long way round for race beats ("ALWAYS has the higher
-# story_id"); this is the same rule read straight off master instead.
+# The real server serves the SHORT id while the player shortens events (the
+# default here), and the full one when he does not: producers queue the short
+# id and single_mode_team._stamp_short_cut swaps it on the way out.
 #
 # Idempotent by construction: the lookup is on `story_id` only, so handing it
 # an id that is already short leaves it alone.
@@ -100,37 +99,13 @@ def wire_story_id(story_id) -> int:
     return short or sid
 
 
-# THE PER-TRAINEE EVENT BAND (the 11xxx/12xxx ids) -- STILL UNSOLVED, and the
-# 2026-09-08 attempt is recorded here so it is not retried the same way.
-#
-# These ids appear NOWHERE in master.mdb (every integer column of every table
-# was searched for 11051 / 11626 / 12526), so they are server-assigned. What
-# they are assigned OVER is now known, though:
-#
-#   Q = single_mode_story_data rows with event_category=2, short_story_id>0,
-#       in the 5<chara>nnn band, ordered by `id`
-#
-# Within one trainee the event_id is exactly `rank_in_Q + K`, and it holds
-# across her whole id span with no exceptions: Oguri Cap's 12 captured pairs
-# all sit at K=10928 (including a jump of 74 ranks between master rows 2291 and
-# 2413 that the events match to the number), and Kitasan Black's 27 all sit at
-# K=10955. The ordering is by master `id`, NOT by short_story_id and not by
-# story_id -- both were tested and contradicted by the captures.
-#
-# What is NOT solved is K. It is per-trainee (10928 Oguri, 10932 for the third
-# captured trainee, 10955 Kitasan) rather than global, so Q must be missing
-# ~27 rows scattered through the id space -- but the drift is not monotonic in
-# `id`, which rules out simply adding a category of rows to Q. Fitting K per
-# trainee against the bot logs recovers it with 22/22, 25/25, 26/26 and 31/31
-# exact matches for the trainees with the most data, but the fitted value moves
-# when the input set is widened, so those fits are not trustworthy enough to
-# serve. A capture of any ONE chain beat for a few more trainees would pin K
-# for them directly and very likely expose the pattern.
-#
-# Until then these beats keep the generic CHARA_EVENT_ID rather than a
-# fabricated id: a wrong id here is a wrong presentation, and a guessed formula
-# that is right for three trainees and unverified for the other eighty is not
-# better than an honest fallback.
+# THE PER-TRAINEE EVENT BAND (the 11xxx/12xxx/13xxx ids). They appear nowhere in
+# master.mdb, but they count up by one along the master `id` order of the
+# trainee stories with suffix 113-121, 200-216 and 303-327. A handful of other
+# rows (some 524-528, 602, 734-741) also take a number, so the distance steps by
+# one or a few now and then; between two recorded stories at the same distance
+# every story is known. data/events/real_chapter_event_ids.json ("global") holds
+# the recorded ids and those in between; single_mode_team._global_event_id reads it.
 
 
 # THE 20xxx BAND -- a support card's random event #3 does NOT use the generic id.
@@ -189,6 +164,12 @@ _STAT_TYPE_KEY = {"speed": "speed", "stamina": "stamina", "power": "power",
 # single_mode_team._skill_purchase_cost).
 _FAST_LEARNER_CONDITION = 7
 _FAST_LEARNER_CHANCE = 0.10
+# A good condition (7 Fast Learner, 8 Charming, 9 Hot Topic, 10 Practice Perfect)
+# listed on a plain choice of a TRAINEE's event is a chance. Real: granted 13 of
+# 75 times ('Master Trainer' 6 of 34, the one-choice Fast Learner stories 4 of
+# 18, 'Apply' 2 of 11, two-choice costume stories 1 of 12). A support card's
+# event gives the one it lists every time (9 of 9).
+_CONDITION_CHANCE = 0.17
 # stat key -> display target index (1-5).
 _STAT_KEY_IDX = {"speed": 1, "stamina": 2, "power": 3, "guts": 4, "wiz": 5}
 
@@ -208,7 +189,8 @@ def _norm(s: str | None) -> str:
     # titles out with a space. 236 of the 546 secret events (43%) were
     # unservable for exactly this reason, along with every other long-titled
     # event: 'After the ...' post-race beats are the worst hit.
-    s = re.sub(r"\\+[nrt]", " ", s or "")
+    # (103601's three costume titles carry an <i>.)
+    s = re.sub(r"\\+[nrt]|<[^>]*>", " ", s or "")
     # \w keeps unicode word chars: JP-titled events (e.g. Light Hello's card)
     # must NOT all collapse to "" and overwrite each other in the index.
     return re.sub(r"[^\w]", "", s.lower(), flags=re.UNICODE)
@@ -228,11 +210,61 @@ def _iter_events(card: dict):
             yield e
 
 
+def _recorded(chara_info: dict | None) -> bool:
+    """Careers 1-5. The Japan-only ones (6-15) have no recording and keep what they had."""
+    return int((chara_info or {}).get("scenario_id") or 0) <= 5
+
+
+def _datamined(obj: dict, trainee: bool = False) -> dict:
+    """json object_hook: the datamined files' own names for three effects,
+    turned into the page data's. A condition grant is {'type':
+    'scenario_effect', 'effect_id': N}, N the page's condition_id (same on 440
+    of 441 trainee and 47 of 47 support events that are in both); max energy is
+    'motivation_item' (2 of 2, and real: +4 max energy 6 of 6 on card 30052);
+    a TRAINEE's skill points are 'performance_tokens' (same value on 488 of
+    490) -- on a support card that name is Grand Live's performance."""
+    t = obj.get("type")
+    if t == "scenario_effect":
+        return {"type": "condition", "condition_id": obj.get("effect_id")}
+    if t == "motivation_item":
+        obj["type"] = "max_energy"
+    elif t == "performance_tokens" and trainee:
+        obj["type"] = "skill_points"
+    return obj
+
+
+def _chance_conditions(event):
+    """A trainee event with each plain choice that lists a good condition split
+    into its two real outcomes: without the condition, then with it (the order
+    of the real preview, 9 of 9). The grant is played as branch 2 (real: 63 of
+    63 in one-choice stories, 4 of 4 in stories with more choices).
+    Secret events are left alone: no recording of one."""
+    from . import region
+    if not event or "secret" in (event.get("section") or "") or region.PROCESS_REGION == "jp":
+        return event        # careers 6-15 have no recording and stay as they were
+
+    def good(e):
+        return e.get("type") == "condition" and e.get("condition_id") in (7, 8, 9, 10)
+
+    choices = list(event.get("choices") or ())
+    for i, c in enumerate(choices):
+        effects = c.get("effects") or []
+        if not c.get("random_either") and not c.get("segments") and any(map(good, effects)):
+            choices[i] = dict(
+                c, random_either=True,
+                probs=[1 - _CONDITION_CHANCE, _CONDITION_CHANCE],
+                outcomes=[[e for e in effects if not good(e)],
+                          [dict(e, chance=1) if good(e) else e for e in effects]])
+    return dict(event, choices=choices)
+
+
 def _load():
     global _SUPPORT_INDEX, _CHARA_INDEX
     if _SUPPORT_INDEX is not None:
         return
     _SUPPORT_INDEX, _CHARA_INDEX = {}, {}
+    from . import region
+    jp = region.PROCESS_REGION == "jp"      # careers 6-15 have no recording and read the files as before
 
     def add(index, cid, event):
         index.setdefault(str(cid), {})[_norm(event.get("name"))] = event
@@ -242,7 +274,7 @@ def _load():
         if not os.path.exists(path):
             continue
         with open(path, encoding="utf-8") as fh:
-            db = json.load(fh)
+            db = json.load(fh, object_hook=None if jp else _datamined)
         for cid, card in db.items():
             for e in _iter_events(card):
                 add(_SUPPORT_INDEX, cid, e)
@@ -250,7 +282,7 @@ def _load():
     path = os.path.join(_DATA_DIR, "character_event_data.json")
     if os.path.exists(path):
         with open(path, encoding="utf-8") as fh:
-            db = json.load(fh)
+            db = json.load(fh, object_hook=None if jp else lambda o: _datamined(o, True))
         for cid, card in db.items():
             for e in _iter_events(card):
                 add(_CHARA_INDEX, cid, e)
@@ -291,22 +323,27 @@ def resolve(story_id: int, title: str | None, trainee_card_id=None) -> dict | No
         gt = gametora.load_cached("support", card)
         if gt and key in gt:
             return gt[key]
-        return (_SUPPORT_INDEX.get(str(card)) or {}).get(key)
+        if key in (_SUPPORT_INDEX.get(str(card)) or {}):
+            return _SUPPORT_INDEX[str(card)][key]
 
     chara = _chara_of(story_id)
     if chara is not None:
         if trainee_card_id:
             gt = gametora.load_cached("chara", trainee_card_id)
             if gt and key in gt:
-                return gt[key]
+                return _chance_conditions(gt[key])
             ev = (_CHARA_INDEX.get(str(trainee_card_id)) or {}).get(key)
             if ev:
-                return ev
+                return _chance_conditions(ev)
         # fall back to any card belonging to that chara (cards are 100<chara>NN)
         for cid, evs in _CHARA_INDEX.items():
             if cid.startswith(str(chara)) and key in evs:
-                return evs[key]
-    return None
+                return _chance_conditions(evs[key])
+    # JP: master_data shows Global's English title once Global has the story, but the cached page may
+    # know the event only by its Japanese one (all of 106601's and 110001's chapters paid nothing).
+    own = master_data.query_one(
+        "SELECT text FROM main.text_data WHERE category=181 AND [index]=?", (int(story_id),))
+    return resolve(story_id, own["text"], trainee_card_id) if own and own["text"] != title else None
 
 
 def title_key(text: str) -> str:
@@ -512,6 +549,15 @@ _STAT_IDX_KEY = {idx: key for key, idx in _STAT_KEY_IDX.items()}
 # capture disambiguates them; guessing risks handing the client's MessagePack
 # formatter the wrong shape. A hint on a maxed skill stays silent until a
 # capture settles it.
+# The recordings since show the shapes: skill_tips_array rows are {group_id,
+# rarity, level 5} for a hint already at its max (12 of 12), skill_id_array the
+# skill she already has (13 of 15), has_chara_effect_id_array a condition she
+# holds (12 of 12). Still unfilled: whether a hint or condition was granted at
+# all is rolled inside _apply_effects, after these rows are made.
+#
+#   unsupported_evaluation_chara_id_array  the chara a bond gain names when she
+#                             has no evaluation row to raise (not in the deck,
+#                             no scenario NPC): real 28 of 28, none else in 988.
 _MOOD_MAX = 5
 _BOND_MAX = 100
 
@@ -630,8 +676,12 @@ def not_up_info(gains: list, before: dict | None) -> dict:
     capped = capped_stat_indexes(before)
     energy_full = (before.get("vital") or 0) >= before.get("max_vital", 100)
     mood_max = (before.get("motivation") or 0) >= _MOOD_MAX
+    # A supporter's own row (Grand Live's, keyed by chara id) is no card of the deck: real names her as an outsider.
+    hers = {**before, "evaluation_info_array": [e for e in before.get("evaluation_info_array") or ()
+                                                if isinstance(e, dict) and (e.get("target_id") or 0) < 1000]}
     status: set = set()
     charas: set = set()
+    outsiders: set = set()
     for g in gains or ():
         did, target = g.get("display_id"), g.get("effect_value_0")
         if did == 1:                                  # '{0} +{1}'
@@ -645,11 +695,16 @@ def not_up_info(gains: list, before: dict | None) -> dict:
             status.update(capped)
         elif did == 4 and (bond_with_chara(before, target) or 0) >= _BOND_MAX:
             charas.add(target)                        # "Friendship with {0} is maxed out."
+        elif (did == 5 and target and bond_with_chara(hers, target) is None
+              and master_data.region.CURRENT_REGION.get() == "global"):   # no Japanese recording
+            outsiders.add(target)                     # a bond with nobody of hers
     info = {}
     if status:
         info["status_type_array"] = sorted(status)
     if charas:
         info["evaluation_chara_id_array"] = sorted(charas)
+    if outsiders:
+        info["unsupported_evaluation_chara_id_array"] = sorted(outsiders)
     if info:
         log.info("event reward: already at ceiling -> not_up_parameter_info %s "
                  "(stats %s)", info,
@@ -749,6 +804,7 @@ def _encode_effect(eff: dict, chara_info: dict | None = None, default_char_id=No
         # the deck rendered its +5 bond as display 5, not 4). No bond is applied.
         if chara_info is not None and char_id and deck_position_for_chara(chara_info, char_id) is None:
             return _G(5, char_id, abs(v))
+        v = _event_bond(chara_info, v)
         return _G(4 if v >= 0 else 35, char_id, abs(v))
     if t == "performance":
         # Grand Live Performance Points, one category: display 1 with the
@@ -759,7 +815,7 @@ def _encode_effect(eff: dict, chara_info: dict | None = None, default_char_id=No
         # A SCENARIO NPC's bond (the Reporter, the Director, Meek). They have no
         # support card, so they can't go through the deck lookup above -- their
         # evaluation row is keyed by target_id, and only chara_id is displayed.
-        v = _parse_value(eff.get("value"), 5)
+        v = conditions.event_npc_bond(chara_info, eff.get("target_id"), _parse_value(eff.get("value"), 5))
         return _G(4 if v >= 0 else 35, eff.get("chara_id") or 0, abs(v))
     if t == "ken_ing":
         # Scenario 14's secret ingredients (JP capture: display 59, the count).
@@ -767,6 +823,8 @@ def _encode_effect(eff: dict, chara_info: dict | None = None, default_char_id=No
         return _G(59, abs(_parse_value(eff.get("value"))))
     if t == "fans":
         return _G(DISPLAY_FANS, abs(_parse_value(eff.get("value"))))
+    if t == "obtain_skill" and _recorded(chara_info):
+        return _G(7, eff.get("skill_id") or 0, 0)       # 'Gain'
     if t in ("skill_hint", "obtain_skill"):
         return _G(6, eff.get("skill_id") or 0, abs(_parse_value(eff.get("value"), 1)))
     if t == "skill_hint_or":
@@ -803,11 +861,11 @@ def _encode_effect(eff: dict, chara_info: dict | None = None, default_char_id=No
         # the choice preview, since this fell through to the no-icon default
         # below. The display line itself doesn't reveal the odds -- same as
         # display 8's "Chance to gain a random skill" for skill_hint -- so
-        # this applies whether or not the effect carries a `chance` (the
-        # acupuncturist's unconditional heal_status gets the same line).
+        # this applies whether or not the effect carries a `chance`.
         # `effect_value_0`=1 matches the apply-time behavior of curing
-        # exactly one condition when several are present.
-        return _G(16, 1)
+        # exactly one condition when several are present. `all` is the
+        # acupuncturist's: 'Cures all bad conditions'.
+        return _G(15, 0) if eff.get("all") else _G(16, 1)
     # fans / mt / race_rewards / date_* : applied but no reward icon here
     return None
 
@@ -856,7 +914,13 @@ def resolve_segments(choice: dict, chara_info: dict | None) -> dict:
     the same order GameTora renders them in."""
     segments = choice.get("segments")
     if not segments:
-        return choice
+        effects = choice.get("effects") or []
+        cut = next((i for i, e in enumerate(effects) if e.get("type") == "se_has"), None)
+        if cut is None or not _recorded(chara_info):
+            return choice
+        # Card 30067's training story lists what it pays without its condition, then with it: one of the two (real 12 of 12).
+        held = any(conditions.has(chara_info or {}, e["condition_id"]) for e in effects[:cut] if e.get("type") == "condition")
+        return dict(choice, effects=effects[cut + 1:] if held else effects[:cut])
     chosen = segments[_segment_index(segments, chara_info)]
     out = {k: v for k, v in choice.items() if k not in ("segments", "effects",
                                                         "outcomes", "probs",
@@ -955,20 +1019,47 @@ def resolve_or_effects(choice: dict) -> dict:
     return out
 
 
+def _richer_first(groups: list, probs=None) -> list:
+    """The real server numbers the richer of two outcomes 1 and lists it first
+    (24 of 24 recorded stories where one outcome gives no less of anything),
+    while the pages list either one first. Left alone: outcomes with listed odds,
+    which go by position, and the Japanese client, which has no recording."""
+    from . import region
+    if len(groups) != 2 or any(probs or ()) or region.PROCESS_REGION == "jp":
+        return groups
+
+    def worth(group):
+        total = collections.Counter()
+        for e in group:
+            kind, value = e.get("type"), _parse_value(e.get("value"))
+            if kind == "all_stats":
+                total.update(dict.fromkeys(("speed", "stamina", "power", "guts", "wisdom"), value))
+            elif kind in ("skill_hint", "obtain_skill"):    # a gold skill's hint is worth more than a white one's
+                total["hint"] += value + 10 * master_data.skill_tip_key(e.get("skill_id") or 0)[1]
+            elif kind == "condition":
+                total[kind] += -1 if e.get("condition_id") in conditions.NEGATIVE else 1
+            else:
+                total[kind] += value
+        return total
+
+    first, second = map(worth, groups)
+    return groups[::-1] if first != second and all(second[k] >= first[k] for k in {*first, *second}) else groups
+
+
 def _choice_effect_groups(choice: dict):
-    """The effect-list(s) for a choice: a random_either choice has two
-    (outcomes[0]=lesser, outcomes[1]=greater); a normal one has a single list.
+    """The effect-list(s) for a choice: a random_either choice has two or more,
+    in the order of their branch numbers; a normal one has a single list.
 
     A choice whose effects carry GameTora "+5/+10" ranges is ALSO two-branched
     and is expanded here -- the single chokepoint both the preview
     (choice_reward_array) and the commit (apply_choice) run through, so they can
     never disagree about how many outcomes a choice has."""
     if choice.get("random_either") and isinstance(choice.get("outcomes"), list):
-        return [g or [] for g in choice["outcomes"]]
+        return _richer_first([g or [] for g in choice["outcomes"]], choice.get("probs"))
     effects = choice.get("effects") or []
     pair = _split_range_effects(effects)
     if pair:
-        return [pair[0], pair[1]]
+        return _richer_first([pair[0], pair[1]])
     return [effects]
 
 
@@ -1022,12 +1113,12 @@ def _choice_branch_index(choice: dict, chara_info: dict | None) -> int:
     chosen choice's select_index to StoryTimelineController.SetParameterSelectIndex,
     and every text clip tagged ParameterBranch/ParameterSelection --
     TextDifferenceType 6/5, dump.cs:655530 -- shows only the arm matching it).
-    The commit response carries NOTHING the client could branch on: no capture
-    of check_event's choice_number reply has ever contained a
-    choice_reward_array. So the server must have already rolled the gamble by
-    the time it SERVES the event, and the captures show it doing exactly that --
-    the same story_id arrives with different select_index values on different
-    serves, and only for choices that gamble:
+    The server has rolled the gamble by the time it SERVES the event -- the same
+    story_id arrives with different select_index values on different serves, and
+    only for choices that gamble. Since 2026-10-30 Global shows that value only
+    on one-choice events; with several choices it sends 1s and names the arm in
+    the check_event reply's own select_index (handlers.single_mode_team
+    _stamp_global_wire / handle_ura_check_event):
 
         830107001 'A Seaside Resort, Love is in the Air'  (1,) and (2,)
         830028003 'We Walk Together'                      (1,) and (2,)
@@ -1048,7 +1139,7 @@ def _choice_branch_index(choice: dict, chara_info: dict | None) -> int:
     """
     resolved = resolve_segments(choice, chara_info)
     groups = _choice_effect_groups(resolved)
-    branch = (_roll_branch(resolved.get("probs"), len(groups))
+    branch = (_roll_branch(_branch_odds(resolved, groups, chara_info), len(groups))
               if len(groups) > 1 else 0)
     return _branch_offset(choice, chara_info) + branch + 1
 
@@ -1057,10 +1148,11 @@ def _branch_offset(choice: dict, chara_info: dict | None) -> int:
     """How many outcomes the segments BEFORE the applying one contribute -- the
     base the rolled branch is added to, and the base subtracted back off when a
     served branch is turned into an outcome again. 0 for a choice with no
-    segments, which is almost all of them."""
+    segments, which is almost all of them; the acupuncturist numbers the
+    outcomes of all her choices in one row (`first_branch`)."""
     segments = choice.get("segments")
     if not segments:
-        return 0
+        return choice.get("first_branch", 1) - 1 if _recorded(chara_info) else 0
     i = _segment_index(segments, chara_info)
     return sum(len(_choice_effect_groups(seg)) for seg in segments[:i])
 
@@ -1172,12 +1264,16 @@ UNLOCK_OUTING_DISPLAY_ID = 11   # capture: gain_param_array marker for
 # confusing and makes the event look broken. Give only those genuinely-empty
 # choices a small, consistent Career reward. Known effects (including hidden
 # display-only mechanics) are deliberately left untouched.
+# Only where there IS a choice to make: a story with one choice and nothing
+# listed is a story and pays nothing (real: 4 of 4, served with no choice);
+# careers 6-15 have no recording and keep the reward there too.
 _EMPTY_EVENT_FALLBACK = {"type": "skill_point", "value": "+5"}
 
 
 def choice_reward_array(event: dict, chara_info: dict | None = None,
                         default_char_id=None, unlock_partner=None,
-                        unlock_chances=None, source_card_id=None) -> list:
+                        unlock_chances=None, source_card_id=None,
+                        full_state: dict | None = None) -> list:
     """get_choice_reward preview -- every choice's gains. A random_either choice
     contributes two entries (both branches) under the same select_index, exactly
     like the official server shows the two possible outcomes. chara_info (when
@@ -1200,9 +1296,9 @@ def choice_reward_array(event: dict, chara_info: dict | None = None,
         marker = _G(UNLOCK_OUTING_DISPLAY_ID, unlock_partner) if chance > 0 else None
         entries = []
         for group in _choice_effect_groups(choice):
-            if not group:
+            if not group and (len(event["choices"]) > 1 or not _recorded(chara_info)):
                 group = [_EMPTY_EVENT_FALLBACK]
-            gains = _encode_gains(boost_effects(group, source_card_id, chara_info),
+            gains = _encode_gains(boost_effects(group, source_card_id, chara_info, full_state),
                                   chara_info, default_char_id)
             entries.append({"select_index": idx, "gain_param_array": gains})
         if marker is not None:
@@ -1332,7 +1428,7 @@ def event_boost(source_card_id, level: int | None = None) -> tuple:
 
 def deck_card_level(chara_info: dict | None, support_card_id) -> int | None:
     """The level the career's deck holds `support_card_id` at, or None when it
-    is not in the deck (the max-level fallback)."""
+    is not in the deck (then its story pays with no bonus, see boost_effects)."""
     for s in (chara_info or {}).get("support_card_array") or ():
         if s.get("support_card_id") == support_card_id:
             from . import training_formula
@@ -1341,26 +1437,42 @@ def deck_card_level(chara_info: dict | None, support_card_id) -> int | None:
     return None
 
 
-_BOOSTED_ENERGY = ("energy", "max_energy")
+# Not max energy: real +4 stayed +4 under a 60% recovery bonus (card 30052, 6 of 6).
+# Careers 6-15 have no recording and keep it, see boost_effects.
+_BOOSTED_ENERGY = ("energy",)
 _BOOSTED_EFFECT = frozenset(("all_stats", "skill_points", "skill_point",
                              "highest_stat", "lowest_stat", "last_stat",
                              "random_stats"))
 
 
-def boost_effects(effects: list, source_card_id, chara_info: dict | None = None) -> list:
+def boost_effects(effects: list, source_card_id, chara_info: dict | None = None,
+                  full_state: dict | None = None) -> list:
     """`effects` with the owning card's event bonuses folded into the numbers,
-    at the level the deck in `chara_info` holds the card. Only GAINS are
+    at the level the deck in `chara_info` holds the card, plus the scenario's
+    own support-event passive when `full_state` is given (Grand Masters:
+    Byerley Turk's level, on stats, SP and energy alike). Only GAINS are
     scaled -- a card that makes its events better must never make their costs
     worse. Integer arithmetic, floored: a float product (20 * 1.15 =
     22.999...) would floor one low."""
-    energy_pct, effect_pct = event_boost(source_card_id,
-                                         deck_card_level(chara_info, source_card_id))
+    level = deck_card_level(chara_info, source_card_id)
+    if chara_info is not None and level is None:
+        # A card from outside the deck has no bonus of its own (real Global: 13
+        # of 13 explained resolutions, none at its max-level bonus). The
+        # scenario's passive counts for it too (Grand Masters: 7 real stories
+        # are exact only with it, one only without: a group card's).
+        energy_pct = effect_pct = 0
+    else:
+        energy_pct, effect_pct = event_boost(source_card_id, level)
+    if full_state is not None and source_card_id and chara_info:
+        from . import scenarios
+        extra = scenarios.for_chara(chara_info).support_event_gain_pct(full_state, source_card_id)
+        energy_pct, effect_pct = energy_pct + extra, effect_pct + extra
     if not energy_pct and not effect_pct:
         return effects
     out = []
     for eff in effects or ():
         t = eff.get("type")
-        pct = (energy_pct if t in _BOOSTED_ENERGY else
+        pct = (energy_pct if t in _BOOSTED_ENERGY or t == "max_energy" and not _recorded(chara_info) else
                effect_pct if (t in _STAT_TYPE_KEY or t in _BOOSTED_EFFECT) else 0)
         v = _parse_value(eff.get("value"), 0)
         if not pct or v <= 0:
@@ -1414,7 +1526,8 @@ def _apply_effects(chara_info: dict, effects: list, default_char_id=None,
         elif t == "bond":
             _apply_bond(chara_info, eff.get("char_id") or default_char_id, _parse_value(eff.get("value"), 5), source_card_id)
         elif t == "npc_bond":
-            _apply_npc_bond(chara_info, eff.get("target_id"), _parse_value(eff.get("value"), 5))
+            _apply_npc_bond(chara_info, eff.get("target_id"), conditions.event_npc_bond(
+                chara_info, eff.get("target_id"), _parse_value(eff.get("value"), 5)))
         elif t == "race_change":
             # A branching career storyline: the trainee's objective race for
             # this branch group changes. Delegate to single_mode_team, which
@@ -1458,6 +1571,8 @@ def _apply_effects(chara_info: dict, effects: list, default_char_id=None,
         elif t == "negative_race_skill":
             from . import negative_race_skills
             negative_race_skills.apply(chara_info, eff.get("context") or {})
+        elif t == "obtain_skill" and _recorded(chara_info):
+            _learn_skill(chara_info, eff.get("skill_id"))
         elif t in ("skill_hint", "obtain_skill"):
             # `chance` present -> the hint is a ROLL, not a guarantee (the race
             # events advertise "Chance to gain a random skill"); absent ->
@@ -1485,31 +1600,16 @@ def _apply_effects(chara_info: dict, effects: list, default_char_id=None,
             end_chain(full_state, chain_owner)
         elif t == "condition":
             cond = eff.get("condition_id")
-            # Fast Learner is a CHANCE outcome, not a guaranteed one: the
-            # events that offer it hand out their stats/mood/SP every time but
-            # only sometimes grant the condition itself (live-reported ~10%).
-            # Modeled here rather than per-event so it holds wherever the
-            # condition is offered.
-            if cond == _FAST_LEARNER_CONDITION and random.random() >= _FAST_LEARNER_CHANCE:
-                continue
-            # Practice Perfect is NOT a single global chance -- it varies per
-            # event (user-confirmed 2026-08-16): a support card's non-random
-            # choice branch ("the only possible outcome") grants it every
-            # time, same as any other effect on that branch, while some
-            # trainee events genuinely roll for it. A blanket 20% here (mis-
-            # generalized from ONE user-reported trainee event to EVERY
-            # condition-10 grant, support cards included) silently threw the
-            # condition away on most support-card events that actually
-            # guarantee it -- exactly the "shown in the outcome, never
-            # actually granted" bug reported live. GameTora's own data has no
-            # `chance` key on any of these (support or trainee), so the
-            # correct default is the same one every OTHER effect type already
-            # uses: guaranteed unless this choice is a random_either
-            # (handled by _choice_effect_groups/apply_choice) or the effect
-            # carries an explicit `chance`, per skill_hint/heal_status below.
+            # A trainee event's good condition is rolled before this point: it
+            # arrives on its own outcome with chance 1 (_chance_conditions).
+            # What is left is given every time, as a support card's event does
+            # (real: 9 of 9), unless the effect carries a `chance` -- or it is
+            # Fast Learner outside those trainee choices, which keeps its old
+            # live-reported ~10% (no recording of one).
             chance = eff.get("chance")
-            if cond == _COND_PRACTICE_PERFECT and chance is not None \
-                    and random.random() >= float(chance):
+            if chance is None and cond == _FAST_LEARNER_CONDITION:
+                chance = _FAST_LEARNER_CHANCE
+            if chance is not None and random.random() >= float(chance):
                 continue
             if cond:
                 single_mode_events.add_condition(chara_info, cond)
@@ -1523,6 +1623,13 @@ def _apply_effects(chara_info: dict, effects: list, default_char_id=None,
             # already established for this exact wording) instead.
             chance = eff.get("chance")
             if chance is not None and random.random() >= float(chance):
+                continue
+            if eff.get("condition_id"):         # the story's own one, Copano Rickey's Ominous Portent
+                conditions.remove(chara_info, eff["condition_id"])
+                continue
+            if eff.get("all"):
+                for cid in conditions.of(chara_info) & conditions.NEGATIVE:
+                    conditions.remove(chara_info, cid)
                 continue
             conditions.cure_one_negative(chara_info)
         elif t in ("highest_stat", "lowest_stat", "last_stat", "random_stats"):
@@ -1594,15 +1701,32 @@ def deck_position_for_chara(chara_info: dict, char_id) -> int | None:
     return None
 
 
+def _event_bond(chara_info: dict | None, amount: int) -> int:
+    """What an event adds to a deck card's bond: Charming's +2 counts here as it
+    does in training (real: +5 became +7 in 7 of 7, never without it in 293).
+    The Japan-only careers have no recording and stay as they were."""
+    if amount > 0 and conditions.has(chara_info or {}, conditions.CHARMING) \
+            and _recorded(chara_info):
+        return amount + conditions.CHARMING_BOND_BONUS
+    return amount
+
+
 def _apply_bond(chara_info: dict, char_id, amount: int, source_card_id=None) -> None:
     """Raise the featured deck member's bond (evaluation) toward its 100 cap.
     No-op if the character isn't in the deck (you can't befriend them)."""
+    listed, amount = amount, _event_bond(chara_info, amount)
     pos = deck_position_for_chara(chara_info, char_id)
     from . import custom_support
     if source_card_id and custom_support.card(source_card_id) and card_chara_id(source_card_id) == char_id:
         pos = next((c.get("position") for c in chara_info.get("support_card_array", [])
                     if c.get("support_card_id") == source_card_id), pos)
     if pos is None:
+        # A trainee's own story may name a scenario character (9002, the Director): her row moves (real: 501017526).
+        # A card's story does not reach one (real: 0 of 14 off-deck stories of 9001, 9004, 9005, 9006 and 9008).
+        if not source_card_id and _recorded(chara_info):
+            for target_id, npc_chara in _NPC_BOND_CHARAS.items():
+                if npc_chara == char_id:
+                    _apply_npc_bond(chara_info, target_id, conditions.event_npc_bond(chara_info, target_id, listed))
         return
     for e in chara_info.get("evaluation_info_array") or ():
         if isinstance(e, dict) and e.get("target_id") == pos:
@@ -1736,6 +1860,22 @@ def card_hint_open(chara_info: dict, skill_id, learned=()) -> bool:
             and skill_hint_level(chara_info, skill_id) < MAX_SKILL_HINT_LEVEL)
 
 
+def _learn_skill(chara_info: dict, skill_id) -> None:
+    """The skill itself, not a hint for it (real: both of the acupuncturist's,
+    at level 1). A bad skill takes the place of its good counterpart, as after a
+    lost race (negative_race_skills.apply)."""
+    from .handlers.single_mode_team import _drop_lower_tiers
+    from .negative_race_skills import _negative_group
+    skills = chara_info.setdefault("skill_array", [])
+    if not skill_id or any(s.get("skill_id") == skill_id for s in skills):
+        return
+    group = _negative_group(skill_id)
+    if group:
+        skills[:] = [s for s in skills if master_data.skill_tip_key(s.get("skill_id"))[0] != group]
+    skills.append({"skill_id": skill_id, "level": 1})
+    _drop_lower_tiers(skills)
+
+
 def _apply_skill_hint(chara_info: dict, skill_id, level: int) -> None:
     """Raise a hint keyed by the skill's REAL (group_id, rarity).
 
@@ -1749,6 +1889,19 @@ def _apply_skill_hint(chara_info: dict, skill_id, level: int) -> None:
     if not skill_id:
         return
     group_id, rarity = master_data.skill_tip_key(skill_id)
+    # No hint once nothing it could be for is left to learn: the gold skill of
+    # the group is learned, or the best one of this rarity (real 6 of 6). With
+    # the plain tier (○) learned and the ◎ still open the hint rises (4 to 5, 1
+    # of 1), and a learned white skill does not stop the gold hint (2 of 2).
+    # Careers 1-5 only: no recording of the others.
+    if _recorded(chara_info):
+        ids = [s.get("skill_id") or 0 for s in chara_info.get("skill_array") or ()]
+        best = master_data.query_one(
+            "SELECT MAX(group_rate) AS rate FROM skill_data WHERE group_id=? AND rarity=?", (group_id, rarity))
+        if ids and best and master_data.query_one(
+                f"SELECT id FROM skill_data WHERE group_id=? AND id IN ({','.join('?' * len(ids))}) "
+                "AND (rarity>? OR rarity=? AND group_rate>=?)", (group_id, *ids, rarity, rarity, best["rate"])):
+            return
     tips = chara_info.setdefault("skill_tips_array", [])
     for t in tips:
         if t.get("group_id") == group_id and t.get("rarity") == rarity:
@@ -1793,13 +1946,13 @@ def apply_choice(chara_info: dict, event: dict, choice_number: int,
                             "%s outcomes; re-rolling", choice_number, branch, len(groups))
                 picked = None
         if picked is None:
-            picked = _roll_branch(choice.get("probs"), len(groups))
+            picked = _roll_branch(_branch_odds(choice, groups, chara_info), len(groups))
         effects = groups[picked]
     else:
         effects = groups[0]
-    if not effects:
+    if not effects and (len(choices) > 1 or not _recorded(chara_info)):
         effects = [_EMPTY_EVENT_FALLBACK]
-    effects = boost_effects(effects, source_card_id, chara_info)
+    effects = boost_effects(effects, source_card_id, chara_info, full_state)
     # Snapshot what is already at its ceiling BEFORE applying -- see not_up_info.
     before = not_up_snapshot(chara_info)
     extra_gains = _apply_effects(chara_info, effects, default_char_id, full_state,
@@ -1847,7 +2000,7 @@ def apply_choice(chara_info: dict, event: dict, choice_number: int,
 # 'acupuncture' suffix 720 -- USER-SUPPLIED: five options, four of them a
 #   weighted coin-flip between a good and a bad outcome.
 _SEASONAL_KINDS = ("new_year", "new_year_2", "summer_camp", "dance_lesson",
-                   "fan_letter", "extra_training", "acupuncture")
+                   "fan_letter", "extra_training", "acupuncture", "shrine")
 
 # Shared "Special Event" story suffix -> seasonal kind, for the ones whose
 # effects we actually know. These events are NOT in any event cache (no shared
@@ -1855,7 +2008,7 @@ _SEASONAL_KINDS = ("new_year", "new_year_2", "summer_camp", "dance_lesson",
 # to nothing and are silently skipped -- which is why Dance Lesson never fired.
 # Master Trainer (500) is deliberately absent: it IS on the pages, with the
 # per-trainee stat and its Practice Perfect condition already in the data.
-SHARED_EVENT_KINDS = {506: "dance_lesson", 507: "fan_letter",
+SHARED_EVENT_KINDS = {506: "dance_lesson", 507: "fan_letter", 707: "shrine",
                       715: "extra_training", 720: "acupuncture"}
 
 # Skills the acupuncturist can hand out (text_data category 47).
@@ -1867,6 +2020,10 @@ def shared_event(story_suffix: int, card_id, context: dict | None = None) -> dic
     """The synthesized event for a SHARED beat that lives in the trainee's
     random band but has no cached event data. None when we have no values for
     it, so the caller skips rather than serving an empty event."""
+    if story_suffix == 722:     # 'Migraine Blues'. Real: 22 of 23 the first outcome, one the second
+        return {"choices": [{"random_either": True, "outcomes": [
+            [{"type": "wisdom", "value": "-5"}, {"type": "mood", "value": "-1"}],
+            [{"type": "wisdom", "value": "-5"}, {"type": "condition", "condition_id": 5}]]}]}
     kind = SHARED_EVENT_KINDS.get(story_suffix)
     return seasonal_event(kind, card_id, context) if kind else None
 
@@ -1912,24 +2069,18 @@ def seasonal_event(kind: str, card_id, context: dict | None = None) -> dict | No
         base_effects = [{"type": stat, "value": "+5",
                          "display_id": 19, "display_target": 5},
                         {"type": "energy", "value": "-5"}]
-        # User-reported 2026-08-25 (screenshot, real GameTora page): the top
-        # choice is a random_either with TWO full outcome branches -- both
-        # carry a friendship gain with the scenario's companion NPC (the
-        # base/URA scenario's Reporter, Otonashi -- single_mode_events.py's
-        # NPC_UNLOCKS target 103/chara_id 9003) plus the stat/energy above;
-        # only the SECOND branch (20%) additionally cures a bad condition
-        # ("Randomly cures 1 bad condition(s)", display 16). This was
-        # previously modeled as ONE choice with an invisible ad hoc `chance`
-        # tag on heal_status, which can't reproduce the real client's two
-        # separate branch previews. Other scenarios' equivalent companion (if
-        # any) isn't verified -- only scenario_id 1 gets the bond, everyone
-        # else just gets stat+energy until a capture pins the rest.
-        if (context or {}).get("scenario_id") == 1:
-            # target_id 103 / chara_id 9003 -- both needed: APPLY
-            # (_apply_npc_bond) keys off target_id, the preview icon
-            # (_encode_effect's npc_bond branch) keys off chara_id.
-            base_effects = [{"type": "npc_bond", "target_id": 103, "chara_id": 9003,
-                             "value": "+5"}] + base_effects
+        # The top choice has TWO outcome branches, the second (20%) also cures a
+        # bad condition (display 16). Both open with the energy and +5 bond with
+        # the Director -- the Reporter in Unity Cup, whose Director has no gauge
+        # (real: 185 of 185 URA previews; paid 14 of 14 in URA, 18 of 18 in Grand
+        # Live, 6 of 6 in Unity Cup). ponytail: Trackblazer and Grand Masters
+        # recorded only the bottom choice, they follow the same rule.
+        scenario = int((context or {}).get("scenario_id") or 0)
+        if 1 <= scenario <= 5:
+            # target_id for APPLY (_apply_npc_bond), chara_id for the preview icon.
+            tid = 103 if scenario == 2 else 102
+            base_effects = [base_effects[1], {"type": "npc_bond", "target_id": tid,
+                                              "chara_id": 8900 + tid, "value": "+5"}, base_effects[0]]
         no_cure = list(base_effects)
         with_cure = base_effects + [{"type": "heal_status"}]
         return {"choices": [
@@ -1941,10 +2092,13 @@ def seasonal_event(kind: str, card_id, context: dict | None = None) -> dict | No
         ]}
     if kind == "acupuncture":
         return _acupuncture_event()
+    if kind == "shrine":        # 8 recorded: 4 cured the condition, 4 did nothing
+        return {"choices": [{"outcomes": [[{"type": "heal_status"}], []], "probs": [50, 50], "random_either": True}]}
     if kind == "new_year_2":
         return {"choices": [
             {"effects": [{"type": "energy", "value": "+30"}]},
-            {"effects": [{"type": "all_stats", "value": "+8"}]},
+            # five stat lines, not the 'All attributes' one (real preview: 12 of 12)
+            {"effects": [{"type": k, "value": "+8"} for k in ("speed", "guts", "wisdom", "stamina", "power")]},
             {"effects": [{"type": "skill_points", "value": "+35"}]},
         ]}
     _load()
@@ -1968,7 +2122,9 @@ _EXTRA_TRAINING_CURE_CHANCE = 0.20   # user-supplied: top option's debuff cure
 
 
 def _acupuncture_event() -> dict:
-    """The acupuncturist (story suffix 720). USER-SUPPLIED odds and effects.
+    """The acupuncturist (story suffix 720). USER-SUPPLIED odds; the effects are
+    the ones the real preview lists (4 real visits: +20 to every stat three
+    times, both skills learned once).
 
     Four of the five options are a weighted gamble between a good and a bad
     outcome, which is exactly what `random_either` + `probs` models -- the
@@ -1978,32 +2134,34 @@ def _acupuncture_event() -> dict:
         return {"outcomes": [good, bad], "probs": [good_pct, 100 - good_pct],
                 "random_either": True}
 
-    return {"choices": [
-        gamble([{"type": "all_stats", "value": "+20"}], 30,
+    choices = [
+        gamble([{"type": k, "value": "+20"} for k in ("speed", "stamina", "power", "guts", "wisdom")], 30,
                [{"type": "mood", "value": "-2"},
                 {"type": "all_stats", "value": "-15"},
                 {"type": "condition", "condition_id": _COND_NIGHT_OWL}]),
         gamble([{"type": "obtain_skill", "skill_id": _SKILL_CORNER_RECOVERY, "value": 1},
                 {"type": "obtain_skill", "skill_id": _SKILL_STRAIGHT_RECOVERY, "value": 1}], 45,
                [{"type": "energy", "value": "-20"}, {"type": "mood", "value": "-2"}]),
-        gamble([{"type": "max_energy", "value": "+12"},
-                {"type": "energy", "value": "+40"},
-                {"type": "heal_status"}], 70,
+        gamble([{"type": "heal_status", "all": True},
+                {"type": "max_energy", "value": "+12"},
+                {"type": "energy", "value": "+40"}], 70,
                [{"type": "energy", "value": "-20"}, {"type": "mood", "value": "-2"},
                 {"type": "condition", "condition_id": _COND_PRACTICE_POOR}]),
         gamble([{"type": "energy", "value": "+20"}, {"type": "mood", "value": "+1"},
                 {"type": "condition", "condition_id": _COND_CHARMING}], 85,
-               [{"type": "energy", "value": "-10"}, {"type": "mood", "value": "-1"},
-                {"type": "condition", "condition_id": _COND_PRACTICE_POOR}]),
+               [{"type": "energy", "value": "-10"}, {"type": "mood", "value": "-1"}]),
         {"effects": [{"type": "energy", "value": "+10"}]},
-    ]}
+    ]
+    # Real branches: 1 and 3 for the good outcome of choices 1 and 2, and 2, 4, 6, 8, 1 with every bad one drawn.
+    for i, c in enumerate(choices[:4]):
+        c["first_branch"] = 2 * i + 1
+    return {"choices": choices}
 
 
 # Condition ids used by the synthesized shared events (see handlers.conditions).
 _COND_NIGHT_OWL = 1
 _COND_PRACTICE_POOR = 6
 _COND_CHARMING = 8
-_COND_PRACTICE_PERFECT = 10
 
 
 def _chara_meta(card_id) -> dict | None:
@@ -2053,13 +2211,13 @@ def resolve_source(source: str, source_id, title: str | None) -> dict | None:
         return (_SUPPORT_INDEX.get(str(source_id)) or {}).get(key)
     gt = gametora.load_cached("chara", source_id)
     if gt and key in gt:
-        return gt[key]
+        return _chance_conditions(gt[key])
     ev = (_CHARA_INDEX.get(str(source_id)) or {}).get(key)
     if ev:
-        return ev
+        return _chance_conditions(ev)
     for cid, evs in _CHARA_INDEX.items():
         if key in evs:
-            return evs[key]
+            return _chance_conditions(evs[key])
     return None
 
 
@@ -2202,15 +2360,22 @@ def _pair_untranslated(card_id: int, chara: int | None, leftovers: list) -> dict
 
 def _pair_by_event_id(card_id: int, chara: int | None, events) -> dict:
     """{story_id: gametora_event} by order: GameTora ids ascending, the lowest for the
-    card's titled random stories and the highest for its chain. Agrees with every title
-    match it can be tested on (839 of 839, JP data 2026-12-15). A card scraped twice has
-    its chain under two id runs, overlapping by one (2 ids too many): the later run is
-    the whole one. Any other count means a broken assumption: no pairing."""
+    card's titled random stories and the highest for its chain. Agrees with the title
+    matches on 865 of 910 stories (Global 2026-12-23); the 45 it contradicts (the 809*
+    NPC bands, card 30108's twice-scraped page) are refused by support_events. A card
+    scraped twice has its chain under two id runs, overlapping by one (2 ids too many):
+    the later run is the whole one. Any other count means a broken assumption: no pairing."""
     by_id = {ev["id"]: ev for ev in events if ev.get("id") is not None}
     titled = lambda base: [s for s in range(base + 1, base + 12)  # noqa: E731
                            if event_title(s) and _story_row_exists(s)]
     chain = titled(800000000 + card_id * 1000)
     rand = titled(800000000 + chara * 1000) if chara else []
+    if chara and chara < 9000:
+        # 'A Hint for Growth' (80<chara>003, all 85 charas) is on no GameTora page
+        # (0 of 559 cached); counting it refused the pairing for 250 of 283 cards,
+        # which left 28 newer cards' 76 chain steps (JP-titled page, English master)
+        # unserved. The 809* NPC bands carry a real page event at suffix 3.
+        rand = [s for s in rand if s % 1000 != 3]
     if not chain and not rand or len(by_id) - len(chain) - len(rand) not in (0, 2):
         return {}
     ordered = [by_id[i] for i in sorted(by_id)]
@@ -2320,9 +2485,28 @@ def support_events(card_id: int):
     # Titled stories still without an event: master and GameTora name them in
     # different languages (a JP master.mdb carrying English titles).
     have = {t[0] for t in chain + rand}
-    for sid, ev in _pair_by_event_id(card_id, chara, gt.values()).items():
+    placed = {_title_key(t[1] or ""): t[0] for t in chain + rand}
+    paired = _pair_by_event_id(card_id, chara, gt.values())
+    # An order that gives an event to another story than its own title does is a
+    # broken assumption (4 cards of the 809* NPC bands and 30108 on Global, 2 on JP):
+    # no pairing. A story whose title found the other copy of its event is none: 105
+    # cards' pages hold the chain in English and in Japanese on JP.
+    if any(placed.get(_title_key(ev.get("name") or ""), sid) != sid for sid, ev in paired.items()):
+        paired = {}
+    for sid, ev in paired.items():
         if sid not in have and not pal_cards.is_reserved(card_id, sid):
             (chain if sid // 1000 == own_band else rand).append((sid, ev["name"], ev))
+
+    # A group card's other members have generic stories too, under their own numbers (30137: 9040 to 9042, 30241:
+    # 9046 to 9048). The game data names the card of each, and the card's page lists them first, in the same order:
+    # 30241's six titles agree, and so does what 30137's recorded ones pay.
+    members = [r["story_id"] for r in master_data.query(
+        "SELECT story_id FROM single_mode_story_data WHERE support_card_id=? AND story_id BETWEEN 800000000 AND 809999999 "
+        "ORDER BY story_id", (card_id,))]
+    if len({s // 1000 for s in members}) > 1:
+        page = sorted((ev for ev in uniq if ev.get("section") == "random"), key=lambda ev: ev.get("id") or 0)
+        have = {t[0] for t in rand}
+        rand += [(s, ev["name"], ev) for s, ev in zip(members, page) if s not in have]
 
     # ASSET GUARD, applied to EVERY resolution path (2026-07-28). A story id
     # existing in text_data does not mean the story is playable -- master keeps
@@ -2363,9 +2547,16 @@ def event_by_story_id(card_id: int, sid: int):
         for ev in gt.values():
             if ev.get("name") and _title_key(ev["name"]) == sid_key:
                 return ev["name"], ev
+    # Placed by id order alone (support_events' pairing: the JP-titled pages of
+    # newer Global cards), so no title can name it -- real: 96 of 717 recorded
+    # chain resolutions were such events.
+    chain, rand = support_events(card_id)
+    hit = next(((t, ev) for s, t, ev in chain + rand if s == sid), None)
+    if hit:
+        return hit
     from .handlers import pal_cards
     want = (pal_cards.group_kit(card_id).get("events") or {}).get(sid - (800000000 + card_id * 1000))
-    ev = next((v for v in gt.values() if want and v.get("id") == want), None)
+    ev = next((v for v in gt.values() if want and gametora._norm_title(v.get("name")) == gametora._norm_title(want)), None)
     paid = (pal_cards.group_kit(card_id).get("effects") or {}).get(sid - (800000000 + card_id * 1000))
     if ev and paid:
         ev = {**ev, "choices": [{**ev["choices"][0], "effects": paid}]}
@@ -2471,6 +2662,25 @@ def chara_outing_chain(trainee_card_id: int, chara_id: int, max_events: int = 40
         if resolve(sid, title, trainee_card_id):
             chain.append((sid, title))
     return chain
+
+
+def _branch_odds(choice: dict, groups: list, chara_info: dict | None):
+    """The listed odds of a choice's outcomes. Where none are listed, an outcome
+    that gives a bad condition is the rare one. Real, in the bot's career logs:
+    719 gave it in place of the mood step 74 times of 1,214 and 722 81 of 1,200
+    (6.4% together), and 0 of 9 recorded 501031524 gave one. Light Hello's
+    training story, the only one whose outcomes differ by a mood step alone,
+    gave the step in 18 of 143 (7 of 48 recordings, 11 of 95 logs below the top
+    mood). The Japan-only careers have no recording and keep the even split."""
+    probs = choice.get("probs")
+    if (len(groups) == 2 and len(groups[0]) > len(groups[1]) and _recorded(chara_info) and not any(probs or ())
+            and [e.get("type") for e in groups[0] if e not in groups[1]] == ["mood"]):
+        return [0.13, 0.87]
+    bad = [any(e.get("type") == "condition" and e.get("condition_id") in conditions.NEGATIVE
+               for e in g) for g in groups]
+    if any(probs or ()) or all(bad) or not any(bad) or not _recorded(chara_info):
+        return probs
+    return [0.064 if b else (1 - 0.064 * sum(bad)) / bad.count(False) for b in bad]
 
 
 def _roll_branch(probs, n: int) -> int:

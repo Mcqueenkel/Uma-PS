@@ -18,9 +18,9 @@ and thread the pending-event queue through the career state.
 from __future__ import annotations
 
 import copy
-import math
 import random
 
+from .. import region
 # Aliased: this module already has its own conditions() helper.
 from . import conditions as conditions_mod
 
@@ -75,6 +75,8 @@ _SCENARIO_STORY = {
     1008: 400000032,   # Reporter's Appraisal (bond 40-69)  +3 trained stat
     1009: 400000033,   # Reporter's Appraisal (bond 70-89)  +4 trained stat
     1010: 400000034,   # Reporter's Appraisal (bond 90+)    +5 trained stat
+    # UNITY CUP: "Kashimoto's Compliments", Riko's (106) appraisal tiers.
+    201001: 400002100, 201002: 400002101, 201003: 400002102, 201004: 400002103,
     1026: 400000005,
     # GRAND LIVE's ids for the same three recurring families. Straight off
     # master.mdb single_mode_story_data, whose `id` IS the event id here:
@@ -112,6 +114,8 @@ _SCENARIO_STORY = {
     211080: 400011100, 211081: 400011101, 211082: 400011102, 211083: 400011103,
     # RUN! MECHA UMAMUSUME (JP scenario 9): the Director's tiers (7 careers).
     209058: 400000009, 209059: 400000010, 209060: 400000011, 209061: 400000012,
+    # GRAND MASTERS (scenario 5): the Director's tiers (62 of 62 real ones; they went out with story 0).
+    205113: 400000009, 205114: 400000010, 205115: 400000011, 205116: 400000012,
     # FOOD FESTIVAL (JP scenario 8): the Director's tiers (captured 400000009).
     208039: 400000009, 208040: 400000010, 208041: 400000011, 208042: 400000012,
     # UAF: the Director's tiers on URA's stories; Ryoka's (111) on her own.
@@ -127,6 +131,7 @@ _PLAY_TIMING = {
     1014: 6, 1015: 6, 102005: 6, 1016: 6,
     1002: 6, 1003: 6, 1004: 6, 1005: 6,
     1007: 6, 1008: 6, 1009: 6, 1010: 6,
+    201001: 6, 201002: 6, 201003: 6, 201004: 6,
     1026: 6,
     # Grand Live's level-up / appraisal families -- same post-command context
     # as URA's, and what the beats that used to carry them already served.
@@ -144,6 +149,7 @@ _PLAY_TIMING = {
     211062: 6, 211063: 6, 211064: 6, 211065: 6,
     211080: 6, 211081: 6, 211082: 6, 211083: 6,
     209058: 6, 209059: 6, 209060: 6, 209061: 6,
+    205113: 6, 205114: 6, 205115: 6, 205116: 6,
     208039: 6, 208040: 6, 208041: 6, 208042: 6,
     207108: 6, 207109: 6, 207110: 6, 207111: 6, 207100: 6, 207101: 6, 207102: 6,
 }
@@ -155,7 +161,7 @@ _PLAY_TIMING = {
 # introduces her. Support-card / trainee-specific events are deck/uma dependent
 # and intentionally NOT scheduled here.
 SCENARIO_SCHEDULE: dict[int, list[int]] = {
-    2: [1013],
+    1: [1013],            # opens turn 2 (27 of 27 real careers)
     3: [1014],            # Director Akikawa unlock cutscene
     4: [1015, 102005],    # scenario story -> Happy Meek unlock cutscene
 }
@@ -205,7 +211,8 @@ def event_entry(event_id: int, chara_id: int) -> dict:
         "play_timing": _PLAY_TIMING.get(event_id, 1),
         "event_contents_info": {
             "support_card_id": 0, "show_clear": 0, "show_clear_sort_id": 0,
-            "choice_array": [{
+            # Real Global: Tazuna's tips and 1013 have no choice (67 of 67).
+            "choice_array": [] if event_id in (1001, 1013) and region.CURRENT_REGION.get() == "global" else [{
                 "select_index": 1, "receive_item_id": 0, "target_race_id": 0,
                 "gain_select_id_index": 1, "select_icon": 0,
             }],
@@ -229,10 +236,10 @@ def apply_effect(chara_info: dict, event_id: int) -> list:
     something ALREADY at its ceiling, which is what makes the client print
     "<stat> is in superb form" / "Energy is full." on the outcome instead of
     nothing at all (see single_mode_team._note_not_up)."""
-    # Unmapped legacy story events still reach this path. A blank response
-    # renders as "None" on the client, so make their fallback match the
-    # unified event engine's empty-choice reward.
-    eff = EVENT_EFFECTS.get(event_id, {"skill_point": 5})
+    # Unmapped legacy story events still reach this path. In the Global careers
+    # they pay nothing (1001, 1013, 1014, 1015, 102005: 0 of 84 real ones); the
+    # Japan-only careers keep the unified event engine's empty-choice reward.
+    eff = EVENT_EFFECTS.get(event_id, {"skill_point": 5} if int(chara_info.get("scenario_id") or 0) > 5 else {})
     not_up = []
     for key, val in eff.items():
         if key == "skill_point":
@@ -261,13 +268,15 @@ def apply_effect(chara_info: dict, event_id: int) -> list:
 NPC_UNLOCKS: dict[int, list[tuple[int, int]]] = {
     1014: [(102, 9002)],      # Director Akikawa unlock cutscene (turn 3)
     102005: [(2001, 2001)],   # Happy Meek unlock cutscene (turn 4, 2nd event)
-    1016: [(103, 9003)],      # Reporter Otonashi -- turn after the debut race
+    1016: [(103, 9003)],      # Reporter Otonashi -- last in turn 13's chain
     # ...and her Unity Cup / Grand Live id. Those scenarios disable the fixed
     # schedule 1016 rides on and run their own turn-13 beat instead (event
     # 101007, story 400000100 -- the SAME story title, "A Quirky
     # Correspondent?"), so without this entry the reporter never appeared in
     # either scenario. Keyed by event_id, so URA is untouched.
     101007: [(103, 9003)],
+    # UNITY CUP: Riko Kashimoto with "The Acting Director" (turn 4).
+    201026: [(106, 9006)],
     # Light Hello (9008) -- GRAND LIVE's own turn-4 unlock beat, "Bring Back
     # the Grand Concert!" (scenarios.grand_live.producers.GL_UNLOCK_EVENT). Same mechanism
     # as Director/Reporter above: this event resolving is what flips her
@@ -275,7 +284,8 @@ NPC_UNLOCKS: dict[int, list[tuple[int, int]]] = {
     # training", not "joined your cause" (that message is a different flag on
     # a different array -- see grand_live's _live_members, user-corrected
     # 2026-08-20 after an earlier pass wired her through that one instead).
-    # Target_id 105 is her slot in the 101-106 NPC band.
+    # Target_id 108 is her slot in the NPC band (the one real career without
+    # her card, every reply; 105 is never used).
     #
     # AND THE DIRECTOR UNLOCKS WITH HER, in this same event. Grand Live
     # disables the fixed 1013/1014/1015 schedule that introduces Akikawa in
@@ -291,7 +301,7 @@ NPC_UNLOCKS: dict[int, list[tuple[int, int]]] = {
     #     20260907_204921/0046  turn 4  flipped [2, 102]
     # (The reporter is separate and already right: 101007 on turn 13 flips 103
     # on turn 14, 3/3.)
-    202002: [(105, 9008), (102, 9002)],
+    202002: [(108, 9008), (102, 9002)],
     # RAMEN (scenario 14, JP). Read off 62 real careers: resolving 214001 (turn
     # 1, the opening story) flips the Director's 102; resolving 214002 (turn 3,
     # "恩返し、始めよう！") flips Tazuna -- her deck position when her link card
@@ -371,7 +381,9 @@ APPRAISAL_BOND_GAIN = 7   # resolving an Appraisal also deepens the bond
 # exactly +7 (1007-1009: 55 of 55). Anyone else keeps the default.
 # UAF's Ryoka (111): +5 on every one of her appraisals (headless captures).
 # Ramen's Tazuna (101) and Onsen's Kiyoko (114): +5 on all 19 real ones.
-APPRAISAL_BOND_GAIN_BY_NPC = {102: 5, 103: 7, 111: 5, 101: 5, 114: 5}
+# Unity Cup's Riko (106): +5 on 29 of 29 real ones.
+# Grand Live's NPC Light Hello (108): +5, 5 of 5.
+APPRAISAL_BOND_GAIN_BY_NPC = {102: 5, 103: 7, 111: 5, 101: 5, 114: 5, 106: 5, 108: 5}
 
 
 def appraisal_bond_gain(target_id) -> int:
@@ -408,15 +420,15 @@ def npcs_unlocked_by(event_id: int) -> list:
 
 def npc_placements(turn: int, target_ids, seed: int = 0) -> dict:
     """{facility command_id: NPC target_id} for this turn. Each NPC is away
-    1 turn in 6; at most ONE NPC per facility (0 pairs in 85,000 real
-    facilities), so the later one picks among those left -- both are there on
-    ~80% of real turns. Deterministic by career and turn so the
+    1 turn in 5 (real Global: 1,308 of 6,351; Japan's careers keep 1 in 6);
+    at most ONE NPC per facility (0 pairs in 85,000 real facilities), so the
+    later one picks among those left. Deterministic by career and turn so the
     home_info training_partner_array and ura_data_set versus_event_partner_id
     agree (a mismatch NullRefs the training cutscene)."""
-    placement = {}
+    placement, away = {}, 1 / 5 if region.CURRENT_REGION.get() == "global" else 1 / 6
     for tid in target_ids or ():
         rng = random.Random((int(seed) << 24) ^ (int(turn) << 12) ^ int(tid))
-        if rng.random() < 1 / 6:
+        if rng.random() < away:
             continue
         placement[rng.choice([f for f in _URA_FACILITY_COMMANDS if f not in placement])] = tid
     return placement
@@ -548,6 +560,7 @@ def apply_versus_state(data: dict, turn, unlocked, versus_level: int = 1, last_d
             rows.append({"target_id": tid, "chara_id": cid,
                          "member_state": 1 if tid == 2001 else 0})
         uds0["evaluation_info_array"] = rows
+        uds0["versus_level"] = versus_level      # the race seeds froze another run's 4
     if not _has_meek(unlocked):
         _reconcile_npc_appearance(data, unlocked)
         return None
@@ -569,6 +582,10 @@ def apply_versus_state(data: dict, turn, unlocked, versus_level: int = 1, last_d
     duel_fac = None
     if turn is not None:
         fac = meek_facility(turn, seed)
+        # Nobody stands on a race day's locked screen (0 of 1,971 real ones).
+        if any(c.get("command_id") == fac and not c.get("is_enable", 1)
+               for c in (data.get("home_info") or {}).get("command_info_array") or []):
+            fac = None
         # (2) APPEARANCE -- add her to her facility's partner list. (Two NPCs CAN
         # share a facility -- real capture facility 102 = [4, 102, 2001].)
         hi = data.get("home_info")
@@ -579,7 +596,7 @@ def apply_versus_state(data: dict, turn, unlocked, versus_level: int = 1, last_d
                     if 2001 not in tp:
                         tp.append(2001)
         # (3) DUEL marker -- only some turns.
-        if isinstance(uds, dict) and meek_duel_offered(turn, unlocked, versus_level, last_duel_turn, seed):
+        if fac and isinstance(uds, dict) and meek_duel_offered(turn, unlocked, versus_level, last_duel_turn, seed):
             for c in uds.get("command_info_array") or []:
                 if isinstance(c, dict) and c.get("command_id") == fac:
                     c["versus_event_partner_id"] = 2001
@@ -590,14 +607,14 @@ def apply_versus_state(data: dict, turn, unlocked, versus_level: int = 1, last_d
     return duel_fac
 
 
-def choice_reward(event_id: int, choice_number: int) -> dict:
+def choice_reward(event_id: int, choice_number: int, chara_info: dict | None = None) -> dict:
     """Preview for an unmapped legacy story event.
 
     Keep this aligned with ``apply_effect`` so the visible reward and the
     committed Career state agree instead of showing the client ``None``.
     """
     from .. import event_engine
-    eff = EVENT_EFFECTS.get(event_id, {"skill_point": 5})
+    eff = EVENT_EFFECTS.get(event_id, {"skill_point": 5} if int((chara_info or {}).get("scenario_id") or 0) > 5 else {})
     effects = [{"type": key, "value": f"+{value}"} for key, value in eff.items()]
     return {"choice_reward_array": event_engine.choice_reward_array(
         {"choices": [{"effects": effects}]})}
@@ -605,23 +622,42 @@ def choice_reward(event_id: int, choice_number: int) -> dict:
 
 # ============ Training failure (infirmary) events ============
 # On a failed training the client fires a chara-specific 2-choice event: the
-# NORMAL "Get Well Soon!" (7014, story 50<chara>713) when fail% < 80, or the
-# WORST "Don't Overdo It!" (7015, story 50<chara>714) at fail% >= 80. Choice 1 =
-# Top, choice 2 = Bottom (choice_number == the chosen gain_select_id_index).
-# Committed via get_choice_reward. Verified against capture 20260721_132421.
+# NORMAL "Get Well Soon!" (7043 / 7014, story 50<chara>713) or the WORST "Don't
+# Overdo It!" (7015, story 50<chara>714); at summer camp the shared stories
+# 400000043 (7048 / 7049) and 400000044 (7050) instead. Choice 1 = Top, choice
+# 2 = Bottom (choice_number == the chosen gain_select_id_index). Committed via
+# get_choice_reward. Verified against capture 20260721_132421.
 # (Wit training never fires this -- it just fails with +5 energy, no penalty.)
 NORMAL_FAIL_EVENT = 7014
 WORST_FAIL_EVENT = 7015
-_FAIL_STORY_SUFFIX = {7014: 713, 7015: 714}
+WORST_FAIL_EVENTS = (WORST_FAIL_EVENT, 7050)
+_FAIL_STORY_SUFFIX = {7043: 713, 7014: 713, 7015: 714,
+                      7048: 400000043, 7049: 400000043, 7050: 400000044}
 FAIL_CTX_KEY = "active_failure"   # on full_state: {event_id, worst, stat}
+
+
+def roll_fail_event(rate: float, camp: bool, scenario_id: int) -> int:
+    """Which failure event a training that failed at `rate` % plays. Real, 189
+    failures: under 20% always the mild one (90 of 90); from 20% the worst one
+    with the failure rate itself as its chance (20 of 80 at 20-79%, where the
+    rates sum to 23; 19 of 19 at 99-100%)."""
+    if scenario_id > 5:     # Japan-only careers: no recording, old threshold kept
+        return WORST_FAIL_EVENT if rate >= 80 else NORMAL_FAIL_EVENT
+    if rate < 20:
+        return 7048 if camp else 7043
+    if random.random() * 100 < rate:
+        return 7050 if camp else WORST_FAIL_EVENT
+    return 7049 if camp else NORMAL_FAIL_EVENT
 
 
 def failure_event_entry(event_id: int, chara_id: int, worst: bool) -> dict:
     """The unchecked_event_array entry for a training-failure event (Top/Bottom)."""
+    suffix = _FAIL_STORY_SUFFIX[event_id]
+    camp = suffix > 999
     return {
         "event_id": event_id,
-        "chara_id": chara_id,
-        "story_id": int(f"50{chara_id}{_FAIL_STORY_SUFFIX[event_id]:03d}"),
+        "chara_id": 0 if camp else chara_id,
+        "story_id": suffix if camp else int(f"50{chara_id}{suffix:03d}"),
         "play_timing": 6,
         "event_contents_info": {
             "support_card_id": 0, "show_clear": 0, "show_clear_sort_id": 0,
@@ -801,197 +837,117 @@ def remove_condition(chara_info: dict, cond_id: int) -> None:
 
 
 # ============ Happy Meek versus duel ============
-# Training in Happy Meek's versus facility fires this 3-choice event. Each choice
-# is a stat; pick one, then a strength check vs Happy Meek (single_mode_npc,
-# scaling with versus_level) decides win/lose. Win: stat +10, its cap +4, +30 SP,
-# and the "Racing Spirit: <stat>" skill hint. Lose: stat +5, +15 SP. Then
-# versus_level increments. Decoded from the real capture (UmaDumpy 145320).
+# Training in Happy Meek's versus facility fires this 3-choice event. Every rule
+# below is from 155 recorded offers, 367 recorded reward previews and 34
+# recorded results of the real Global server.
 DUEL_EVENT_ID = 102001
 _DUEL_STORY_ID = 400001418
-DUEL_CTX_KEY = "active_duel"          # on full_state: {facility, versus_level, stat_options}
+DUEL_CTX_KEY = "active_duel"          # on full_state: {versus_level, options: [[choice, icon], ...]}
 VERSUS_LEVEL_KEY = "versus_level"     # on full_state
 
 _STAT_IDX_TO_KEY = {1: "speed", 2: "stamina", 3: "power", 4: "guts", 5: "wiz"}
-# stat index -> (Racing Spirit skill_id, its skill_tips group_id)
-_RACING_SPIRIT = {1: (210091, 21009), 2: (210101, 21010), 3: (210111, 21011),
-                  4: (210121, 21012), 5: (210131, 21013)}
-# Happy Meek opponent stats by versus_level (single_mode_npc, chara 2001).
-# Happy Meek's stats per duel level. Levels 1-2 are from the real captures
-# (UmaDumpy 20260720_145320); 3-5 extend the level1->level2 delta linearly so
-# late-career duels stay a real strength check instead of a free win.
-_HAPPY_MEEK_STATS = {
-    1: {"speed": 252, "stamina": 231, "power": 249, "guts": 220, "wiz": 228},
-    2: {"speed": 403, "stamina": 354, "power": 398, "guts": 352, "wiz": 364},
-}
-for _lvl in (3, 4, 5):
-    _HAPPY_MEEK_STATS[_lvl] = {
-        _s: _HAPPY_MEEK_STATS[2][_s] + (_lvl - 2) * (_HAPPY_MEEK_STATS[2][_s] - _HAPPY_MEEK_STATS[1][_s])
-        for _s in STAT_KEYS
-    }
+_DUEL_ENERGY = 6   # the choice contested on energy; 1-5 are the stats
+_RACING_SPIRIT = {1: 210091, 2: 210101, 3: 210111, 4: 210121, 5: 210131, 6: 210141}
+
+# choice_array[].select_icon, best first: 1 double circle (certain: its preview
+# has no lose side, 58 of 58), 2 circle, 3 triangle, 4 cross. It depends only on
+# the trainee's own value and the versus level: icon 1 from the first number up,
+# 2 from the second, 3 from the third. Not one of 436 stat choices disagrees.
+# Bounds nobody has seen yet: level 3's 600 (over 556), level 4's 800 (over 540)
+# and 300 (256-361), and all of level 5.
+_DUEL_ICON_FLOORS = {1: (300, 200, 100), 2: (500, 200, 100), 3: (600, 400, 200),
+                     4: (800, 400, 300), 5: (1000, 600, 400)}
+# Energy choice: 63 and up is icon 3 (6 of 6), 55 and down icon 4 (23 of 23).
+_DUEL_ENERGY_FLOORS = (100, 80, 60)
+# Wins per icon, recordings and 180 bot careers: 120 of 200 on 2, 73 of 192 on 3,
+# 5 of 13 on 4 (too few, kept below 3).
+_DUEL_WIN_ODDS = {1: 1.0, 2: 0.60, 3: 0.38, 4: 0.30}
+# Stat paid per versus level (3 to 5 from 34 duels of the same bot careers); a win also pays +4 to the stat's cap (max energy
+# for the energy choice), 30 SP and a Racing Spirit hint, a loss 15 SP.
+_DUEL_WIN_STAT = {1: 10, 2: 12, 3: 15, 4: 18, 5: 20}
+_DUEL_LOSE_STAT = {1: 5, 2: 5, 3: 5, 4: 10, 5: 10}
+_DUEL_WIN_SP = 30
+_DUEL_LOSE_SP = 15
 
 
-def happy_meek_stats(level: int) -> dict:
-    """Happy Meek's five stats at a duel level (clamped to the table)."""
-    return dict(_HAPPY_MEEK_STATS.get(
-        level, _HAPPY_MEEK_STATS[max(_HAPPY_MEEK_STATS)]))
+def duel_icon(chara_info: dict, choice: int, versus_level: int) -> int:
+    key = _STAT_IDX_TO_KEY.get(choice, "vital")
+    floors = (_DUEL_ENERGY_FLOORS if choice == _DUEL_ENERGY
+              else _DUEL_ICON_FLOORS[min(versus_level, MAX_DUELS)])
+    return 1 + sum((chara_info.get(key, 0) or 0) < f for f in floors)
 
 
-def duel_stat_options(versus_level: int) -> list:
-    """The 3 stat indices offered this duel. Rotates by versus_level so across
-    the (up to 5) duels you can reach all five stats."""
-    order = [3, 1, 4, 2, 5]  # power, speed, guts, stamina, wiz (capture's turn-5 set first)
-    start = (max(1, versus_level) - 1) % 5
-    return [order[(start + i) % 5] for i in range(3)]
+def duel_options(trained_stat: str) -> list:
+    """The 3 choices offered: the trained facility's stat first (155 of 155),
+    then two other stats in order, or one and the energy choice (29 of 155)."""
+    first = STAT_KEYS.index(trained_stat) + 1
+    others = [i for i in _STAT_IDX_TO_KEY if i != first]
+    if random.random() < 0.19:
+        return [first, random.choice(others), _DUEL_ENERGY]
+    return [first] + sorted(random.sample(others, 2))
 
 
-def duel_event_entry(stat_options: list, chara_info: dict | None = None,
-                     versus_level: int = 1) -> dict:
-    """The duel's unchecked_event_array entry (3 stat choices). chara_id is 0 --
-    it's a scenario event, NOT a character event (verified against the real
-    capture; chara_id 2001 made the choices non-selectable). The client commits a
-    choice via get_choice_reward(event_id, choice_number == gain_select_id_index).
+def duel_event_entry(options: list, chara_info: dict, versus_level: int) -> dict:
+    """The duel's unchecked_event_array entry. chara_id is 0 -- it's a scenario
+    event, NOT a character event (chara_id 2001 made the choices non-selectable).
+    The client commits with the picked gain_select_id_index.
 
-    Each option carries its odds icon in select_icon (see duel_icon) when
-    chara_info is given -- previously every option was hardcoded to 2, so the
-    player got no hint which stat they could actually win with."""
-    def icon(s):
-        return duel_icon(chara_info, s, versus_level) if chara_info else 2
-
+    Each choice is rolled here: its select_index is the story arm, 1 won and 3
+    lost (the real commit reply names those), which _resolve_duel reads back."""
+    choices = []
+    for c in options:
+        icon = duel_icon(chara_info, c, versus_level)
+        choices.append({"select_index": 1 if random.random() < _DUEL_WIN_ODDS[icon] else 3,
+                        "receive_item_id": 0, "target_race_id": 0,
+                        "gain_select_id_index": c, "select_icon": icon})
     return {
         "event_id": DUEL_EVENT_ID, "chara_id": 0, "story_id": _DUEL_STORY_ID,
         "play_timing": 6,
         "event_contents_info": {
             "support_card_id": 0, "show_clear": 0, "show_clear_sort_id": 0,
-            # select_index carries the stat too (== gain_select_id_index): the
-            # client returns the chosen option's select_index as choice_number, so
-            # all three MUST differ or every pick collapses to one stat (all
-            # select_index=1 made every choice resolve to speed).
-            "choice_array": [
-                {"select_index": s, "receive_item_id": 0, "target_race_id": 0,
-                 "gain_select_id_index": s, "select_icon": icon(s)}
-                for s in stat_options
-            ],
+            "choice_array": choices,
             "tips_training_partner_id": None,
         },
         "succession_event_info": None, "minigame_result": None,
     }
 
 
-# choice_array[].select_icon -- the odds hint the client draws on each duel
-# option. Confirmed as the carrier from real captures of the duel event
-# (102001 / story 400001418), which use values 1-4 on an ascending-quality
-# scale (x < triangle < circle < double circle). We show three bands:
-#   p < 25%  -> 1 (x)      25-75% -> 3 (circle)      >= 75% -> 4 (double circle)
-DUEL_ICON_X, DUEL_ICON_CIRCLE, DUEL_ICON_DOUBLE = 1, 3, 4
-
-
-_DUEL_SCALE = 100.0   # stat points that swing the duel from even to ~73%
-
-
-def duel_win_probability(chara_info: dict, stat_index: int, versus_level: int) -> float:
-    """Chance of winning this duel option -- the SAME number the roll uses, so
-    the icon never lies about the odds.
-
-    Driven by the stat DIFFERENCE, not the ratio. The ratio model
-    (mine / (mine + theirs)) is scale-invariant, which gets the late game
-    exactly backwards: a 150-point lead is worth p=0.61 against Meek's level-1
-    252, but only p=0.54 against her level-5 850, so out-training her paid
-    less and less and every duel stayed a coin flip no matter how strong the
-    trainee got (live-reported as 'still too hard'). A logistic on the gap
-    makes 150 points worth the same everywhere -- about 0.82 -- while an
-    even matchup is still 50/50. Clamped so no duel is ever hopeless or free."""
-    key = _STAT_IDX_TO_KEY.get(stat_index)
-    if not key:
-        return 0.0
-    npc = _HAPPY_MEEK_STATS.get(versus_level, _HAPPY_MEEK_STATS[max(_HAPPY_MEEK_STATS)])
-    gap = (chara_info.get(key, 0) or 0) - (npc.get(key, 0) or 0)
-    return min(0.90, max(0.15, 1.0 / (1.0 + math.exp(-gap / _DUEL_SCALE))))
-
-
-def duel_icon(chara_info: dict, stat_index: int, versus_level: int) -> int:
-    p = duel_win_probability(chara_info, stat_index, versus_level)
-    if p < 0.25:
-        return DUEL_ICON_X
-    if p < 0.75:
-        return DUEL_ICON_CIRCLE
-    return DUEL_ICON_DOUBLE
-
-
-def _duel_won(chara_info: dict, stat_index: int, versus_level: int) -> bool:
-    """Contest the player's dueled stat against Happy Meek's at this level.
-
-    Odds-based, not a hard threshold: p = player/(player+meek), so equal
-    stats is a coin flip and being behind still leaves a real chance (and
-    being ahead isn't a certainty). The old `player >= meek` gate made the
-    FIRST duel unwinnable in practice -- it wants ~250 in the chosen stat on
-    a turn where a trainee has ~180-220, so every early duel was a scripted
-    loss (live-reported: 'extremely difficult to win... only ever won once
-    bc i went back in turns'). Clamped so no duel is ever hopeless or free."""
-    return random.random() < duel_win_probability(chara_info, stat_index, versus_level)
-
-
-# USER-SUPPLIED (2026-07-28) duel reward ranges. A win pays a RANGE, not a fixed
-# amount: 10-25 to the dueled stat (previously a flat 10), and a loss pays 5-15
-# (previously a flat 5). Cap +4 and the 30/15 SP were already right.
-_DUEL_WIN_STAT_RANGE = (10, 25)
-_DUEL_LOSE_STAT_RANGE = (5, 15)
-_DUEL_WIN_SP = 30
-_DUEL_LOSE_SP = 15
-
-
-def _duel_gains(stat_index: int, won: bool, stat_up: int | None = None) -> list:
-    """The gain_param_array for a duel outcome (display + what to apply).
-
-    `stat_up` is the ALREADY-ROLLED amount, so the preview and the applied value
-    can never disagree; without one (the preview before any roll) the midpoint
-    of the range is shown."""
-    if won:
-        skill_id, _g = _RACING_SPIRIT[stat_index]
-        if stat_up is None:
-            stat_up = sum(_DUEL_WIN_STAT_RANGE) // 2
-        return [
-            {"display_id": 1, "effect_value_0": 50 + stat_index, "effect_value_1": 4, "effect_value_2": 0},  # +cap
-            {"display_id": 1, "effect_value_0": stat_index, "effect_value_1": stat_up, "effect_value_2": 0},  # +stat
-            {"display_id": 1, "effect_value_0": 30, "effect_value_1": _DUEL_WIN_SP, "effect_value_2": 0},     # +SP
-            {"display_id": 6, "effect_value_0": skill_id, "effect_value_1": 1, "effect_value_2": 0},          # skill hint
-        ]
-    if stat_up is None:
-        stat_up = sum(_DUEL_LOSE_STAT_RANGE) // 2
-    return [
-        {"display_id": 1, "effect_value_0": stat_index, "effect_value_1": stat_up, "effect_value_2": 0},
-        {"display_id": 1, "effect_value_0": 30, "effect_value_1": _DUEL_LOSE_SP, "effect_value_2": 0},
+def _duel_gains(choice: int, won: bool, versus_level: int) -> list:
+    """The gain_param_array for a duel outcome."""
+    level = min(versus_level, MAX_DUELS)
+    energy = choice == _DUEL_ENERGY
+    gains = [
+        {"display_id": 14 if energy else 1, "effect_value_0": 1 if energy else choice,   # 14: a random stat
+         "effect_value_1": (_DUEL_WIN_STAT if won else _DUEL_LOSE_STAT)[level], "effect_value_2": 0},
+        {"display_id": 1, "effect_value_0": 30,
+         "effect_value_1": _DUEL_WIN_SP if won else _DUEL_LOSE_SP, "effect_value_2": 0},
     ]
-
-
-def duel_preview(stat_options: list) -> list:
-    """choice_reward_array shown when the duel event appears: each option's win
-    and lose gains (the client displays both branches)."""
-    arr = []
-    for s in stat_options:
-        arr.append({"select_index": s, "gain_param_array": _duel_gains(s, won=True)})
-        arr.append({"select_index": s, "gain_param_array": _duel_gains(s, won=False)})
-    return arr
-
-
-def resolve_duel(chara_info: dict, stat_index: int, versus_level: int) -> dict:
-    """Apply the duel reward for the chosen stat to chara_info (in place) and
-    return the choice_reward_array + whether it was a win. Win: stat +10, cap +4,
-    +30 SP, Racing Spirit hint. Lose: stat +5, +15 SP."""
-    if stat_index not in _STAT_IDX_TO_KEY:
-        stat_index = 1
-    key = _STAT_IDX_TO_KEY[stat_index]
-    won = _duel_won(chara_info, stat_index, versus_level)
-    # Roll the amount FIRST so the reward screen shows what actually landed.
-    stat_up = random.randint(*(_DUEL_WIN_STAT_RANGE if won else _DUEL_LOSE_STAT_RANGE))
-    sp_up = _DUEL_WIN_SP if won else _DUEL_LOSE_SP
-    gains = _duel_gains(stat_index, won, stat_up)
-    cap_key = "max_wiz" if key == "wiz" else f"max_{key}"
     if won:
-        chara_info[cap_key] = chara_info.get(cap_key, 1200) + 4
-        _skill_id, group_id = _RACING_SPIRIT[stat_index]
-        tips = chara_info.setdefault("skill_tips_array", [])
-        if not any(t.get("group_id") == group_id for t in tips):
-            tips.append({"group_id": group_id, "rarity": 1, "level": 1})
-    chara_info[key] = min(chara_info.get(key, 0) + stat_up, chara_info.get(cap_key, 9999))
-    chara_info["skill_point"] = chara_info.get("skill_point", 0) + sp_up
-    return {"won": won, "choice_reward_array": [{"select_index": stat_index, "gain_param_array": gains}]}
+        gains.insert(0, {"display_id": 1, "effect_value_0": 11 if energy else 50 + choice,  # 11: max energy
+                         "effect_value_1": 4, "effect_value_2": 0})
+        gains.append({"display_id": 6, "effect_value_0": _RACING_SPIRIT[choice],
+                      "effect_value_1": 1, "effect_value_2": 0})
+    return gains
+
+
+def duel_preview(ctx: dict) -> list:
+    """choice_reward_array shown when the duel event appears: each option's win
+    and lose gains; a certain win has no lose side."""
+    level = ctx.get("versus_level", 1)
+    return [{"select_index": c, "gain_param_array": _duel_gains(c, won, level)}
+            for c, icon in ctx.get("options") or ()
+            for won in ((True,) if icon == 1 else (True, False))]
+
+
+def resolve_duel(chara_info: dict, choice: int, versus_level: int, won: bool) -> None:
+    """Pay the chosen option's outcome into chara_info (in place)."""
+    from .. import event_engine
+    level = min(versus_level, MAX_DUELS)
+    key = _STAT_IDX_TO_KEY.get(choice) or random.choice(STAT_KEYS)
+    if won:
+        cap = "max_vital" if choice == _DUEL_ENERGY else f"max_{key}"
+        chara_info[cap] = chara_info.get(cap, 0) + 4
+        event_engine._apply_skill_hint(chara_info, _RACING_SPIRIT[choice], 1)
+    chara_info[key] = min(chara_info.get(key, 0) + (_DUEL_WIN_STAT if won else _DUEL_LOSE_STAT)[level],
+                          chara_info.get(f"max_{key}", 9999))
+    chara_info["skill_point"] = chara_info.get("skill_point", 0) + (_DUEL_WIN_SP if won else _DUEL_LOSE_SP)

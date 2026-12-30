@@ -168,9 +168,12 @@ class Trackblazer(Scenario):
     # hammers, and at 0% it is OP 5/20, G2-G3 8/25, G1 10/35 (stat/SP) -- the
     # shared table's stats with 10 less SP in every column. Every other cell of
     # MANT's table then follows from single_mode_team._scale_race_reward. A
-    # placing (2nd-5th) is paid the win's SP, as the shared table does; Defeat
-    # has no published Trackblazer number and keeps the shared one.
-    post_race_sp = {"win": (35, 25, 20), "solid": (35, 25, 20)}
+    # placing (2nd-5th) is paid the win's SP, as the shared table does. Defeat
+    # and the debut (last column) are read off real careers, each against the
+    # Race Bonus its own wins show: Defeat 15 at G1, 10 at G2-G3, 5 at OP (OP
+    # seen only twice), a debut win 15 (8 of 8 recordings).
+    post_race_sp = {"win": (35, 25, 20, 15), "solid": (35, 25, 20, 15),
+                    "defeat": (15, 10, 5, 10)}
 
     # ...AND COST 5 MORE ENERGY, in every cell. Pinned by the real
     # get_choice_reward replies (captures/bot icarus runs), which list both
@@ -220,20 +223,17 @@ class Trackblazer(Scenario):
         return impl.held_turn(full_state)
 
     def command_info(self, full_state, chara_info, home_commands):
-        """The per-facility overlay -- empty apart from an active shop item's
-        OWN SHARE of the button's number (see scale_training_preview, which
-        runs earlier in the same response and leaves it in
-        impl.BONUS_PREVIEW_KEY for this to collect). Every capture with no
-        item active shows five entries with an EMPTY params array, which is
-        what an idle facility still gets here.
+        """The per-facility overlay: an active shop item's OWN SHARE of each
+        number on the training screen (impl.item_share), an EMPTY params array
+        with no item active. The facilities are the screen's own, so 601-605
+        during summer camp (11,434 of 11,434 real replies).
 
         `rolled` is also this hook's OTHER job: the chokepoint's "persist
         this" signal, for the shop lineup and Rival Race rolls that must
         survive the response that made them. See impl.tick."""
-        commands = [{"command_type": 1, "command_id": cid,
-                     "params_inc_dec_info_array":
-                         impl.take_bonus_preview(full_state, cid)}
-                    for cid in impl.TRAINING_COMMAND_IDS]
+        commands = [{"command_type": 1, "command_id": c.get("command_id"),
+                     "params_inc_dec_info_array": impl.item_share(full_state, chara_info, c)}
+                    for c in home_commands or () if c.get("command_type") == 1]
         return commands, impl.tick(full_state, chara_info)
 
     def career_route(self, chara_info):
@@ -241,55 +241,31 @@ class Trackblazer(Scenario):
         so the lookup needs the trainee's aptitudes rather than her id."""
         return impl.career_route(chara_info)
 
+    def group_race_program(self, full_state, chara_info, group_id, turn, race_history):
+        """A Climax leg's course: any of its group's on the trainee's most-raced
+        surface and distance, drawn per career and leg (real: 175 of 218 careers
+        ran three different ones, every middle course 13-29 times)."""
+        import random
+
+        from ... import master_data
+        from ...handlers import single_mode_team as smt
+        if group_id not in impl.CLIMAX_RACE_GROUPS.values():
+            return None
+        wanted = smt._best_ground_category(chara_info, race_history)
+        pool = [r["race_program_id"] for r in master_data.query(
+            "SELECT race_program_id FROM single_mode_race_group WHERE race_group_id=? ORDER BY race_program_id",
+            (group_id,)) if smt._program_course(r["race_program_id"]) == wanted]
+        rng = random.Random(f"tbleg:{chara_info.get('start_time')}:{chara_info.get('card_id')}:{turn}")
+        return rng.choice(pool) if pool else None
+
     # -------------------------------------------------------------- training --
-    def scale_training_preview(self, full_state, chara_info, command_id, params):
-        """Fold the active shop buffs into the button the player reads.
-
-        Megaphones raise every facility, ankle weights raise ONE facility and
-        raise its energy cost with it -- the two halves of an ankle weight are
-        one item and are applied together here, which is the whole reason this
-        hook takes the finished preview rather than feeding the formula.
-
-        Also stashes the ITEM'S OWN SHARE of each changed number into
-        impl.BONUS_PREVIEW_KEY, keyed by this facility's command_id -- Grand
-        Live and Unity Cup both show this same bonus-only breakdown as its own
-        badge on the facility, layered on top of the (already-scaled) number
-        here rather than folded invisibly into it (their preview.py modules'
-        own params_inc_dec_info_array; see impl.held_turn's neighbour,
-        impl.take_bonus_preview, for the read side). Home_info's own number
-        stays the combined total -- this hook's actual job -- so the two
-        cannot disagree."""
-        st = impl.state(full_state)
-        turn = int(chara_info.get("turn") or 1)
-        gain = shop.training_bonus_pct(st, turn, command_id)
-        cost = shop.energy_cost_pct(st, turn, command_id)
-        if not gain and not cost:
-            # Stashed even when empty: an item that just expired must clear
-            # its OLD badge here too, not leave the last turn's bonus cached.
-            impl.stash_bonus_preview(full_state, command_id, [])
-            return params
-        out = []
-        bonus = []
-        for entry in params:
-            target = int(entry.get("target_type") or 0)
-            value = int(entry.get("value") or 0)
-            if target == 10:
-                # Energy: a training's is NEGATIVE, so a cost increase makes it
-                # more negative. A positive one (rest, recreation) is left alone
-                # -- an ankle weight does not scale a nap.
-                if cost and value < 0:
-                    scaled = -((-value) * (100 + cost) // 100)
-                    bonus.append({"target_type": target, "value": scaled - value})
-                    value = scaled
-            elif gain and 1 <= target <= 5:
-                scaled = value * (100 + gain) // 100
-                delta = scaled - value
-                if delta:
-                    bonus.append({"target_type": target, "value": delta})
-                value = scaled
-            out.append({**entry, "value": value})
-        impl.stash_bonus_preview(full_state, command_id, bonus)
-        return out
+    def training_award_bonus(self, full_state, chara_info, command_id):
+        """The item's share again, for exec_command to pay on top of the plain
+        number home_info shows -- the total the client displayed."""
+        from ...handlers import single_mode_team as smt
+        shown = smt._preview_gains_for(full_state.get(smt.STATE_KEY) or {}, command_id)
+        return impl.item_share(full_state, chara_info,
+                               {"command_id": command_id, "params_inc_dec_info_array": shown})
 
     def training_failure_override(self, full_state, chara_info, command_id,
                                   partner_ids):
@@ -309,6 +285,16 @@ class Trackblazer(Scenario):
         return int(impl.state(full_state).get("placement_salt") or 0)
 
     # ---------------------------------------------------------------- races --
+    # No real career 4 field shows master's per-trainee scripted rivals: of 313
+    # races with such a row for the turn, 209 had none of them running and every
+    # named runner was at her base row instead.
+    has_scripted_rivals = False
+
+    def race_field_for(self, viewer_id, chara_info, program_id, count):
+        """The Climax field, or the turn's Rival in the field (impl.race_field)."""
+        from ...handlers import single_mode_team as smt
+        return impl.race_field(smt.state_store.get_state(viewer_id) or {}, chara_info, program_id, count)
+
     def race_bonus_pct(self, full_state, chara_info) -> int:
         """Cleat Hammers, +20% / +35% for the turn they are used on."""
         return shop.race_bonus_pct(impl.state(full_state),
@@ -331,7 +317,7 @@ class Trackblazer(Scenario):
             # ladder and NO coins -- those rows are in single_mode_free_win_point
             # under race_group 40001-40003 and are absent from _coin_race.
             impl.record_climax_leg(full_state, chara_info, turn, program_id,
-                                   int(result_rank))
+                                   int(result_rank), race_ctx.get("rival_finish_orders"))
             return
         grade = impl.grade_of(program_id)
         impl.add_win_points(st, impl.win_points_for(grade, int(result_rank)))
@@ -339,36 +325,20 @@ class Trackblazer(Scenario):
         rival_win = (int(result_rank) == 1
                      and impl.is_rival_race(full_state, program_id, turn))
         if rival_win:
-            reward = impl.rival_win_reward(full_state, chara_info, program_id)
-            for stat in reward["stats"]:
-                cap = "max_wiz" if stat == "wiz" else f"max_{stat}"
-                chara_info[stat] = min(int(chara_info.get(stat) or 0)
-                                       + impl.RIVAL_WIN_STAT_BONUS,
-                                       int(chara_info.get(cap) or 9999))
-            if reward["skill_id"]:
-                from ... import event_engine
-                event_engine._apply_skill_hint(chara_info, reward["skill_id"], 1)
-            # ...AND SHOW THE PLAYER WHY. 203025 "Rival Bested!" is the Rival
-            # Race victory cutscene and was the single largest omission in this
-            # scenario: 96.2% of real careers ack it, 32,743 times, ~19.6 per
-            # career, and we served it never -- the reward above landed with
-            # nothing on screen to explain it.
-            #
-            # CUTSCENE ONLY, no effects: the reward is paid directly above, and
-            # putting it on the choice as well would pay it twice. Wire shape is
-            # the captured one, 30 identical records -- story 400004013, ONE
-            # choice, play_timing 3, chara_id 0, show_clear 0, served in the
-            # check_event chain behind race_out.
+            # 203025 "Rival Bested!" carries the reward: on the real server it
+            # lands on the check_event that resolves it (186 of 186). Story
+            # 400004013, ONE choice, play_timing 3, chara_id 0, show_clear 0,
+            # served in the check_event chain behind race_out.
             CE.emit(full_state, CE.Event(
                 event_id=self.RIVAL_WIN_EVENT, story_id=self.RIVAL_WIN_STORY,
-                play_timing=3, choices=[CE.Choice(effects=[])], chara_id=0,
+                play_timing=3, choices=[CE.Choice(effects=impl.rival_win_reward(
+                    full_state, chara_info, turn, program_id, race_ctx.get("running_style")))],
+                chara_id=0,
                 # Fires on every Rival Race win, so the key has to vary per
                 # occurrence or every win after the first is deduped away.
                 once_key=f"tb:rival_win:{turn}",
                 priority=CE.PRIO_TRAILING, source="trackblazer_rival_win"))
-        shop.maybe_add_limited_offer(
-            full_state, turn, int(result_rank),
-            is_debut=(grade in (800, 900)), is_rival_win=rival_win)
+        shop.maybe_add_limited_offer(full_state, turn, int(result_rank), grade)
 
     RIVAL_WIN_EVENT = 203025
     RIVAL_WIN_STORY = 400004013
@@ -411,7 +381,7 @@ class Trackblazer(Scenario):
     def rival_race_info(self, full_state, chara_info, turn, program_id):
         """This turn's Rival Race flag, for the free_data_set the response is
         about to carry. Decided once per turn and remembered."""
-        return impl.rival_for_turn(full_state, chara_info, turn, program_id)
+        return impl.rival_for_turn(full_state, chara_info, turn)
 
     # ----------------------------------------------------------------- run ----
     def snapshot(self, full_state: dict) -> dict:

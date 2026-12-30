@@ -95,6 +95,7 @@ POPULARITY_REWARD = {1: ([{"type": "speed", "value": "+20"}], 20),
                      4: ([{"type": "all_stats", "value": "+25"}], 125)}
 # Legend CM routes (§11): 1 Classic crowns, 2 Tiara, 3 Dirt, 4 short/mile, 5 senior middle/long
 TRIPLE_CROWN = (163, 166, 168)
+TRIPLE_TIARA = (162, 165, 167)      # Oka Sho, Oaks, Shuka Sho
 
 
 # ================================================================ state ===
@@ -882,8 +883,7 @@ def boss_due(full_state: dict, chara_info: dict, program_id: int, race_history) 
     if not {1, 2} <= won:
         return False
     wins = {int(h.get("program_id") or 0) for h in race_history or () if int(h.get("result_rank") or 0) == 1}
-    tiara = (164, 167, 169)
-    return set(TRIPLE_CROWN) <= wins or set(tiara) <= wins or g1_wins(race_history) >= 9
+    return set(TRIPLE_CROWN) <= wins or set(TRIPLE_TIARA) <= wins or g1_wins(race_history) >= 9
 
 
 def race_legend(full_state: dict) -> int:
@@ -1094,7 +1094,7 @@ def cm_route(race_history) -> int:
     wins = {int(h.get("program_id") or 0) for h in race_history or () if int(h.get("result_rank") or 0) == 1}
     if wins & set(TRIPLE_CROWN):
         return 1
-    if wins & {164, 167, 169}:
+    if wins & set(TRIPLE_TIARA):
         return 2
     tally = race_categories(race_history)
     if tally.get("dirt", 0) and tally["dirt"] >= max(tally.values()):

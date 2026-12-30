@@ -40,6 +40,7 @@ class Onsen(Scenario):
     # The Director arrives with 212002 and the Reporter with 212016
     # (single_mode_events.NPC_UNLOCKS); none of URA's own chain or Happy Meek.
     uses_fixed_schedule = False
+    camp_lists_rest = False             # no real camp screen recorded yet
     has_versus_npc = False
     debut_reporter_event = 0
     # The real turn-78 chain: 101006 -> 2 -> 212039 -> onsen_live -> 37 -> 6.

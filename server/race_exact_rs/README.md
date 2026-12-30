@@ -78,7 +78,9 @@ Builds use `--locked` and can download dependencies on a fresh checkout;
 current binaries are reused. Bash selects JP with `--region jp`, PowerShell
 with `-Region jp`. JP legacy mode skips the exact worker build.
 `UMA_RACE_EXACT_RS_EXE` overrides its location; `UMA_RACE_EXACT_ASSETS` overrides
-the Global race parameters. Live workers discard `RX_*` research overrides.
+the Global race parameters. The `RX_*` research overrides named above exist only in
+builds made with `cargo build --release --features research`; an ordinary build has
+them compiled in at their defaults, and live workers discard them anyway.
 Worker failures propagate from the simulation entry point instead of selecting
 the approximate engine; existing handler error handling still applies.
 

@@ -1,7 +1,6 @@
 """GRAND MASTERS (scenario 5) -- the event calendar and its resolvers.
 
-Every beat here is on docs/JP_GRAND_MASTERS_SCENARIO.md §10's calendar, read
-off 7 real careers: the turn it fires on, the response that carried it, its
+Every beat here was read off 7 real JP careers: the turn it fires on, the response that carried it, its
 play_timing, its choices and what resolving it paid. `ctx.turn` is the turn
 just PLAYED (the beats closing a turn, timing 3/6 from the response) and
 `ctx.advanced_turn` the turn arrived at (timing 1).
@@ -51,13 +50,16 @@ CARD_ENDING = {True: (24, 830137030), False: (23, 830137031)}   # every chain wa
 # The goddess card's repeatable after-training event (§9.2): 21074 before the
 # meeting or with Pure Passion down, 21084 while it is up.
 CARD_TRAINING = (21074, 21084, 830137003)
-CARD_TRAINING_CHANCE = 0.65          # 10.3 a career: 65% of 434 real careers' trainings with her
+# Per training with her: 834 of 835 with Pure Passion up, 1121 of 2103 without it, none of 259 first meetings.
+CARD_TRAINING_CHANCE = 0.53
 TRAINEE_ENDING_WIN, TRAINEE_ENDING_LOSS = 6, 5
 
 # 400005105's rewards (§8): gold 叡智 x1 / normal 加護 x2 per goddess.
 LEGACY_SKILLS = {M.DARLEY: (210261, 210262), M.GODOLPHIN: (210271, 210272),
                  M.BYERLEY: (210281, 210282)}
-GOOD_GROUND = 200152                 # 良バ場, 400005029's fixed hint
+FINAL_GOLD = 200154                  # gold 良バ場 hint of 400005029: 157 of 198 real wins, never the white one
+CUP_GOLD = 200511                    # 一心同体, after the turn-72 cup's win: 344 of 424
+GOLD_HINT_CHANCE = 0.8               # both together 501 of 622; nothing recorded tells the rest apart
 FINAL_WIN_BASE = (20, 80)
 FINAL_AFTER_WIN = (20, 60)
 FINAL_AFTER_LOSS = (15, 40)
@@ -100,6 +102,8 @@ def knowledge_event(goddess: int, sid: int, count: int, tag: str) -> CE.Event | 
 
 def levelup_events(full_state: dict, turn: int, hold: str | None = None) -> list:
     out = []
+    if int(turn) in impl.SUMMER_TURNS:
+        return out              # camp shows none: they wait for turn 41 / 65 (real: 0 in camp, 12 there)
     event_id = LEVEL_UP[0] if int(turn) < impl.LATE_LEVELUP_TURN else LEVEL_UP[1]
     for cmd, lv in impl.owed_levels(full_state):
         ev = beat(event_id, LEVEL_UP[2], priority=PRIO_LAST, resolver="venus_levelup",
@@ -140,14 +144,19 @@ def result_event(full_state: dict, chara_info: dict, turn: int, won: bool,
 def godolphin_event(full_state: dict, chara_info: dict, command_id: int, partners,
                     turn: int) -> CE.Event | None:
     """400005106 成長のヒント (§4.2): each normal card on the trained facility
-    pays its stat group once, SP +20 and a pool hint +2..+5; one more stat
-    payout at ~30% [INFERRED]. None when no such card stood there."""
+    pays its whole hint at once -- its stat group, SP +20, a pool hint at the
+    level a hint of that card has anyway (1 + its hint-level effect: 1128 of
+    1280 single-hint lines) and bond +5. Every stat line of the merged reward
+    then rises by 0 (28% of lines) to a dozen, 4.2 on average whatever the
+    number of cards, the goddess' level or the turn (757 real payouts; the
+    even spread is INFERRED). None when no such card stood there."""
     from ..ramen import formula as RF
+    from ... import training_formula as TF
     rng = impl.rng_for(full_state, "godolphin", turn)
     by_pos = RF.deck(chara_info)
     learned = {s.get("skill_id") for s in chara_info.get("skill_array") or ()}
-    effects: list = []
-    cards = 0
+    levels = impl._smt()._deck_support_card_levels(chara_info)
+    stats, rest, cards = [], [], 0
     for pos in partners or ():
         sid = by_pos.get(pos)
         if not sid or not RF.is_normal_card(sid):
@@ -156,21 +165,21 @@ def godolphin_event(full_state: dict, chara_info: dict, command_id: int, partner
         if not groups:
             continue
         cards += 1
-        stats = [g for g in groups if g[0] == "stat"]
+        stats += [e for g in groups if g[0] == "stat" for e in g[1]]
         skills = [g[1] for g in groups if g[0] == "skill"
                   and event_engine.card_hint_open(chara_info, g[1], learned)]
-        if stats:
-            effects += [dict(e) for e in stats[0][1]]
-            if rng.random() < 0.3:
-                effects += [dict(e) for e in stats[0][1]]
-        effects.append({"type": "skill_points", "value": "+20"})
         if skills:
-            effects.append({"type": "skill_hint", "skill_id": rng.choice(skills),
-                            "value": f"+{rng.randint(2, 5)}"})
+            level = 1 + int(round(TF.master_effect(sid, TF.EFFECT_HINT_LEVEL, levels.get(sid))))
+            rest.append({"type": "skill_hint", "skill_id": rng.choice(skills), "value": level})
+        rest.append({"type": "bond", "value": "+5", "char_id": event_engine.card_chara_id(sid)})
     if not cards:
         return None
+    lines = _merge(stats)
+    for e in lines:
+        e["value"] = f"+{int(e['value']) + max(0, rng.randint(-4, 11))}"
+    effects = _merge(lines + [{"type": "skill_points", "value": f"+{20 * cards}"}]) + rest
     return beat(*GODOLPHIN, from_endpoint=True, priority=CE.PRIO_SPECIAL,
-                choices=[CE.Choice(effects=_merge(effects))], once=f"venus:godolphin:{turn}")
+                choices=[CE.Choice(effects=effects)], once=f"venus:godolphin:{turn}")
 
 
 def _merge(effects: list) -> list:
@@ -264,6 +273,12 @@ def legacy_effects(st: dict, gain_index: int) -> list:
     return out
 
 
+def gold_hint(full_state: dict, skill_id: int) -> list:
+    if impl.rng_for(full_state, "gold_hint", skill_id).random() >= GOLD_HINT_CHANCE:
+        return []
+    return [{"type": "skill_hint", "skill_id": skill_id, "value": "+1"}]
+
+
 def final_events(full_state: dict, chara_info: dict, won: bool, sort_id: int) -> list:
     """The GM final's chain (§8), in the real order."""
     from ...handlers import single_mode_team as smt
@@ -283,7 +298,7 @@ def final_events(full_state: dict, chara_info: dict, won: bool, sort_id: int) ->
         out.append(beat(*FINAL_WIN_AFTER, timing=3, priority=prio + 2, choices=[CE.Choice(effects=[
             {"type": "all_stats", "value": f"+{FINAL_AFTER_WIN[0]}"},
             {"type": "skill_points", "value": f"+{FINAL_AFTER_WIN[1]}"},
-            {"type": "skill_hint", "skill_id": GOOD_GROUND, "value": "+1"}])]))
+            *gold_hint(full_state, FINAL_GOLD)])]))
     else:
         out.append(beat(*FINAL_LOSS_AFTER, timing=3, priority=prio + 2, choices=[CE.Choice(effects=[
             {"type": "all_stats", "value": f"+{FINAL_AFTER_LOSS[0]}"},

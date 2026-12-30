@@ -110,10 +110,20 @@ def parts(chara_info: dict, command_id: int, level: int, partners, card_levels=N
         ds, dsp = tf.deck_type_stat_bonus(sid, bond, deck_ids, lv)
         for tt in bonus:
             bonus[tt] += dsp if tt == TARGET_SP else ds[tt - 1]
+        # the conditional training uniques, 106/107 on a rainbow and 113's grants, as RF.home_raw
+        # (this loop dropped them: 30107 trained +25% there and 0 here)
+        training += RF.conditional_training(
+            chara_info, sid, bond, lv, not_preferred=RF.card_meta(sid)[1] != base_of(command_id),
+            cards_in_facility=len(cards),
+            facility_level=5 if command_id in SUMMER_TO_BASE else max(1, min(5, int(level or 1))))
         if friendship_card(chara_info, command_id, sid, bond):
             nfriend += 1
             friendship *= ((1 + RF.card_effect(sid, tf.EFFECT_FRIENDSHIP, lv) / 100)
-                           * (1 + RF.unique_effect(sid, tf.EFFECT_FRIENDSHIP, bond, lv, chara_info) / 100))
+                           * (1 + (RF.unique_effect(sid, tf.EFFECT_FRIENDSHIP, bond, lv, chara_info)
+                                   + RF.rainbow_extras(chara_info, sid, lv, card_levels)) / 100))
+    if nfriend:
+        t, m = RF.friendship_grants(chara_info, cards, card_levels)
+        training, mood_up = training + t, mood_up + m
     return {"base": base, "bonus": bonus, "training": training, "mood_up": mood_up,
             "friendship": friendship, "bodies": len(cards) + RF.npc_bodies(partners),
             "ncards": len(cards), "nfriend": nfriend, "growth": RF.growth(chara_info.get("card_id"))}
@@ -143,7 +153,9 @@ def energy(chara_info: dict, command_id: int, level: int, partners, card_levels=
     base = base_energy(command_id, level)
     if base < 0:
         mult = 1.0
-        for f in LF.energy_down_factors(chara_info, partners, card_levels):
+        for f in LF.energy_down_factors(chara_info, partners, card_levels, rainbow=any(
+                friendship_card(chara_info, command_id, sid, bond)
+                for sid, bond in RF.facility_cards(chara_info, partners))):
             mult *= f
         return -int(math.floor(-base * mult + 1e-9))
     total = 0.0

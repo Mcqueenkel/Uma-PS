@@ -241,6 +241,7 @@ def _free_tickets(full_state, chara_info, event, choice_number, **kw):
     st = impl.state(full_state)
     st["ticket_cap"] = impl.LATE_TICKET_CAP
     impl.grant_ticket(st, impl.LATE_FREE_TICKETS)
+    impl.RI.refresh_home(full_state, chara_info)    # opens Island Training, as every other ticket does
     return {}
 
 

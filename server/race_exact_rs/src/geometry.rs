@@ -2,7 +2,13 @@
 use crate::data::{Assets, f32_of};
 use crate::course::Course;
 /// Default-on toggles (Session 5 server fit): `RX_G1=0` / `RX_G2=0` revert.
+#[cfg(not(feature="research"))]
+const fn gon(_:&str)->bool {true}
+#[cfg(not(feature="research"))]
+const fn gflag(_:&str)->bool {false}
+#[cfg(feature="research")]
 fn gon(n:&str)->bool {crate::env::var(n).map_or(true,|v|v!="0")}
+#[cfg(feature="research")]
 fn gflag(n:&str)->bool {
     thread_local!(static FLAGS:std::cell::RefCell<std::collections::HashMap<String,bool>>=Default::default());
     if let Some(v)=FLAGS.with(|f|f.borrow().get(n).copied()) {return v;}
@@ -219,8 +225,7 @@ fn mul_f32_exact(a:f64,b:f64)->f32 {
     pub fn world(&self,d:f32,lane:f32)->V3 {
         let (o,[x,y,z,w])=self.transform(d);
         // RX_LANEW (research): override the 11.25 world units per lane unit.
-        static LW:std::sync::OnceLock<f32>=std::sync::OnceLock::new();
-        let l=lane*LW.get_or_init(||crate::env::var("RX_LANEW").ok().and_then(|v|v.parse().ok()).unwrap_or(11.25));
+        let l=lane*crate::env::var("RX_LANEW").ok().and_then(|v|v.parse().ok()).unwrap_or(11.25);
         if crate::once_flag!(gflag("RX_G3")) {
             let (x,y,z,w,l)=(x as f64,y as f64,z as f64,w as f64,l as f64);
             let [x2,y2,z2]=[x+x,y+y,z+z];let yy=y2*y;let zz=z2*z;

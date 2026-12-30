@@ -17,15 +17,14 @@ WIRE SHAPE
     always present; the rest are None outside a team race.
 
 WHAT IS GROUND TRUTH AND WHAT IS A KNOB
-    Derived and verified against captures/bot/20260905_152744_icarus/ (one full
-    78-turn run) plus master.mdb:
+    Checked against 76 recorded careers and the fixture career
+    (tools/fidelity/unity.py) plus master.mdb:
       * rank_score            = rating_formula.get_rating + get_skill_score
       * team_power            = max(the five stat ranks), SPlus if all S
       * team_rank             = a LADDER position, never computed
-      * the soul state machine and both burst vector tables
+      * the soul state machine, both burst vector tables and ordinary growth
       * the teammate type lookup (single_mode_scout_chara argmax)
     KNOBs, marked KNOB below -- shape observed, generating function not:
-      * teammate ordinary growth magnitudes
       * STAT_RANK_THRESHOLDS  fitted to the observed bands, not derived
 """
 
@@ -33,11 +32,15 @@ from __future__ import annotations
 
 import copy
 import functools
+import json
 import logging
 import random
+from pathlib import Path
 
+from ... import event_engine
 from ... import master_data
 from ... import rating_formula
+from ... import training_formula
 
 log = logging.getLogger("uma-server")
 
@@ -81,7 +84,8 @@ TUTORIAL_GUILD_OPEN_TURN = 4
 # the cache was keyed on the turn alone -- so a bad roll survived the fix that
 # corrected it and kept crashing the client. Any cached roll whose stamp is not
 # this one is discarded and re-rolled.
-OPPONENT_ROLL_VERSION = 5      # 5: boss seats this build can actually draw
+OPPONENT_ROLL_VERSION = 6      # 6: the real casts and ladder moves
+                               # 5: boss seats this build can actually draw
                                # 4: named opponents this build can actually draw
                                # 3: boss teams seated the way the capture seats them
 
@@ -152,9 +156,9 @@ PLAYING_STATE_TEAM_RACE_RESULT = 9
 #
 # The trainee's stats are paid only on a WIN; the skill points either way.
 #
-# DERIVED, NOT OBSERVED: tiers 1, 2, 5 and 7 appear in no capture (the ladders
-# our runs climbed never offered them); interpolated between observed
-# neighbours.
+# At 35% (76 real careers) tiers 3, 4, 6, 8, 100 and 101 pay exactly these bases, 110 of 110 races.
+# DERIVED, NOT OBSERVED: tiers 1, 2, 5 and 7, interpolated between observed neighbours. Real
+# careers met 5 and 7 twice each, but nothing was recorded until several trainings later.
 TEAM_RACE_REWARDS = {
     1:   (2,  5),       # derived
     2:   (2,  8),       # derived
@@ -400,7 +404,7 @@ def elite_available(st: dict, race_index: int) -> bool:
     A or higher, and at least one Extreme Spirit Burst has been triggered."""
     return (race_index == ELITE_RACE_INDEX
             and int(st.get("team_rank") or 30) <= ELITE_LEAGUE_RANK
-            and team_power(ratcheted_ranks(st)) >= ELITE_TEAM_RANK
+            and int(st.get("power") or 1) >= ELITE_TEAM_RANK     # the rank AWARDED, not earned
             and int(st.get("extreme_bursts") or 0) >= 1)
 
 
@@ -687,25 +691,12 @@ def boss_stat_source(npc_id: int, rank: int) -> int:
     return int(npc_id)
 
 
-# The opposing team's trainer. The capture gives them a real-looking viewer_id
-# (9000000000xx) and a team name; the neutral field gets viewer_id 0 and no
-# name at all, which is how the client tells "the other team" from "the rest of
-# the field" when it tints the gates.
-OPPONENT_VIEWER_ID = 900000000093
-
-_TEAM_NAME_WORDS = (
-    "Swiftwind", "Carrot", "Thunder", "Meteor", "Aurora", "Crescent",
-    "Vanguard", "Horizon", "Sunrise", "Comet", "Tempest", "Zenith",
-)
-
-
+@functools.lru_cache(maxsize=None)
 def opponent_team_name(set_id: int) -> str:
-    """A stable name for the team behind a given race set.
-
-    Cosmetic, and ours: the real names live in the account service, not in
-    master.mdb. Keying on the set id keeps a team called the same thing every
-    time the player is offered it."""
-    return "Team " + _TEAM_NAME_WORDS[int(set_id) % len(_TEAM_NAME_WORDS)]
+    """The team behind a race set, text_data category 194 (real: 1,596 of 1,596 runners)."""
+    row = master_data.query_one(
+        'SELECT text FROM text_data WHERE category=194 AND "index"=?', (int(set_id),))
+    return row["text"] if row else ""
 
 
 @functools.lru_cache(maxsize=None)
@@ -716,67 +707,53 @@ def npc_row(npc_id: int) -> dict | None:
 
 
 @functools.lru_cache(maxsize=None)
-def npc_running_style(npc_id: int) -> int:
-    """The npc's own best aptitude. Matches the capture on 626 of 652 runners;
-    the rest are aptitude ties, where either answer is as good."""
-    row = npc_row(npc_id)
-    if not row:
-        return 2
-    return max(_STYLE_APTITUDE, key=lambda s: row.get(_STYLE_APTITUDE[s], 1))
+def npc_running_styles(npc_id: int) -> tuple:
+    """The npc's best running styles; more than one when her aptitudes tie."""
+    row = npc_row(npc_id) or {}
+    best = max(row.get(c, 1) for c in _STYLE_APTITUDE.values())
+    return tuple(s for s, c in _STYLE_APTITUDE.items() if row.get(c, 1) == best)
 
 
-# (total runners, how many of them are NAMED) per opposing team, by the set's
-# rank. Straight off the corpus -- rank 8's themed teams are all-named and
-# SMALLER than the tiers below them, which is not a typo: 7 or 8 runners.
-OPPONENT_TEAM_SHAPE = {
-    1: (10, 1), 2: (10, 2), 3: (10, 2), 4: (13, 3), 5: (13, 3),
-    6: (13, 5), 7: (15, 6), 8: (8, 8), 100: (15, 15), 101: (15, 15),
-}
+# {race set id: [[distance_type, member_id, base npc id], ...]}: a set always
+# fields the same team, so its cast is data (real: 1,063 of 1,063 offers). Read
+# off 380 recorded boards and the fixture career; tools/fidelity/unity.py checks
+# it. 12 of the 68 sets are in none of them.
+@functools.lru_cache(maxsize=1)
+def opponent_casts() -> dict:
+    path = Path(__file__).resolve().parents[2] / "data" / "unity_cup_opponents.json"
+    return {int(k): v for k, v in json.loads(path.read_text(encoding="utf-8")).items()}
 
-# The opposing team's own ladder rank, shown on the offer card. Observed bands
-# per tier; the exact value inside a band wobbles between rolls.
+
+# The opposing team's own ladder rank, shown on the offer card: any rank of its
+# tier's band (real: every value of every band, 1,063 offers).
 OPPONENT_RANK_BAND = {
-    1: (34, 35), 2: (28, 31), 3: (23, 25), 4: (18, 21), 5: (14, 16),
-    6: (8, 12), 7: (4, 7), 8: (3, 3), 100: (1, 1), 101: (1, 1),
+    1: (32, 40), 2: (27, 31), 3: (22, 26), 4: (17, 21), 5: (13, 16),
+    6: (8, 12), 7: (4, 7), 8: (2, 3), 100: (1, 1), 101: (1, 1),
 }
-
-
-def final_rank_stat_bonus(team_rank: int) -> int:
-    """race_single_mode_team_status: the flat stat bonus the trainee is paid at
-    graduation for the team's final ladder rank. Ranks 1-6 -> +50, 7-11 -> +30,
-    12-16 -> +20, 17-21 -> +10, 22+ -> 0.
-
-    The thresholds are INCLUSIVE upper bounds (rows 6/11/16/21/26/99999), so
-    the lookup is >=, not >. With > , every boundary rank paid the tier below
-    it -- a team that finished exactly 6th got +30 instead of +50."""
-    row = master_data.query_one(
-        "SELECT add_status FROM race_single_mode_team_status "
-        "WHERE team_rank_threshold >= ? ORDER BY team_rank_threshold LIMIT 1",
-        (int(team_rank),))
-    return int(row["add_status"]) if row else 0
 
 
 # ================================================================ the soul ==
 
-# A burst's 5-stat grant, by teammate type and tier. CONFIRMED: 19/19 observed
-# bursts matched exactly, and the vector depends only on the type -- not the
-# command that fired it, not the turn, not team rank (partner 1010 bursting at
-# turn 17 and partner 2 bursting ~40 turns later produced identical vectors).
+# A burst's 5-stat grant, by teammate type and tier, BEFORE the trainee's own
+# growth rate: each stat pays floor10(base x (100 + her growth %) / 100), so a
+# speed-growth trainee's teammates gain more speed. Real: 972 of 972 bursts,
+# three trainees, all ten rows. It does not depend on the command that fired
+# it, the turn or the team rank.
 #
 # The SAME amount is added to the teammate's CAPS. That is the whole reason a
 # burst matters: ordinary training never raises a teammate's ceiling.
 #                       speed stam  pow  wiz guts
 BURST_VECTORS = {
-    "speed":   {SOUL_EXPLODED:    (180,  80, 110,  70,  80),
-                SOUL_SP_EXPLODED: (210,  80, 130,  80,  80)},
-    "stamina": {SOUL_EXPLODED:    ( 90, 160,  80,  70, 110),
-                SOUL_SP_EXPLODED: ( 90, 190,  80,  80, 130)},
-    "power":   {SOUL_EXPLODED:    ( 90, 120, 150,  70,  80),
-                SOUL_SP_EXPLODED: ( 90, 140, 180,  80,  80)},
-    "wiz":     {SOUL_EXPLODED:    (130,  80,  80, 150,  80),
-                SOUL_SP_EXPLODED: (150,  80,  80, 180,  80)},
-    "guts":    {SOUL_EXPLODED:    (100,  80,  90,  70, 150),
-                SOUL_SP_EXPLODED: (120,  80, 100,  80, 180)},
+    "speed":   {SOUL_EXPLODED:    (150,  80, 110,  70,  80),
+                SOUL_SP_EXPLODED: (180,  80, 130,  80,  80)},
+    "stamina": {SOUL_EXPLODED:    ( 80, 150,  80,  70, 110),
+                SOUL_SP_EXPLODED: ( 80, 180,  80,  80, 130)},
+    "power":   {SOUL_EXPLODED:    ( 80, 110, 150,  70,  80),
+                SOUL_SP_EXPLODED: ( 80, 130, 180,  80,  80)},
+    "wiz":     {SOUL_EXPLODED:    (110,  80,  80, 150,  80),
+                SOUL_SP_EXPLODED: (130,  80,  80, 180,  80)},
+    "guts":    {SOUL_EXPLODED:    ( 90,  80,  90,  70, 150),
+                SOUL_SP_EXPLODED: (100,  80, 100,  80, 180)},
 }
 
 # The chance one participating teammate's gauge advances a threshold: ALWAYS.
@@ -850,10 +827,17 @@ def advance_soul(member: dict, rng: random.Random) -> None:
         member["soul"] = soul_of(member) + 1
 
 
-def fire_burst(member: dict, tier: int) -> dict:
+def trainee_growth(chara_info) -> dict:
+    """{stat: %} -- the trainee's own growth rates, which scale her teammates' bursts."""
+    rates = training_formula.trainee_growth_rates(int((chara_info or {}).get("card_id") or 0))
+    return {stat: int(rates[TARGET_TYPE[stat] - 1] or 0) for stat in STATS}
+
+
+def fire_burst(member: dict, tier: int, growth: dict) -> dict:
     """Detonate: grant the type's vector to stats AND to caps, and move the
     state machine on. Returns {stat: gain} for the caller's own logging."""
-    vector = BURST_VECTORS[member_soul_type(member)][tier]
+    vector = [base * (100 + growth[stat]) // 100 // 10 * 10 for stat, base
+              in zip(STATS, BURST_VECTORS[member_soul_type(member)][tier])]
     gains = {}
     for stat, gain in zip(STATS, vector):
         member[stat] = int(member.get(stat) or 0) + gain
@@ -863,27 +847,24 @@ def fire_burst(member: dict, tier: int) -> dict:
     return gains
 
 
-# Ordinary (non-burst) growth for a teammate who joined a training. The shape
-# is observed, the generating function is not, but the BUDGET is pinned by the
-# capture: total roster stat gain 37,943, minus ~19,000 of post-race team-wide
-# grants and ~12,100 of burst vectors, leaves ~6,800 over the 71 non-burst
-# participations -- about 96 stat points each, which is what these ranges sum
-# to. Individual observed deltas match the shape (same Wit training, same turn:
-# {spd 37, sta 14, pow 9, wiz 66, guts 9} and {spd 38, sta 9, pow 10, wiz 65,
-# guts 9}) -- those are late-run, facility-levelled trainings at the top of the
-# range. Caps are NOT touched here: only bursts raise a teammate's ceiling.
-GROWTH_MAIN = (44, 58)
-GROWTH_OFF = (4, 11)
-# The facility's secondary stat also grows noticeably (a Speed training moves
-# Power, a Wit training moves Speed) -- the same pairing the trainee's own
-# training table uses.
-GROWTH_SECONDARY = (14, 30)
-SECONDARY_STAT = {"speed": "power", "stamina": "guts", "power": "stamina",
-                  "guts": "power", "wiz": "speed"}
+# Ordinary (non-burst) growth for a teammate who joined a training, by facility
+# level (camp: 5): (lowest roll at level 0, step per level, width of the roll).
+# Even over the whole width, then scaled by the TRAINEE's growth rate and
+# rounded down. Real: 4,294 of 4,305 stats of two trainees; the rest are screens
+# with a level-up still to come. Caps are NOT touched here: only bursts raise a
+# teammate's ceiling.
+GROWTH_MAIN = (20, 10, 10)          # 30-40 at level 1 ... 70-80 at level 5
+GROWTH_OFF = (4, 1, 5)              # 5-10 ... 9-14
+# The facility's secondary stat, the same pairing the trainee's own training
+# table uses; Guts has two of them.
+GROWTH_SECONDARY = (10, 5, 10)      # 15-25 ... 35-45
+GROWTH_SECONDARY_GUTS = (10, 3, 10)     # 13-23 ... 25-35
+SECONDARY_STAT = {"speed": ("power",), "stamina": ("guts",), "power": ("stamina",),
+                  "guts": ("speed", "power"), "wiz": ("speed",)}
 
 
-def grow_member(member: dict, command_id: int, rng: random.Random,
-                capped: list | None = None) -> dict:
+def grow_member(member: dict, command_id: int, level: int, growth: dict,
+                rng: random.Random, capped: list | None = None) -> dict:
     """Ordinary growth for one teammate who joined this facility's training.
 
     Every stat is clamped to that teammate's own cap -- the caps are what a
@@ -900,16 +881,15 @@ def grow_member(member: dict, command_id: int, rng: random.Random,
     main = COMMAND_STAT.get(CAMP_BASE.get(command_id, command_id))
     if main is None:
         return {}
-    secondary = SECONDARY_STAT.get(main)
     gains = {}
     for stat in STATS:
         if stat == main:
-            lo, hi = GROWTH_MAIN
-        elif stat == secondary:
-            lo, hi = GROWTH_SECONDARY
+            lowest, step, width = GROWTH_MAIN
+        elif stat not in SECONDARY_STAT[main]:
+            lowest, step, width = GROWTH_OFF
         else:
-            lo, hi = GROWTH_OFF
-        gain = rng.randint(lo, hi)
+            lowest, step, width = GROWTH_SECONDARY_GUTS if main == "guts" else GROWTH_SECONDARY
+        gain = (lowest + step * level + rng.randint(0, width)) * (100 + growth[stat]) // 100
         cap = int(member.get(stat + "_limit") or 0)
         cur = int(member.get(stat) or 0)
         if capped is not None and gain > 0 and cap and cur >= cap:
@@ -956,20 +936,12 @@ def _take_capped(st: dict) -> list:
 
 def rank_score(member: dict) -> int:
     """A teammate's rank_score -- the SAME formula as the trainee's own career
-    rank score, and as team_stadium's _slot_evaluation_point base term.
-
-    CONFIRMED: get_rating(stats) alone leaves a residual that is constant per
-    teammate across a whole 78-turn run (+/-2), i.e. a term independent of
-    stats; that residual is their skill score. Where the capture's skill
-    snapshot was contemporaneous with the stats the match is exact (teammate
-    1022: residual 778, get_skill_score 778; teammate 1052 with no skills:
-    residual 1, score 0).
-
-    NOTE no aptitude rate is applied. team_stadium scales its slot score by
-    one; teammate rank_score is the unscaled base."""
+    rank score: her stats plus her race skills, each skill weighed by her own
+    aptitudes (real: 61,433 of 61,433 recorded rows)."""
     stats = [member.get(s, 0) or 0 for s in STATS]
     skills = [{"skill_id": s} for s in member_race_skills(member)]
-    total = rating_formula.get_rating(stats) + rating_formula.get_skill_score(skills)
+    row = scout_pool().get(member.get("scout_id"))
+    total = rating_formula.get_rating(stats) + rating_formula.get_skill_score(skills, row)
     return min(rating_formula.MAX_RANK_SCORE, total)
 
 
@@ -1307,13 +1279,12 @@ def settle_race_award(st: dict, chara_info) -> bool:
             # directly rather than through a choice, so it has to name its own
             # capped ones or the panel silently shows nothing at all
             # (user-reported 2026-09-07).
-            from ...event_engine import capped_stat_indexes
+            from ...event_engine import add_stat, capped_stat_indexes
             capped = sorted(capped_stat_indexes(chara_info))
             if capped:
                 st[SETTLE_NOT_UP_KEY] = capped
             for stat in STATS:
-                cap = int(chara_info.get("max_" + stat) or 0)
-                chara_info[stat] = min(cap, int(chara_info.get(stat) or 0) + stat_gain)
+                add_stat(chara_info, stat, stat_gain)    # halves past 1,200 (real: +20 paid 10)
         if skill_points:
             chara_info["skill_point"] = (int(chara_info.get("skill_point") or 0)
                                          + skill_points)
@@ -1340,71 +1311,34 @@ def power_up_resolved(st: dict, level: int) -> None:
         st["power"] = level
 
 
-# How far toward their cap a MID-RUN scout joins at. The opening roster joins
-# as rookies at their master-row base stats, but a teammate scouted after a
-# team race arrives already trained -- the capture has them entering at roughly
-# three quarters of their own limits rather than at 140-ish like the turn-3
-# intake.
-VETERAN_JOIN_FRACTION = 0.74
+# A teammate scouted after a team race arrives already trained: each stat is
+# her row + this for the TEAM's rank in that stat + 0..50 at random, and from
+# rank 6 her cap is 50 higher too (real: 240 of 240 stats of 48 joiners, ranks
+# 3-7; ranks 1, 2 and 8 are carried over from their neighbour).
+JOIN_GAIN_BY_RANK = {1: 150, 2: 150, 3: 150, 4: 250, 5: 300, 6: 350, 7: 350, 8: 350}
 
 
-# A TEAMMATE'S OWN RACE SKILLS. These were never populated -- _new_member
-# seeded "skills": [] and nothing ever appended to it -- so every teammate ran
-# all five team races with no skills at all, and their rank_score carried no
-# skill term. race_simulator feeds skill_array straight into the physics
-# engine, so this is the same class of bug as the career-race mob one
-# single_mode_team._npc_skill_array was written for and the opponent-side one
-# fixed after it; our OWN team was the last side still running bare.
-#
-# Measured over the two 20260905 sessions, mean skills per runner:
-#     team_id 0 (neutral mobs)  2.07   -- ours already matches (2.05)
-#     team_id 2 (their team)    3.78
-#     team_id 1 (OUR team)      5.72   -- ours was 0.00
-# and our side rises 4.55 / 5.25 / 5.72 / 6.28 / 6.45 over the five races,
-# i.e. teammates JOIN already skilled rather than accruing from nothing.
-#
-# The source is not invented: 76 of the 79 scoutable charas have a
-# single_mode_npc row carrying a skill_set_id, mean 5.42 skills (range 4-8),
-# which lands inside the measured band -- and it is the same table and the same
-# join the opponent side already uses. The three charas with no npc row keep an
-# empty list, which real also has runners for (the 0 bucket).
-_MEMBER_SKILLS_VERSION = 1
-
-
-@functools.lru_cache(maxsize=256)
-def _chara_race_skills(chara_id: int) -> tuple:
-    """The skill ids a named uma races with, from her own single_mode_npc row."""
-    if not chara_id:
-        return ()
-    row = master_data.query_one(
-        "SELECT skill_set_id FROM single_mode_npc "
-        "WHERE chara_id=? AND skill_set_id>0 ORDER BY id", (chara_id,))
-    if row is None:
-        return ()
-    from ...handlers import single_mode_team as smt
-    return tuple(int(s["skill_id"])
-                 for s in smt._npc_skill_array(int(row["skill_set_id"]) or 0))
+def member_card(member: dict) -> int:
+    """The support card a teammate brings: her deck card, else the R card of her
+    scout row."""
+    return int(member.get("support_card_id")
+               or scout_support_card(member.get("scout_id")) or 0)
 
 
 def member_race_skills(member: dict) -> list:
-    """A teammate's skill ids, resolved on first read.
-
-    Lazy and version-stamped rather than assigned once at join, so careers
-    saved before this existed pick their skills up on the next response
-    instead of racing bare for the rest of the run."""
-    if int(member.get("skills_version") or 0) != _MEMBER_SKILLS_VERSION:
-        member["skills"] = list(_chara_race_skills(int(member.get("chara_id") or 0)))
-        member["skills_version"] = _MEMBER_SKILLS_VERSION
-    return member.get("skills") or []
+    """A teammate's race skills: her support card's whole hint pool, each at
+    level 1, from the day she joins (real: 1,733 of 1,733 team-race runners)."""
+    return list(event_engine.card_hint_skills(member_card(member)))
 
 
 def _new_member(scout_id, target_id: int, state: int,
-                veteran: bool = False, chara_id=None,
+                join_ranks: dict | None = None, rng=random, chara_id=None,
                 support_card_id: int = 0) -> dict:
-    """A teammate at their single_mode_scout_chara starting stats and caps.
+    """A teammate at their single_mode_scout_chara starting stats and caps, or
+    (`join_ranks`, the team's stat ranks) as strong as a mid-run scout joins.
 
     speed_limit_base is kept alongside speed_limit because the wire carries
-    both: the base is the master row's value and never moves, the live limit is
+    both: the base is the value she joins with and never moves, the live limit is
     what soul bursts push up.
 
     scout_id MAY BE None: a pal or group card's character joins the team like
@@ -1421,7 +1355,7 @@ def _new_member(scout_id, target_id: int, state: int,
               "chara_id": int(chara_id if chara_id is not None
                               else row.get("chara_id") or 0),
               "support_card_id": int(support_card_id or 0),
-              "state": state, "soul": 1, "burst": SOUL_NONE, "skills": []}
+              "state": state, "soul": 1, "burst": SOUL_NONE}
     for stat, col, lim in (("speed", "speed", "speed_limit"),
                            ("stamina", "stamina", "stamina_limit"),
                            ("power", "pow", "pow_limit"),
@@ -1429,17 +1363,24 @@ def _new_member(scout_id, target_id: int, state: int,
                            ("guts", "guts", "guts_limit")):
         cap = int(row.get(lim) or 700)
         base = int(row.get(col) or 100)
-        member[stat] = max(base, int(cap * VETERAN_JOIN_FRACTION)) if veteran else base
+        if join_ranks:
+            base += JOIN_GAIN_BY_RANK[join_ranks[stat]] + rng.randint(0, 50)
+            cap += 50 * (join_ranks[stat] >= 6)
+        member[stat] = base
         member[stat + "_limit"] = cap
         member[stat + "_limit_base"] = cap
     return member
 
 
-# Roster growth after each team race, as counts ADDED to the opening roster.
-# Capture: 10 members after the turn-4 intake, then 12 / 16 / 19 after team
-# races 1 / 2 / 3. Races 4 and 5 recruited nobody. Expressed as increments so a
-# deck with fewer scoutable cards still grows by the right amount.
-ROSTER_GROWTH_AFTER_RACE = (2, 6, 9)
+def roster_growth(st: dict) -> tuple:
+    """Teammates ADDED to the opening roster after team races 1, 2 and 3 (4 and 5
+    recruit nobody), so a deck with fewer scoutable cards still grows by the
+    right amount. Real, from ten: 12 or 13 alike, then 16 after a 12 (24 of 29)
+    and 15 after a 13 (24 of 30), always 19 in the end."""
+    rng = _rng_for(st, "growth")
+    first = rng.choice((2, 3))
+    return first, (8 - first if rng.random() < 0.8 else 3 + first), 9
+
 
 # How many "After the Race: New Members Join!" beats have been ACKNOWLEDGED.
 # The wave is keyed on this and not on len(st["races"]), for the same reason
@@ -1633,8 +1574,8 @@ def ensure_roster(st: dict, turn: int, chara_info=None) -> None:
     if trainee:
         taken_charas.add(trainee)
 
-    def add(scout_id, target_id=None, state=MEMBER_STATE_SEMI, veteran=False,
-            card_id=0):
+    def add(scout_id, target_id=None, state=MEMBER_STATE_SEMI, card_id=0,
+            **join):
         """target_id defaults to the chara_id; only DECK members get a
         positional one."""
         if scout_id is None:
@@ -1649,7 +1590,7 @@ def ensure_roster(st: dict, turn: int, chara_info=None) -> None:
         taken_charas.add(chara_id)
         members.append(_new_member(
             scout_id, chara_id if target_id is None else target_id,
-            state, veteran=veteran, support_card_id=card_id))
+            state, support_card_id=card_id, **join))
         return True
 
     # ------------------------------------------------------------- seeding --
@@ -1657,8 +1598,8 @@ def ensure_roster(st: dict, turn: int, chara_info=None) -> None:
         if not isinstance(chara_info, dict):
             return                     # no deck yet -- nothing to seed from
         for position, scout_id, card_id in deck_scout_rows(chara_info):
-            # veteran=False: the deck joins as rookies, at their scout row's
-            # base stats -- the capture has all six at 700 total on turn 3.
+            # The deck joins as rookies, at their scout row's base stats --
+            # the capture has all six at 700 total on turn 3.
             add(scout_id, target_id=position, card_id=card_id)
         st["deck_size"] = len(members)
         for scout_id in special_charas():
@@ -1763,20 +1704,29 @@ def ensure_roster(st: dict, turn: int, chara_info=None) -> None:
     if not waves:
         return
     base = int(st.get("base_size") or len(members))
-    grown = ROSTER_GROWTH_AFTER_RACE[min(waves, len(ROSTER_GROWTH_AFTER_RACE)) - 1]
-    target = base + grown
+    target = base + roster_growth(st)[min(waves, 3) - 1]
     if len(members) >= target:
         return
-    pool = [sid for sid in sorted(pool_rows)
-            if pool_rows[sid]["chara_id"] not in taken_charas]
     rng = _rng_for(st, f"roster:{waves}")
-    rng.shuffle(pool)
-    for scout_id in pool:
-        if len(members) >= target:
+    ranks = ratcheted_ranks(st)
+    by_chara = scout_rows_by_chara()
+    group = None
+    while len(members) < target:
+        # Always her R card's row (real: 531 of 531), the first of hers.
+        free = [rows[0] for chara, rows in sorted(by_chara.items()) if chara not in taken_charas]
+        if not free:
             break
-        # Mid-run scouts join near their cap, and join outright -- there is no
-        # SemiMember step for them: 0227 has 1054/1019 at state 1 already.
-        add(scout_id, state=MEMBER_STATE_TEAM, veteran=True)
+        # ponytail: a fit, the real pick is not known. Four in five join for the
+        # race group with the fewest A runners (not the one just served), the rest
+        # for any group: 77% overlap with 111 real intakes, a blind pick 14%.
+        thin = {g: sum(pool_rows[by_chara[m["chara_id"]][0]][column] >= 7 for m in members)
+                for g, column in _DISTANCE_APTITUDE.items()}
+        group = (min((g for g in thin if g != group), key=lambda g: (thin[g], rng.random()))
+                 if rng.random() < 0.8 else rng.choice(list(thin)))
+        suited = [sid for sid in free if pool_rows[sid][_DISTANCE_APTITUDE[group]] >= 7]
+        # They join outright -- there is no SemiMember step for them: 0227 has
+        # 1054/1019 at state 1 already.
+        add(rng.choice(suited or free), state=MEMBER_STATE_TEAM, join_ranks=ranks, rng=rng)
 
 
 def scout_support_card(scout_id) -> int:
@@ -1850,7 +1800,7 @@ def member_by_target(st: dict, target_id) -> dict | None:
 
 _DISTANCE_APTITUDE = {1: "proper_distance_short", 2: "proper_distance_mile",
                       3: "proper_distance_middle", 4: "proper_distance_long",
-                      5: "proper_distance_middle"}
+                      5: "proper_ground_dirt"}     # all 68 sets run group 5 on dirt
 _STYLE_APTITUDE = {1: "proper_running_style_nige", 2: "proper_running_style_senko",
                    3: "proper_running_style_sashi", 4: "proper_running_style_oikomi"}
 
@@ -1937,19 +1887,11 @@ def auto_lineup(st: dict) -> list:
     return lineup
 
 
-# distance_type -> the trainee's own aptitude column. Group 5 is a middle-
-# distance round in every captured set, so it shares the column.
-_TRAINEE_DISTANCE_APTITUDE = {
-    1: "proper_distance_short", 2: "proper_distance_mile",
-    3: "proper_distance_middle", 4: "proper_distance_long",
-    5: "proper_distance_middle"}
-
-
 def trainee_distance_group(chara_info) -> int:
     if not isinstance(chara_info, dict):
         return 3
-    return max(_TRAINEE_DISTANCE_APTITUDE,
-               key=lambda d: chara_info.get(_TRAINEE_DISTANCE_APTITUDE[d], 1))
+    return max(_DISTANCE_APTITUDE,
+               key=lambda d: chara_info.get(_DISTANCE_APTITUDE[d], 1))
 
 
 def trainee_running_style(chara_info) -> int:
@@ -2124,7 +2066,7 @@ def lineup_of(st: dict, chara_info=None) -> list:
     # does not: measured over the three 20260905 sessions, team_data_array is
     # 11 seats from the turn-24 team_edit through turn 35, 13 from turn 36 and
     # 15 from turn 48 -- while the roster behind it has already gone 10 -> 12
-    # after race 1 (see ROSTER_GROWTH_AFTER_RACE). So a recruit does NOT take a
+    # after race 1 (see roster_growth). So a recruit does NOT take a
     # race seat when they join; the lineup only grows when the player next
     # opens team edit and saves one. We were showing 13 seats from turn 25.
     #
@@ -2160,30 +2102,27 @@ def lineup_of(st: dict, chara_info=None) -> list:
 
 # ================================================================== progress ==
 
-# scenario_progress as the capture reports it: 0 from the start, 1 from turn
-# 19, 2 from turn 30, 3 from turn 50. Observed, not derived -- it does not line
-# up with single_mode_aoharu_schedule's notice turns, and one run is not enough
-# to tell what it actually keys on. Reproduces the capture exactly.
-PROGRESS_TURNS = ((50, 3), (30, 2), (19, 1))
-
-
-def scenario_progress(turn) -> int:
-    for threshold, value in PROGRESS_TURNS:
-        if (turn or 0) >= threshold:
-            return value
-    return 0
+def scenario_progress(st: dict, turn) -> int:
+    """0 before turn 19, then by the team's grade (real: every one of 6,500 screens)."""
+    power = int(st.get("power") or 1)
+    return 0 if (turn or 0) < 19 else 1 if power <= 4 else 2 if power <= 6 else 3
 
 
 def team_title(st: dict) -> int:
-    """1 before the first team race, then +1 per race completed (capture: 1,
-    then 2 from turn 24, 3 from 36, 4 from 48, 5 from 60, 6 from 72)."""
-    return 1 + len(st.get("races") or ())
+    """6 for winning the final, else by grade and ladder place together: every (rank, power, final)
+    seen in 77 real careers has exactly one title, and 4 x power + places climbed, +10 for a final
+    not won, sorts all 39 of them. The cut-offs are the lowest scores seen with each title."""
+    races = list(st.get("races") or ())
+    final = len(races) >= len(TEAM_RACE_TURNS) and not st.get("pending_award")
+    if final and int(races[-1].get("result_state") or 0) == 1:
+        return 6
+    score = 4 * int(st.get("power") or 1) + 30 - int(st.get("team_rank") or 30) + 10 * final
+    return 1 + sum(score >= cut for cut in (20, 32, 43, 53))
 
 
 # The team title's displayed NAME, text_data category 193 keyed by the title id
-# team_title() returns: 1 On the Brink ... 6 Superstardom. Six rows, and the
-# ladder tops out at 6 (five team races), so "Superstardom" is the last rung
-# and is reachable -- which is what epithet 154 asks for by name.
+# team_title() returns: 1 On the Brink ... 6 Superstardom, the one epithet 154
+# asks for by name.
 TEAM_TITLE_TEXT_CATEGORY = 193
 
 
@@ -2454,7 +2393,7 @@ def _opponent_info_array(st: dict, endpoint: str, pending: dict):
 
 
 def build_team_data_set(full_state: dict, chara_info: dict,
-                        command_info_array=None, endpoint: str = "") -> dict:
+                        command_info_array=None, endpoint: str = "", command_id=None) -> dict:
     st = state(full_state)
     turn = chara_info.get("turn") if isinstance(chara_info, dict) else None
     pending = st.get("pending") or {}
@@ -2462,7 +2401,7 @@ def build_team_data_set(full_state: dict, chara_info: dict,
         "team_info": _team_info(st, command_info_array, chara_info),
         "command_info_array": command_info_array or [],
         "evaluation_info_array": _evaluation_info_array(st, chara_info),
-        "scenario_progress": scenario_progress(turn),
+        "scenario_progress": scenario_progress(st, turn),
         "frame_order_info_array": pending.get("frame_order_info_array"),
         "race_result_array": pending.get("race_result_array"),
         "final_win_type": (pending.get("final_win_type")
@@ -2472,28 +2411,25 @@ def build_team_data_set(full_state: dict, chara_info: dict,
         "event_effect_info": st.pop("event_effect_info", None),
         "not_up_team_parameter_info": {"status_array": _take_capped(st)},
         "team_race_history_array": list(st.get("races") or ()),
-        "command_result": _command_result(st, endpoint),
+        "command_result": _command_result(st, endpoint, command_id),
     }
 
 
-# command_result is an EXEC_COMMAND-ONLY field, and on exec_command it is
-# always present. Real Unity Cup captures (one full 78-turn career, 192
-# exec_command responses) carry the three-key envelope on every single one --
-# usually with all three arrays null, carrying a payload on the turns a hint
-# actually landed -- and null on every other endpoint (check_event, load,
-# race_*, team_race_*, gain_skills, start: 0 objects between them). Serving
-# null on exec_command, as this did whenever no soul burst fired, is what left
-# the "you got a hint!" popup unable to render at all.
+# command_result is an EXEC_COMMAND-ONLY field: the three-key object after a
+# training (932 of 932, all null unless a hint landed), [] after any other
+# command (242 of 242), null on every other endpoint.
 _COMMAND_RESULT_ENDPOINTS = ("exec_command",)
 _EMPTY_COMMAND_RESULT = {"skill_tips_array": None, "soul_skill_tips_array": None,
                          "sp_soul_skill_tips_array": None}
 
 
-def _command_result(st: dict, endpoint: str):
+def _command_result(st: dict, endpoint: str, command_id):
     if not (endpoint or "").endswith(_COMMAND_RESULT_ENDPOINTS):
         # Leave a banked result alone: it belongs to the exec_command response
         # that is about to be built, and popping it here would drop the hint.
         return None
+    if CAMP_BASE.get(command_id, command_id) not in TRAINING_COMMAND_IDS:
+        return []
     banked = st.pop("command_result", None)
     return banked if isinstance(banked, dict) else dict(_EMPTY_COMMAND_RESULT)
 
@@ -2810,7 +2746,8 @@ def attach(response: dict, full_state: dict, chara_info: dict,
     data.pop("live_data_set", None)
     data["team_data_set"] = build_team_data_set(full_state, chara_info,
                                                 command_info_array,
-                                                endpoint=endpoint)
+                                                endpoint=endpoint,
+                                                command_id=(data.get("command_result") or {}).get("command_id"))
     _sync_chara_evaluation(data, st)
     # The team-race pay-out's "<stat> is in superb form" notices, claimed once.
     # settle() runs on this same response, just before attach.

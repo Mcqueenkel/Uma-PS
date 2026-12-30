@@ -658,7 +658,8 @@ def _race_horse_array(horses: list[dict], gate_assignment: list[int] | None = No
         order = sorted(range(len(horses)), key=key)
         return {idx: rank + 1 for rank, idx in enumerate(order)}
 
-    pop = _rank_by(lambda i: -(horses[i].get("speed") or 0))
+    from ..simulation.race_exact_engine import favourite_key
+    pop = _rank_by(lambda i: favourite_key(horses[i]))
     sta = _rank_by(lambda i: -(horses[i].get("stamina") or 0))
     pw = _rank_by(lambda i: -(horses[i].get("pow", horses[i].get("power", 0)) or 0))
     return [

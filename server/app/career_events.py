@@ -570,9 +570,7 @@ def _response_events(data: dict):
 # which scenario is running. We emitted it from exactly one Unity Cup builder,
 # so most Unity Cup events went out without it.
 #
-# URA has no real event capture in this repo at all (docs: zero bare
-# single_mode/* wire captures), so it stays with the majority and omits it --
-# which is also what it did before, so no URA behaviour changes here.
+# URA omits it (real Global: absent from 5,838 of 5,838 recorded events).
 _MULTI_CHARA_FLAG_PREFIXES = ("single_mode_team",)
 
 
@@ -816,9 +814,11 @@ def resolve(full_state: dict, chara_info: dict, event_id, choice_number=0,
     # ONE reward applier. Every family's payout goes through event_engine's
     # effect vocabulary, so caps, the 1200 halving, mood clamps and hint grants
     # behave identically no matter which producer made the event.
-    if ev.choices:
-        index = max(1, int(choice_number or 1))
-        index = min(index, len(ev.choices))
+    index = min(max(1, int(choice_number or 1)), len(ev.choices))
+    # An empty choice pays nothing: 0 SP on 1,317 of 1,317 real acknowledgements
+    # of the five Global careers. (apply_choice would pay its +5 SP stand-in for
+    # stories with missing data; the Japan-only careers keep that, no recording.)
+    if ev.choices and (ev.choices[index - 1].effects or int(chara_info.get("scenario_id") or 0) > 5):
         try:
             res.applied = event_engine.apply_choice(
                 chara_info, ev.engine_event(), index, full_state=full_state) or {}

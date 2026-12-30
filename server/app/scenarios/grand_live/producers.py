@@ -21,9 +21,8 @@ log = logging.getLogger("uma-server")
 
 
 # ===================================================== GRAND LIVE (sc. 3) ===
-# turn -> [(event_id, story_id, n_choices, play_timing)], generated from the
-# UmaDumpy 20260728_183307 capture: the turn the official server first served
-# each beat, its real choice count, and its own play_timing. The five "Concert
+# turn -> [(event_id, story_id, n_choices, play_timing)] as the real server
+# serves them (333 of 333, tools/fidelity/grand_live.py). The five "Concert
 # Ends!" beats are absent on purpose -- live_start returns those itself.
 #
 # KEYED ON ctx.turn -- the turn the CLIENT is on (the request's current_turn),
@@ -59,8 +58,8 @@ GRAND_LIVE_BEATS: dict = {
     24: [(202005, 400003430, 1, 6),     # The First Concert Begins! (must be LAST
                                         # of the pre-live beats: resolving it has
                                         # to leave the chain empty)
-         (202009, 400003425, 1, 12), (202037, 400003230, 1, 12)],
-    25: [(202076, 400003028, 0, 1)],
+         (202009, 400003425, 1, 12), (202037, 400003230, 1, 12),
+         (202076, 400003028, 0, 1)],    # after turn 25's New Year events (7 of 7)
     30: [(202010, 400003412, 0, 6)],
     36: [(202011, 400003432, 1, 6),     # The Second Concert Begins!
          (202017, 400003426, 1, 12), (202038, 400003230, 1, 12)],
@@ -83,6 +82,7 @@ GRAND_LIVE_BEATS: dict = {
 
 GL_UNLOCK_EVENT = 202002        # "Bring Back the Grand Concert!" -- unlocks lessons
 GL_GIRLS_LEGEND_EVENT = 202034  # "Our Song" -- awards Girls' Legend U
+GRAND_CONCERT_BEGINS_EVENT = 202100
 
 # play_timing 12 = AFTER THE LIVE. These beats must NOT go into the turn's normal
 # chain; live_start emits them once the concert has been performed.
@@ -105,26 +105,30 @@ POST_LIVE_TIMING = 12
 # and the Live's performers are drawn from the member_state-1 rows. We emitted
 # none of them, so the official's 13-row array was 11 for us.
 #
-# WHICH BEAT recruits WHICH supporters, read straight off the capture -- where a
-# reward appears in the message AFTER the event that granted it:
-#
-#   msg 98  serves 202006 -> msg 99  pays the concert (SP / stats / fans)
-#   msg 99  serves 202009 -> msg 100 adds Silence Suzuka, and +10 SP
-#   msg 100 serves 202037 -> msg 101 adds the other three, and raises the caps
-#
-# So it is ONE supporter on "After the Nth Concert" and THREE on "New
-# Supporters!" -- not an even split, and emphatically not all four on the
-# concert's own card, which is where they were landing (live-reported).
+# "After the Nth Concert" seats the link umamusume, "New Supporters!" random ones.
 SUPPORTER_GRANTS: dict = {
-    202009: [1002, 1032],           # After the First Concert -- Suzuka AND
-                                    # Tachyon: every full capture without
-                                    # Tachyon's card seats both rows here
-    202037: [1066, 1024, 1014],     # New Supporters!
+    202009: [1032, 1002],           # After the First Concert: Tachyon and Suzuka
     202017: [1026],                 # After the Second Concert
-    202038: [1072, 1019],
-    202039: [1059, 1023, 1027],     # after the Third -- all three land together
-    202040: [1071],                 # after the Fourth
 }
+# How many stand on the stage (the trainee and deck characters included) after the
+# "New Supporters!" beat of concerts 1-4, with the number of real careers that had
+# each row. The beat seats random others up to that number.
+NEW_SUPPORTERS_EVENTS = (202037, 202038, 202039, 202040)
+SUPPORTER_TOTALS = {(12, 15, 16, 18): 25, (11, 14, 17, 18): 19, (11, 15, 16, 18): 3, (12, 14, 17, 18): 3,
+                    (11, 14, 16, 18): 2, (11, 15, 17, 18): 1, (12, 14, 16, 18): 1, (12, 15, 17, 18): 1}
+
+
+def new_supporters(full_state, chara_info, event_id) -> list:
+    """The random characters a "New Supporters!" beat seats: any with a support card already
+    out (78 different ones in 57 real careers), never the trainee, a deck or a link character."""
+    salt = CE.career_salt(full_state)
+    totals = random.Random(f"glstage:{salt}").choices(*zip(*SUPPORTER_TOTALS.items()))[0]
+    seated = grand_live.state(full_state).get("supporters") or ()
+    out = {int(chara_info.get("card_id") or 0) // 100, *seated, *SCENARIO_LINK_CHARAS} | {
+        grand_live.support_card_chara(c.get("support_card_id") or 0) for c in chara_info.get("support_card_array") or ()}
+    pool = [c for c in grand_live.supporter_pool() if c not in out]
+    need = max(0, totals[NEW_SUPPORTERS_EVENTS.index(event_id)] - len(seated))
+    return random.Random(f"glstage:{salt}:{event_id}").sample(pool, min(need, len(pool)))
 
 # THE LINK BONUS. A recruiting beat pays something only when the umamusume it
 # recruits is ALREADY in the deck as a support card (borrowed counts): her
@@ -135,10 +139,7 @@ SUPPORTER_GRANTS: dict = {
 #                                        Guts +10 / SP +10); 4 runs without: none
 #   202009 Agnes Tachyon  deck pos 6  -> +10 Wit   +10 SP (3 runs); 2 without: none
 #   202017 Mihono Bourbon deck pos 4  -> +10 Guts  +10 SP (1 run);  3 without: none
-# This replaces a flat +10 SP on 202009/202017/202025/202032 (capture msg 100
-# was a Tachyon-deck run). 202032 pays nothing in both captures, so it is gone;
-# 202025 paid +10 SP in one run and nothing in another and neither run explains
-# the difference, so it keeps the old +10 until a capture does.
+# The other story beats pay nothing (202025: 8 of 8, 202032 too).
 LINK_BONUS = {
     202002: (1046, "power"),
     202009: (1032, "wiz"),
@@ -148,8 +149,7 @@ LINK_BONUS_AMOUNT = 10
 # The four scenario-linked umamusume (GameTora's "Closer Together" links, the
 # same four as CLOSER_TOGETHER_CHOICES): Falcon, Tachyon, Bourbon, Suzuka.
 SCENARIO_LINK_CHARAS = frozenset({1046, 1032, 1026, 1002})
-AFTER_CONCERT_SP = 10
-AFTER_CONCERT_SP_EVENTS = frozenset({202025})
+
 
 
 def _deck_has_chara(chara_info, chara_id) -> bool:
@@ -180,11 +180,10 @@ SUPPORTER_FIRST = 1046              # Smart Falcon -- recruited by GL_UNLOCK_EVE
 # The roster is derived from the deck -- see _recruit_training_partners.
 TRAINING_PARTNERS_EVENT = 202035
 
-# "Closer Together" -- turn 69's gold-skill choice. User-supplied reference
-# (2026-08-16): gated on 16+ songs learned by this point (girlsLegendGate below
-# via countable_songs, which already excludes Girls' Legend U itself); below
-# the gate the event is story-only, matching every other GL beat with no known
-# reward. gain_select_id_index order matches the reference table's own row
+# "Closer Together" -- turn 69's gold-skill choice, for 16+ songs learned by
+# this point (9 of 9 real careers); below the gate the turn plays 202033 instead,
+# no choice and no reward (4 of 4). gain_select_id_index order matches the
+# reference table's own row
 # order (Smart Falcon, Mihono Bourbon, Agnes Tachyon, Silence Suzuka, None).
 # Rarity (gold/white) if the trainee IS that character or runs one of their
 # support cards; the other tier otherwise. "None" has no character-linked
@@ -195,6 +194,7 @@ TRAINING_PARTNERS_EVENT = 202035
 # not the "white-only" skill this table originally assumed).
 CLOSER_TOGETHER_EVENT = 202075
 CLOSER_TOGETHER_SONG_GATE = 16
+CLOSER_TOGETHER_WITHOUT = (202033, 400003427, 0)
 # choice_number -> (chara_id or None, gold_skill_id or None, white_skill_id)
 CLOSER_TOGETHER_CHOICES = {
     1: (1046, 202281, 202282),   # Smart Falcon: Full Speed! / Full Tilt
@@ -241,6 +241,9 @@ def grand_live_beats(ctx: CE.Ctx) -> list:
     for event_id, story_id, n_choices, play_timing in GRAND_LIVE_BEATS.get(ctx.turn, ()):
         if play_timing == POST_LIVE_TIMING:
             continue          # live_start emits these -- see post_live_beats
+        if event_id == CLOSER_TOGETHER_EVENT and \
+                grand_live.countable_songs(ctx.full_state) < CLOSER_TOGETHER_SONG_GATE:
+            event_id, story_id, n_choices = CLOSER_TOGETHER_WITHOUT
         if not _story_playable(story_id):
             log.warning("grand live: story %s missing from master; skipping %s",
                         story_id, event_id)
@@ -262,17 +265,28 @@ def grand_live_beats(ctx: CE.Ctx) -> list:
             # start/load tutorial beats, neither of which is a turn chain.
             timing_from_endpoint=play_timing in (3, 6),
             choices=[CE.Choice(effects=[]) for _ in range(n_choices)],
-            # chara_id 0, NOT the trainee. Every 202xxx beat in the capture is
-            # chara_id 0 -- they are scenario cutscenes, not character events,
-            # and naming a character makes the client stage one in a scene that
-            # does not have her.
-            chara_id=0,
+            # chara_id 0, NOT the trainee: these are scenario cutscenes, not
+            # character events. The one exception is "The Grand Concert
+            # Begins!", which names her (12 of 12 real).
+            chara_id=(int((ctx.chara_info or {}).get("card_id") or 0) // 100
+                      if event_id == GRAND_CONCERT_BEGINS_EVENT else 0),
             once_key=f"gl:{event_id}",
             priority=CE.PRIO_SCENARIO,
             resolver="grand_live_beat",
             payload={"turn": ctx.turn},
+            hold_until="grand_live_chain_done" if event_id == 202076 else None,
         ))
     return out
+
+
+@CE.hold_gate("grand_live_chain_done")
+def _chain_done(full_state) -> bool:
+    """Turn 24's last tutorial and the random pool wait for the concert and for
+    the new turn's own events (New Year, support cards), which ride the legacy
+    queues: they are the last of their chain, 7 of 7 and 12 of 12."""
+    from ...handlers import single_mode_events as sme
+    return not (grand_live.state(full_state).get("concert_turn")
+                or full_state.get(sme.EXTRA_EVENTS_KEY) or full_state.get(sme.PENDING_EVENTS_KEY))
 
 
 # ------------------------------------------------- the RANDOM story pool --
@@ -291,24 +305,20 @@ def grand_live_beats(ctx: CE.Ctx) -> list:
 # careers) and the other four were not modelled at all -- 60 servings across 66
 # careers, i.e. ~0.9 per career, all missing.
 #
-# CHOICE COUNT: 202053, 202054 and 202055 are captured with exactly 2 choices,
-# play_timing 1, chara_id 0. 202051 and 202052 have no wire capture; they are
-# consecutive rows of the same family and are served the same way. If either
-# turns out to be choice-LESS the client will re-serve it forever (the
-# 201103 "Tutorial" failure mode -- see unity_cup.producers), so that is the
-# first thing to check if one of these ever loops.
+# CHOICE COUNT: one for 202051 and 202052, two for the others (18 of 18 real),
+# play_timing 1, chara_id 0.
 RANDOM_POOL = (
     (202051, 400003300), (202052, 400003301), (202053, 400003302),
     (202054, 400003303), (202055, 400003304),
 )
-RANDOM_POOL_CHOICES = 2
 RANDOM_POOL_TIMING = 1
 
 # WHAT THE POOL PAYS, per choice. These were served with no effects at all.
 # Sources, strongest first:
-#   * full-body captures (UmaDumpy/captures, check_event before/after):
+#   * real replies, before/after:
+#       202052          -> Vocal +20 (2 of 2)
 #       202053 choice 1 -> Passion +20, Director bond +10
-#       202054 choice 1 -> energy +15      202055 choice 1 -> energy +10
+#       202054 choice 1 -> energy +15 (4)  202055 choice 1 -> energy +10 (3)
 #   * the bot corpus digest (captures/bot_logs; stats/energy/mood only):
 #       202051 "We Are..."  -> motivation +1 (the only non-zero row; the other
 #                              nine were already at max mood, user-confirmed)
@@ -316,12 +326,11 @@ RANDOM_POOL_TIMING = 1
 #   * GameTora's scenario event table for the second options it never rolled:
 #       202053 choice 2 Mental +20 / Director bond +10, 202054 choice 2
 #       Passion +20, 202055 choice 2 Guts +10.
-# 202051's second option and all of 202052 ("A \"Good Singer\"": no stat,
-# energy or mood movement in 16 real careers, nor in GameTora's table) stay
-# unknown. "We Are..." pays its known mood on both options rather than none.
+
 _DIRECTOR_BOND_10 = {"type": "npc_bond", "target_id": 102, "chara_id": 9002, "value": "+10"}
 RANDOM_POOL_EFFECTS = {
-    202051: ([{"type": "mood", "value": "+1"}], [{"type": "mood", "value": "+1"}]),
+    202051: ([{"type": "mood", "value": "+1"}],),
+    202052: ([{"type": "performance", "perf": grand_live.VOCAL, "value": "+20"}],),
     202053: ([{"type": "performance", "perf": grand_live.PASSION, "value": "+20"}, _DIRECTOR_BOND_10],
              [{"type": "performance", "perf": grand_live.MENTAL, "value": "+20"}, _DIRECTOR_BOND_10]),
     202054: ([{"type": "energy", "value": "+15"}],
@@ -371,9 +380,9 @@ def grand_live_random_pool(ctx: CE.Ctx) -> list:
         return []
     return [CE.Event(
         event_id=event_id, story_id=story_id, play_timing=RANDOM_POOL_TIMING,
-        choices=[CE.Choice(effects=list(eff)) for eff in
-                 RANDOM_POOL_EFFECTS.get(event_id, ([],) * RANDOM_POOL_CHOICES)],
+        choices=[CE.Choice(effects=list(eff)) for eff in RANDOM_POOL_EFFECTS[event_id]],
         chara_id=0,
+        hold_until="grand_live_chain_done",
         # SAME once_key namespace as the scheduled beats: 202054 used to be one
         # of those, and a career that already played it there must not get it
         # again from here.
@@ -384,15 +393,12 @@ def grand_live_random_pool(ctx: CE.Ctx) -> list:
     )]
 
 
-# The Grand Finale's ends-beat is any of TEN ids -- master.mdb
-# single_mode_story_data 202041-202045 (short_story_id 400003417) and
-# 202046-202050 (400003418). Real careers land all over them (202041 x32,
-# 202046 x3, 202044/202045/202049 x1 each over 38 careers), and what selects
-# the variant is not known. Accept every one, so which id we happen to serve
-# can never be the thing that decides whether the payout fires.
+# The Grand Finale's ends-beat is any of TEN ids (endpoints._grand_concert_ends
+# picks one). Accept every one, so which id we happen to serve can never be the
+# thing that decides whether the payout fires.
 GRAND_CONCERT_ENDS_EVENTS = frozenset(range(202041, 202051))
 CONCERT_ENDS_EVENTS = frozenset({202006, 202012, 202020, 202027}) | GRAND_CONCERT_ENDS_EVENTS
-NEW_SUPPORTERS_EVENTS = frozenset({202037, 202038, 202039, 202040})
+
 AFTER_CONCERT_EVENTS = frozenset({202009, 202017, 202025, 202032})
 # The Grand Concert's own "Ends" beat -- unlike the first four concerts, it has
 # no After-the-Nth/New-Supporters! follow-up to release concert_turn (see
@@ -434,11 +440,12 @@ def apply_beat_rewards(full_state, chara_info, event_id) -> dict:
             grand_live.state(full_state)["concert_turn"] = 0
         return paid
     granted = []
-    for chara_id in SUPPORTER_GRANTS.get(eid, ()):
+    grand_live.state(full_state).get("supporters", []).sort()
+    for chara_id in (new_supporters(full_state, chara_info, eid) if eid in NEW_SUPPORTERS_EVENTS
+                     else SUPPORTER_GRANTS.get(eid, ())):
         if grand_live.add_supporter(full_state, chara_id):
             granted.append(chara_id)
-    if eid in AFTER_CONCERT_SP_EVENTS:
-        chara_info["skill_point"] = chara_info.get("skill_point", 0) + AFTER_CONCERT_SP
+
     bonus = link_bonus(full_state, chara_info, eid) if eid in LINK_BONUS and eid != GL_UNLOCK_EVENT else {}
     if eid in NEW_SUPPORTERS_EVENTS:
         if grand_live.settle_lives(full_state):
@@ -524,10 +531,10 @@ def _resolve_grand_live_beat(full_state, chara_info, event, choice_number, **kw)
             result["supporters"] = joined
         return result
     elif event.event_id == GL_GIRLS_LEGEND_EVENT:
-        if grand_live.grant_free_song(full_state, grand_live.GIRLS_LEGEND_U_LIVE_ID,
-                                      chara_info=chara_info):
-            log.info("grand live: Girls' Legend U granted (not counted toward 18)")
-            return {"song": grand_live.GIRLS_LEGEND_U_LIVE_ID}
+        song = grand_live.grant_girls_legend(full_state, chara_info)
+        if song:
+            log.info("grand live: Girls' Legend U granted as %s", song)
+            return {"song": song}
     elif event.event_id == TRAINING_PARTNERS_EVENT:
         return _recruit_training_partners(full_state, chara_info)
     elif event.event_id == CLOSER_TOGETHER_EVENT:

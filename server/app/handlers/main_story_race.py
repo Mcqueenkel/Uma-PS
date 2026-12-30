@@ -196,7 +196,8 @@ def handle_get_race_table(payload: dict) -> dict:
         order = sorted(range(len(horses)), key=key)
         return {idx: rank + 1 for rank, idx in enumerate(order)}
 
-    pop_by = _rank_by(lambda i: -horses[i]["speed"])
+    from ..simulation.race_exact_engine import favourite_key
+    pop_by = _rank_by(lambda i: favourite_key(horses[i]))
     sta_by = _rank_by(lambda i: -horses[i]["stamina"])
     pow_by = _rank_by(lambda i: -horses[i].get("pow", horses[i].get("power", 0)))
 
@@ -243,7 +244,8 @@ def handle_race_start(payload: dict) -> dict:
         order = sorted(range(len(horses)), key=key)
         return {idx: rank + 1 for rank, idx in enumerate(order)}
 
-    pop_by = _rank_by(lambda i: -horses[i]["speed"])
+    from ..simulation.race_exact_engine import favourite_key
+    pop_by = _rank_by(lambda i: favourite_key(horses[i]))
     sta_by = _rank_by(lambda i: -horses[i]["stamina"])
     pow_by = _rank_by(lambda i: -horses[i].get("pow", horses[i].get("power", 0)))
     # See practice_race.py's identical fix (2026-08-24): frame_order drives

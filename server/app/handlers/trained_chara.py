@@ -388,12 +388,10 @@ def _career_race_results(career_state: dict, chara_info: dict) -> list:
     It used to ship `_debut_race_result(...)` -- one fabricated 'Junior Make
     Debut, won' entry -- for every finished career, no matter what the player
     actually ran (live-reported: the races the uma ran in were not reported
-    correctly at the end of a run). race_history is the trusted log; the three
-    fields it doesn't carry are derived rather than invented at random:
-      popularity   the horse's frame order, which is what we simulated with
-      result_time  deterministic per (program, turn) so a career's record does
-                   not reshuffle every time the roster is re-read
-      prize_money  0 -- we model no prize table
+    correctly at the end of a run). race_history is the trusted log. A race
+    that was never simulated (Independent Training) has no time or popularity:
+    it gets a made-up time, the same on every read, and counts as favourite.
+    prize_money is 0 on every real entry too (2,823 of 2,823).
     """
     history = (career_state.get("data") or {}).get("race_history") or []
     out = []
@@ -408,9 +406,9 @@ def _career_race_results(career_state: dict, chara_info: dict) -> list:
             "ground_condition": h.get("ground_condition", 1),
             "running_style": (h.get("running_style")
                               or chara_info.get("race_running_style") or 2),
-            "popularity": h.get("frame_order") or 1,
+            "popularity": h.get("popularity") or 1,
             "result_rank": h.get("result_rank") or 1,
-            "result_time": 1_150_000 + seed % 50_000,
+            "result_time": h.get("result_time") or 1_150_000 + seed % 50_000,
             "prize_money": 0,
         })
     return out
@@ -891,15 +889,13 @@ def _rank_for_score(rank_score: int) -> int:
     return 1
 
 
-def _chara_grade_for(fans: int) -> int:
-    """No win/race-count tracking yet (see module docstring), so this picks
-    the best grade reachable on fan count alone, i.e. as if win_num/run_num
-    requirements are always met -- an optimistic placeholder, not a real
-    win-gated grade."""
+def _chara_grade_for(fans: int, wins: int = 1, runs: int = 1) -> int:
+    """The best grade whose fans, wins and races are all met (real: 1,325 of
+    1,325 veterans, without the starter ones that carry grade 900)."""
     row = master_data.query_one(
         "SELECT id FROM single_mode_chara_grade WHERE need_fan_count <= ? "
-        "ORDER BY need_fan_count DESC, id DESC LIMIT 1",
-        (fans,),
+        "AND win_num <= ? AND run_num <= ? ORDER BY need_fan_count DESC, id DESC LIMIT 1",
+        (fans, wins, runs),
     )
     return row["id"] if row else 1
 
@@ -915,7 +911,8 @@ def _saddle_rows() -> tuple:
     rows = master_data.query(
         "SELECT id, condition, win_saddle_type, race_instance_id_1, race_instance_id_2, "
         "race_instance_id_3, race_instance_id_4, race_instance_id_5, race_instance_id_6, "
-        "race_instance_id_7, race_instance_id_8 FROM single_mode_wins_saddle ORDER BY id")
+        "race_instance_id_7, race_instance_id_8 FROM single_mode_wins_saddle "
+        "ORDER BY priority, id")        # the wire order (6,659 of 6,659 real arrays)
     return tuple(
         (r["id"], r["condition"], r["win_saddle_type"],
          frozenset(r[f"race_instance_id_{i}"] for i in range(1, 9) if r[f"race_instance_id_{i}"]))
@@ -954,6 +951,11 @@ def _win_saddles_from_results(race_results: list) -> list[int]:
             turn = r.get("turn") or 0
             wins.setdefault(row["race_instance_id"], set()).add((turn - 1) // 24 if turn else None)
     return _saddles_for_wins(wins)
+
+
+# What a record keeps for missions, honors and epithets; no client class has them.
+PRIVATE_KEYS = frozenset({"_won_program_ids", "_scenario_facts", "_crane_session_plushies",
+                          "grand_live_songs", "grand_live_lives_done"})
 
 
 def g1_win_count(rec: dict) -> int:
@@ -999,11 +1001,34 @@ def _migrate_legacy_saddles(rec: dict) -> bool:
     return changed
 
 
-def _succession_num_for(roster: list[dict], parent_id_1, parent_id_2) -> int:
-    by_id = {c.get("trained_chara_id"): c for c in roster}
-    parents = [by_id.get(parent_id_1), by_id.get(parent_id_2)]
-    parent_nums = [p.get("succession_num", 0) for p in parents if p]
-    return (max(parent_nums) + 1) if parent_nums else 1
+RENTAL_PARENT_KEY = "rental_parent"     # per career: the borrowed second parent
+
+
+def _next_career_id(roster: list[dict]) -> int:
+    career_ids = [
+        c.get("trained_chara_id", 0) for c in roster
+        if PLAYER_CAREER_ID_BASE <= c.get("trained_chara_id", 0) < INJECT_ID_BASE
+    ]
+    return (max(career_ids) + 1) if career_ids else (PLAYER_CAREER_ID_BASE + 1)
+
+
+def rental_copy(viewer_id, rental: dict) -> dict | None:
+    """The career's own copy of a borrowed parent, or None when the lender has
+    no such horse. Real (13 of 13 rental starts): the copy takes the account's
+    next trained_chara_id and the graduate the one after it, the copy is never
+    listed in the barn, and the lineage names the lender as owner of the horse
+    and of those ancestors that were the lender's own."""
+    lender = rental.get("viewer_id")
+    pool = ((state_store.get_state(lender) or {}).get(ROSTER_KEY) or []) + _load_starter_trained_chara(lender)
+    horse = next((h for h in pool if h.get("trained_chara_id") == rental.get("trained_chara_id")), None)
+    if horse is None:
+        return None
+    copied = copy.deepcopy(horse)
+    copied.update(trained_chara_id=_next_career_id(_get_or_seed_roster(viewer_id)),
+                  owner_viewer_id=lender, owner_trained_chara_id=horse["trained_chara_id"])
+    for a in copied.get("succession_chara_array") or []:
+        a["owner_viewer_id"] = a.get("owner_viewer_id") or lender
+    return copied
 
 
 def build_trained_chara_from_career(viewer_id, career_state: dict, start_chara: dict,
@@ -1011,6 +1036,9 @@ def build_trained_chara_from_career(viewer_id, career_state: dict, start_chara: 
                                     full_state: dict | None = None) -> dict:
     chara_info = career_state["data"]["chara_info"]
     start_chara = start_chara or {}
+    rental = (full_state or {}).get(RENTAL_PARENT_KEY)
+    if rental:
+        roster = [*roster, rental]
 
     # THE SCENARIO SNAPSHOT -- whatever this run's scenario wants frozen into
     # the finished veteran record, taken HERE (finish time, before the NEXT
@@ -1084,11 +1112,7 @@ def build_trained_chara_from_career(viewer_id, career_state: dict, start_chara: 
     # INJECT_ID_BASE) -- inside the preserve band (kept across re-seeds) but
     # disjoint from the inject sub-band so max+1 can never hit an inject or
     # spill into the generated band.
-    career_ids = [
-        c.get("trained_chara_id", 0) for c in roster
-        if PLAYER_CAREER_ID_BASE <= c.get("trained_chara_id", 0) < INJECT_ID_BASE
-    ]
-    new_id = (max(career_ids) + 1) if career_ids else (PLAYER_CAREER_ID_BASE + 1)
+    new_id = _next_career_id(roster)
 
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     ancestry, own_factors = _generate_ancestry(chara_info.get("card_id"), chara_info.get("rarity", 3))
@@ -1139,7 +1163,7 @@ def build_trained_chara_from_career(viewer_id, career_state: dict, start_chara: 
         "proper_distance_mile": chara_info.get("proper_distance_mile"),
         "proper_distance_middle": chara_info.get("proper_distance_middle"),
         "proper_distance_long": chara_info.get("proper_distance_long"),
-        "succession_num": _succession_num_for(roster, parent_1, parent_2),
+        "succession_num": 0,
         "rarity": chara_info.get("rarity"),
         "is_saved": 1,
         "is_locked": 0,
@@ -1148,7 +1172,7 @@ def build_trained_chara_from_career(viewer_id, career_state: dict, start_chara: 
         # outfit's card (e.g. JP summer Vivlos 109102 -> dress 109130) is not,
         # and an invalid dress soft-locks the Veteran/legacy screens.
         "race_cloth_id": dress_for_card(chara_info.get("card_id"), chara_info.get("chara_id", 0)),
-        "chara_grade": _chara_grade_for(fans),
+        "chara_grade": _chara_grade_for(fans, win_count, len(race_results)),
         "running_style": chara_info.get("race_running_style"),
         "nickname_id": 0,
         "wins": win_count,

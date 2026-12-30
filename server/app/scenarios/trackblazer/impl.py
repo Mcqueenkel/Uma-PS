@@ -63,8 +63,12 @@ Numbers tagged KNOB are reasoned defaults, not capture-derived ground truth.
 
 from __future__ import annotations
 
+import functools
+import json
 import logging
+import math
 import random
+from pathlib import Path
 
 from ... import epithets
 from ... import master_data
@@ -95,21 +99,37 @@ STATS = ("speed", "stamina", "power", "guts", "wiz")
 # Live's and Unity Cup's TRAINING_COMMAND_IDS.
 TRAINING_COMMAND_IDS = (101, 105, 102, 103, 106)
 
-# The per-response scratch full_state stashes an active item's bonus-only
-# share of each facility's number into, between scale_training_preview
-# (which computes it alongside the scaled total home_info actually shows) and
-# command_info (which reads it back into the overlay). Never persisted: taken
-# (popped) the same response it is written in, so it cannot go stale if a
-# scenario method is ever skipped for one facility on some path.
-BONUS_PREVIEW_KEY = "trackblazer_bonus_preview"
+# Summer camp serves the same five facilities as 601-605.
+_CAMP_BASE = {601: 101, 602: 105, 603: 102, 604: 103, 605: 106}
 
 
-def stash_bonus_preview(full_state: dict, command_id, bonus: list) -> None:
-    full_state.setdefault(BONUS_PREVIEW_KEY, {})[int(command_id)] = bonus
+def item_share(full_state: dict, chara_info: dict, command: dict) -> list:
+    """What the active megaphone / ankle weight adds to one facility of the
+    training screen: the overlay's params_inc_dec_info_array.
 
-
-def take_bonus_preview(full_state: dict, command_id) -> list:
-    return list((full_state.get(BONUS_PREVIEW_KEY) or {}).get(int(command_id)) or [])
+    home_info keeps the plain number (a real 23 with +40% is 23 there and 9
+    here) and the client adds the two up. The share is the plain number x pct,
+    rounded down, on stats, skill points and an ankle weight's energy cost; it
+    never passes the stat's cap or the energy left. 9,870 of 9,870 real ones."""
+    from . import shop
+    st, turn = state(full_state), int(chara_info.get("turn") or 1)
+    cmd = int(command.get("command_id") or 0)
+    base = _CAMP_BASE.get(cmd, cmd)
+    gain, cost = shop.training_bonus_pct(st, turn, base), shop.energy_cost_pct(st, turn, base)
+    out = []
+    for p in command.get("params_inc_dec_info_array") or ():
+        target, value = int(p.get("target_type") or 0), int(p.get("value") or 0)
+        if target == 10:       # a training's cost is negative; the Wit rest is not scaled
+            share = min(0, max(-(-value * cost // 100), -int(chara_info.get("vital") or 0) - value)) if value < 0 else 0
+        else:
+            share = value * gain // 100
+            if 1 <= target <= 5:
+                stat = STATS[target - 1]
+                share = max(0, min(share, int(chara_info.get(f"max_{stat}") or 9999)
+                                   - int(chara_info.get(stat) or 0) - value))
+        if share:
+            out.append({"target_type": target, "value": share})
+    return out
 
 
 def is_active(chara_info) -> bool:
@@ -318,8 +338,8 @@ def spend_coins(st: dict, amount: int) -> bool:
 
 def add_win_points(st: dict, amount: int) -> None:
     amount = int(amount or 0)
-    st["prev_win_points"] = int(st.get("win_points") or 0)
-    st["win_points"] = st["prev_win_points"] + amount
+    # prev_win_points holds LAST YEAR's total: only consume_win_points sets it.
+    st["win_points"] = int(st.get("win_points") or 0) + amount
     # LIFETIME EARNED. The visible counter is CONSUMED -- each year-end
     # objective resets it to zero (see consume_win_points) -- so at graduation
     # it holds only what was banked since the turn-72 objective, and epithet
@@ -360,15 +380,19 @@ def objective_met(full_state: dict, chara_info: dict, turn: int) -> bool:
 
 
 # ====================================================== the Climax field ====
-# KNOB. The capture's field carries stats ~1.83x their single_mode_npc row
-# (1001900: master 260/274/253/218/235, served 476/499/467/400/425 -- the ratio
-# is 1.81-1.85 across all five). One capture, one talent_level, so the factor is
-# fitted rather than derived. It is cosmetic plus an input to our own placement
-# roll below; it never reaches the race simulator.
-_NPC_STAT_SCALE = 1.83
+# 15 NPCs, served from turn 73, who run all three legs. Their stats are their
+# single_mode_npc row x (base + U[0, 0.05)), rounded up, drawn again for each leg:
+# 1.8 up to leg 1, 2.05 up to leg 2, then 2.2 (28,350 of 28,350 real numbers).
+_CLIMAX_FACTORS = (1.8, 2.05, 2.2)
 
 _FIXED_CLIMAX_NPCS = (2001901, 2002901, 2003901)
 _CLIMAX_FIELD_SIZE = 15
+# Who is drawn (219 real fields, all different): the `<chara>900` rows at B or
+# better on the finals' surface and distance, except these and everyone after 1077,
+# who fit and never came in 215 middle-distance fields (1053 did in a mile one)...
+_CLIMAX_NEVER = frozenset({1029, 1063, 1064, 1066, 1067, 1068, 1073})
+# ...and these come half as often as the rest there (16-29 fields against 35-65).
+_CLIMAX_RARE = frozenset({1004, 1005, 1010, 1019, 1025, 1040, 1041, 1061, 1074, 1077})
 
 
 def _skill_set(skill_set_id) -> list:
@@ -386,18 +410,13 @@ def _skill_set(skill_set_id) -> list:
 
 
 def _npc_wire(row) -> dict:
-    scale = _NPC_STAT_SCALE
     return {
         "npc_id": int(row["id"]),
         "chara_id": int(row["chara_id"]),
         "dress_id": int(row["race_dress_id"] or 0),
         "talent_level": 1,
         "win_points": 0,
-        "speed": int(row["speed"] * scale),
-        "stamina": int(row["stamina"] * scale),
-        "power": int(row["pow"] * scale),
-        "guts": int(row["guts"] * scale),
-        "wiz": int(row["wiz"] * scale),
+        "speed": 0, "stamina": 0, "power": 0, "guts": 0, "wiz": 0,    # set per leg
         "proper_distance_short": row["proper_distance_short"],
         "proper_distance_mile": row["proper_distance_mile"],
         "proper_distance_middle": row["proper_distance_middle"],
@@ -413,59 +432,75 @@ def _npc_wire(row) -> dict:
 
 
 def ensure_climax_field(full_state: dict, chara_info: dict) -> list:
-    """Seed the 16-runner Climax field once, and hand back the NPC half.
+    """Draw the Climax field once per career, grow it for the coming leg, and hand
+    back its 15 NPCs.
 
     ONE UMA, ONE BODY: the trainee's own character is excluded from the draw --
-    she is already in the race as herself. Undrawable characters are excluded
-    too, because a chara with no card_data row renders as a blank white plane on
-    the standings screen with no error anywhere (master_data.has_portrait_art).
-    The three 901 girls are exempt from that test for the same reason Unity
-    Cup's finals rivals are: they have no card at all and the client draws them
-    from their own race_dress_id."""
+    she is already in the race as herself. Characters without a card in this build
+    are not: the real server fields them (1055 in 43 of 219 fields, 1070 in 40)
+    and the client draws every NPC from her own dress_id."""
     st = state(full_state)
     climax = st.get("climax") or {}
-    if climax.get("npcs"):
+    leg = min(2, max(0, (int(held_turn(full_state) or chara_info.get("turn") or 0) - 73) // 2))
+    if climax.get("npcs") and climax.get("leg") == leg:
         return climax["npcs"]
-    player = int(chara_info.get("card_id") or 0) // 100
-    pool = [int(r["id"]) for r in master_data.query(
-        "SELECT id, chara_id FROM single_mode_npc WHERE id % 1000 = 900 ORDER BY id")
-        if int(r["chara_id"]) != player and master_data.has_portrait_art(r["chara_id"])]
-    rng = random.Random((player << 8) ^ 0x7B7B)
-    want = _CLIMAX_FIELD_SIZE - len(_FIXED_CLIMAX_NPCS)
-    draw = rng.sample(pool, min(want, len(pool)))
-    npcs = []
-    for npc_id in list(draw) + list(_FIXED_CLIMAX_NPCS):
-        row = master_data.query_one(
-            "SELECT * FROM single_mode_npc WHERE id=?", (npc_id,))
-        if row is not None:
-            npcs.append(_npc_wire(row))
-    climax["npcs"] = npcs
+    from ... import career_events as _ce
+    salt = _ce.career_salt(full_state)
+    if not climax.get("npcs"):
+        from ...handlers import single_mode_team as smt
+        history = ((full_state.get(smt.STATE_KEY) or {}).get("data") or {}).get("race_history") or ()
+        ground, category = smt._best_ground_category(chara_info, history)
+        surface = "proper_ground_turf" if ground == 1 else "proper_ground_dirt"
+        # a mile Climax has no Bitter Glasse: 4 of 4 fields
+        fixed = [n for n in _FIXED_CLIMAX_NPCS if n != 2002901 or category != "mile"]
+        never = _CLIMAX_NEVER | {int(chara_info.get("card_id") or 0) // 100, 1053 if category == "middle" else 0}
+        rng = random.Random(f"tbclimax:{salt}")
+        # weighted draw without repeats: the largest U^(1/weight) win
+        draw = {int(r["id"]): rng.random() ** (2 if category == "middle" and r["chara_id"] in _CLIMAX_RARE else 1)
+                for r in master_data.query("SELECT * FROM single_mode_npc WHERE id % 1000 = 900 ORDER BY id")
+                if r["chara_id"] not in never and r["chara_id"] <= 1077 and min(r[surface], r[f"proper_distance_{category}"]) >= APT_B}
+        drawn = sorted(draw, key=draw.get, reverse=True)[:_CLIMAX_FIELD_SIZE - len(fixed)]
+        climax["npcs"] = [_npc_wire(master_data.query_one("SELECT * FROM single_mode_npc WHERE id=?", (n,)))
+                          for n in sorted(drawn + fixed)]
+    rng = random.Random(f"tbclimax:{salt}:{leg}")
+    for npc in climax["npcs"]:
+        row = master_data.query_one("SELECT * FROM single_mode_npc WHERE id=?", (npc["npc_id"],))
+        for key in STATS:
+            npc[key] = math.ceil(row["pow" if key == "power" else key] * (_CLIMAX_FACTORS[leg] + rng.uniform(0, 0.05)))
+    climax["leg"] = leg
     climax.setdefault("results", [])
     climax.setdefault("ranking", 0)
     st["climax"] = climax
-    return npcs
+    return climax["npcs"]
 
 
-def _npc_strength(npc: dict) -> float:
-    return sum(int(npc.get(s) or 0) for s in STATS)
+def climax_runners(full_state: dict, chara_info: dict) -> list:
+    """The 15 NPCs of the standings as the leg's opponents: 327 of 327 real legs,
+    with the stats, skills and dress the standings show."""
+    from ...handlers import single_mode_team as smt
+    out = []
+    for i, npc in enumerate(ensure_climax_field(full_state, chara_info)):
+        row = dict(master_data.query_one("SELECT * FROM single_mode_npc WHERE id=?", (npc["npc_id"],)))
+        opp = smt._mob_opponent_from_npc(row, {"cardId": None, "charaId": npc["chara_id"]}, i)
+        opp.update({k: npc[k] for k in STATS}, chara_id=npc["chara_id"], rarity=3)
+        out.append(opp)
+    return out
 
 
 def record_climax_leg(full_state: dict, chara_info: dict, turn: int,
-                      program_id, player_rank: int) -> None:
+                      program_id, player_rank: int, places: dict | None = None) -> None:
     """Run the NPC half of one Climax leg, pay everyone their Victory Points and
     re-rank the standings.
 
-    The trainee's own finish comes from the real simulated race; the NPCs are
-    slotted around it by a strength-weighted roll, which is what makes their
-    result ranks a permutation of the REMAINING places rather than a second,
-    contradictory running of a race the client has already shown."""
+    `places` is {chara: finish} of the race just run: result_rank is her place in
+    it (765 of 765 real ones against the decoded race). Without a simulation (the
+    static fallback replay) the NPCs fill the other places by strength."""
     st = state(full_state)
     npcs = ensure_climax_field(full_state, chara_info)
     climax = st["climax"]
     if any(int(r.get("turn") or 0) == int(turn) for r in climax.get("results") or []):
         return                                    # this leg is already banked
-    rng = random.Random((int(turn) << 12) ^ int(chara_info.get("card_id") or 0))
-    ordered = sorted(npcs, key=lambda n: -(_npc_strength(n) + rng.uniform(-400, 400)))
+    ordered = sorted(npcs, key=lambda n: ((places or {}).get(n["chara_id"], 99), -sum(n[k] for k in STATS)))
     places = [p for p in range(1, len(npcs) + 2) if p != int(player_rank)]
     group = CLIMAX_RACE_GROUPS.get(int(turn), 0)
     result_array = []
@@ -572,26 +607,23 @@ def climax_ranking(full_state: dict) -> int:
 
 
 # ========================================================== Rival Races =====
-# MANT: from Early August of the Junior year (turn 15) onward, a G1-G3 race can
-# be flagged as a Rival Race when the trainee has BOTH the distance and the
-# surface aptitude at C or better. Winning gives a skill hint chosen from the
-# race's distance and the running style used -- explicitly NOT aptitude-based,
-# which is how Unity Cup's Spirit Bursts work -- plus +5 to two random stats,
-# and raises the odds of new shop items appearing (see shop.offer_chance).
-RIVAL_FIRST_TURN = 15
-# MEASURED, no longer a knob. Over every real capture that carries a
-# free_data_set alongside a chara_info, 58 of the 72 distinct turns at or past
-# turn 16 advertise a Rival Race -- 0.806 -- and the flagged program is one of
-# THAT TURN'S OWN entries in race_condition_array in 58 of 58. Rival turns run
-# consecutively (16, 17, 19, 20, 21, 22, ...), so this is a near-every-turn
-# flag, not the occasional event the old 0.35 modelled.
-#
-# The old value was also applied to a single deterministic pick
-# (_voluntary_race_for_turn) rather than to the turn's whole race list, so the
-# effective rate was 0.35 x P(that one pick happens to be a graded race the
-# trainee fits) -- far below 0.8. The corroboration is 203025 "Rival Bested!":
-# real careers ack it ~19.6 times each, which needs a rival on most turns.
-RIVAL_CHANCE = 0.80
+# Each G1-G3 race of the turn that the trainee fits (surface AND distance at C or
+# better) can be flagged as a Rival Race, several on one turn. Real, turns 14-72
+# (one sample per career turn): G1 1,661 of 1,666, G2 1,279 of 1,983, G3 2,025 of
+# 3,321, never two races with the same rival, never the trainee herself, none in
+# the Climax. Which rival a race draws, and how often a G2/G3 is flagged, is each
+# race's own (94 on turn 59: 1018 in 26 of 29; 1122: 1012 or nobody) and is in no
+# master table, so data/trackblazer_rivals.json holds the measured pools
+# (`python tools/fidelity/trackblazer.py --write-rivals`).
+# Winning pays a skill hint or +5 to two stats (rival_win_reward); the shop does
+# not care (shop._OFFERS).
+RIVAL_TURNS = range(14, 73)
+RIVAL_CHANCE = {100: 1.0, 200: 0.645, 300: 0.610}     # a race the recordings lack
+_RIVALS_PATH = Path(__file__).resolve().parents[3] / "data" / "trackblazer_rivals.json"
+# The rival runs at her base row (chara_id * 10) x the race's own factor x the
+# year's: 500 of 500 real fields.
+RIVAL_FACTOR = (1.1, 1.25, 1.5)
+RIVAL_WIN_HINT_CHANCE = 2 / 3        # 123 of 186
 RIVAL_WIN_STAT_BONUS = 5
 RIVAL_WIN_STAT_COUNT = 2
 
@@ -606,6 +638,10 @@ def _program_course(program_id):
         "JOIN race_course_set cs ON cs.id = r.course_set WHERE p.id=?", (program_id,))
 
 
+_DISTANCES = ("proper_distance_short", "proper_distance_mile",
+              "proper_distance_middle", "proper_distance_long")
+
+
 def distance_field(metres) -> str:
     metres = int(metres or 0)
     if metres <= 1400:
@@ -617,11 +653,29 @@ def distance_field(metres) -> str:
     return "proper_distance_long"
 
 
-def _drawable_chara_pool(player: int) -> list:
-    return [int(r["chara_id"]) for r in master_data.query(
-        "SELECT DISTINCT chara_id FROM single_mode_npc WHERE id % 1000 = 900 "
-        "ORDER BY chara_id")
-        if int(r["chara_id"]) != player and master_data.has_portrait_art(r["chara_id"])]
+@functools.lru_cache(maxsize=1)
+def _rival_races() -> tuple[dict, dict]:
+    """{(program, turn): (P(flagged), {chara: times seen})} as recorded, and the
+    same charas per (surface, distance) for a race the recordings lack."""
+    try:
+        raw = json.loads(_RIVALS_PATH.read_text(encoding="utf-8"))["races"]
+    except (OSError, ValueError, KeyError):
+        log.exception("trackblazer: %s unreadable; no Rival Races", _RIVALS_PATH)
+        raw = {}
+    races, like = {}, {}
+    for key, r in raw.items():
+        pid, turn = (int(x) for x in key.split(","))
+        charas = {int(c): n for c, n in r["charas"].items()}
+        races[pid, turn] = (sum(charas.values()) / r["n"] if r["n"] >= 14
+                            else RIVAL_CHANCE[grade_of(pid)], charas)
+        for chara, n in charas.items():
+            pool = like.setdefault(_course_key(_program_course(pid)), {})
+            pool[chara] = pool.get(chara, 0) + n
+    return races, like
+
+
+def _course_key(course) -> tuple:
+    return int(course["ground"]), distance_field(course["distance"])
 
 
 def tick(full_state: dict, chara_info: dict) -> bool:
@@ -641,9 +695,12 @@ def tick(full_state: dict, chara_info: dict) -> bool:
     changed = shop.refresh(full_state, turn)
     rival = st.get("rival") or {}
     if int(rival.get("turn") or 0) != turn:
-        rival_for_turn(full_state, chara_info, turn,
-                       _turn_race_program(chara_info, turn))
+        rival_for_turn(full_state, chara_info, turn)
         changed = True
+    if turn >= CLIMAX_TURNS[0] - 1:         # served from turn 73 (96 of 96 careers)
+        leg = (st.get("climax") or {}).get("leg")
+        ensure_climax_field(full_state, chara_info)
+        changed = changed or st["climax"]["leg"] != leg
     # gained_coin_num is a DELTA that belongs to ONE response; build_free_data_set
     # zeroes it, and that zero has to survive or the "+N coins" reads twice.
     if int(st.get("gained_coin_num") or 0):
@@ -651,60 +708,79 @@ def tick(full_state: dict, chara_info: dict) -> bool:
     return changed
 
 
-def _turn_race_programs(chara_info: dict, turn) -> list:
+def _turn_race_programs(full_state: dict, chara_info: dict, turn) -> list:
     """Every program the trainee can enter this turn -- the same list the client
-    renders on the race screen. Deferred import for the same cycle reason as
-    _turn_race_program."""
+    renders on the race screen. Deferred import: handlers.single_mode_team imports
+    the scenario registry, so a top-level import here would close the cycle."""
     try:
         from ...handlers import single_mode_team as smt
-        rows = smt._build_race_condition_array(chara_info, turn) or []
+        career = (full_state.get(smt.STATE_KEY) or {}).get("data") or {}
+        # without the history her debut counts as never won, and the list holds maiden races only
+        rows = smt._build_race_condition_array(chara_info, turn, career.get("race_history") or []) or []
     except Exception:                                      # noqa: BLE001
         return []
     return [r.get("program_id") for r in rows if isinstance(r, dict) and r.get("program_id")]
 
 
-def rival_for_turn(full_state: dict, chara_info: dict, turn, program_id=None) -> list:
-    """[{program_id, chara_id}] for this turn's race, or [] -- decided ONCE per
-    turn and remembered, so re-entering the turn cannot re-roll it.
-
-    THE CANDIDATE IS ANY OF THIS TURN'S RACES, not one deterministic pick. Real
-    flags one of the turn's own race_condition_array entries (58 of 58 captured
-    rivals), so the roll is made over that whole list; `program_id` survives
-    only as a fallback for a caller that has a race in hand and no schedule."""
+def rival_for_turn(full_state: dict, chara_info: dict, turn) -> list:
+    """[{program_id, chara_id}] for this turn's races -- decided ONCE per turn and
+    remembered, so re-entering the turn cannot re-roll it. See RIVAL_CHANCE."""
     st = state(full_state)
     turn = int(turn or 0)
-    if turn < RIVAL_FIRST_TURN:
+    if turn not in RIVAL_TURNS:
         return []
     rival = st.get("rival") or {}
     if int(rival.get("turn") or 0) == turn:
         return list(rival.get("array") or [])
-    programs = _turn_race_programs(chara_info, turn)
-    if not programs and program_id:
-        programs = [program_id]
-    candidates = []
-    for pid in programs:
+    from ... import career_events as _ce
+    rng = random.Random("tbrival:%d:%d" % (_ce.career_salt(full_state), turn))
+    races, like = _rival_races()
+    used = {int(chara_info.get("card_id") or 0) // 100}
+    array = []
+    for pid in sorted(map(int, _turn_race_programs(full_state, chara_info, turn)), key=grade_of):
         course = _program_course(pid)
         if grade_of(pid) not in _GRADED or course is None:
             continue
         ground_field = ("proper_ground_turf" if int(course["ground"]) == 1
                         else "proper_ground_dirt")
-        if (int(chara_info.get(ground_field) or 0) >= APT_C
-                and int(chara_info.get(distance_field(course["distance"])) or 0) >= APT_C):
-            candidates.append(int(pid))
-    array = []
-    if candidates:
-        # Seeded on the CAREER and the turn: stable across every response of
-        # this turn (the flag is re-derived on each one), different between
-        # careers -- see career_events.career_salt.
-        from ... import career_events as _ce
-        rng = random.Random("tbrival:%d:%d" % (_ce.career_salt(full_state), turn))
-        if rng.random() < RIVAL_CHANCE:
-            pool = _drawable_chara_pool(int(chara_info.get("card_id") or 0) // 100)
-            if pool:
-                array = [{"program_id": rng.choice(candidates),
-                          "chara_id": rng.choice(pool)}]
+        if min(int(chara_info.get(ground_field) or 0),
+               int(chara_info.get(distance_field(course["distance"])) or 0)) < APT_C:
+            continue
+        chance, pool = races.get((pid, turn)) or (
+            RIVAL_CHANCE[grade_of(pid)], like.get(_course_key(course)) or {})
+        if grade_of(pid) == 100:
+            chance = 1.0            # the 5 real misses are a pool used up that turn
+        pool = {c: n for c, n in pool.items() if c not in used}
+        if rng.random() < chance and pool:
+            chara = rng.choices(list(pool), weights=pool.values())[0]
+            used.add(chara)
+            array.append({"program_id": pid, "chara_id": chara})
     st["rival"] = {"turn": turn, "array": array}
     return list(array)
+
+
+def race_field(full_state: dict, chara_info: dict, program_id, count: int) -> list | None:
+    """The Climax legs' own field; else the turn's Rival, in one of the race's named seats (846 of 846 real Rival
+    Races; the number of named runners stays the grade's), then the shared field.
+    None for a race without one."""
+    from ...handlers import single_mode_team as smt
+    turn = int(chara_info.get("turn") or 0)
+    if turn in CLIMAX_TURNS:
+        return climax_runners(full_state, chara_info)
+    chara = next((e["chara_id"] for e in rival_for_turn(full_state, chara_info, turn)
+                  if e["program_id"] == int(program_id or 0)), None)
+    row = chara and master_data.query_one("SELECT * FROM single_mode_npc WHERE id=?", (chara * 10,))
+    if not row:
+        return None
+    row = dict(row)
+    rules = smt._field_rules(program_id, turn)
+    opp = smt._mob_opponent_from_npc(row, {"cardId": None, "charaId": chara}, 0)
+    opp.update(chara_id=chara, rarity=3)          # card_id null, rarity 3: 500 of 500
+    year = RIVAL_FACTOR[min(2, (turn - 1) // 24)]
+    smt._apply_field_rules(opp, {**row, **{k: row[k] * year for k in ("speed", "stamina", "pow", "guts", "wiz")}},
+                           rules, smt._field_rng(chara_info, program_id, "rival"), trim_skills=True)
+    return [opp] + smt._mob_opponents(chara_info, count - 1, exclude_charas=(chara,),
+                                      program_id=program_id, named_taken=1)
 
 
 def is_rival_race(full_state: dict, program_id, turn) -> bool:
@@ -715,42 +791,35 @@ def is_rival_race(full_state: dict, program_id, turn) -> bool:
                for e in rival.get("array") or [])
 
 
-def rival_win_reward(full_state: dict, chara_info: dict, program_id) -> dict:
-    """+5 to two random stats and a skill hint drawn from the race's DISTANCE
-    and the running style used. Returns {'stats': [...], 'skill_id': int|None}
-    so the caller can apply it wherever it applies its other race rewards."""
-    rng = random.Random((int(program_id or 0) << 4) ^ 0x5A5A)
-    stats = rng.sample(list(STATS), RIVAL_WIN_STAT_COUNT)
+def rival_hints(chara_info: dict, program_id, running_style) -> list:
+    """The white skills a Rival win can hint: those of the race's distance or of
+    the style she ran (skill tag 201-204 / 101-104: 71 and 52 of 123 real hints)."""
+    from ... import event_engine
     course = _program_course(program_id)
-    skill_id = None
+    wanted = {100 + int(running_style or 0)}
     if course is not None:
-        # skill_data.tag_id 402 is the course+distance bucket; the running-style
-        # half sits in 401. Both are "which condition does this skill trigger
-        # on", which is what MANT describes the hint as being picked from.
-        rows = master_data.query(
-            "SELECT id FROM skill_data WHERE tag_id IN (401, 402) AND rarity=1 "
-            "AND grade_value > 0 AND disable_singlemode=0 ORDER BY id")
-        if rows:
-            skill_id = int(rng.choice(rows)["id"])
-    return {"stats": stats, "skill_id": skill_id}
+        wanted.add(201 + _DISTANCES.index(distance_field(course["distance"])))
+    learned = {int(x.get("skill_id") or 0) for x in chara_info.get("skill_array") or ()}
+    return [r["id"] for r in master_data.query(
+        "SELECT id, tag_id FROM skill_data WHERE rarity=1 AND grade_value > 0 "
+        "AND disable_singlemode=0 ORDER BY id")
+        if wanted & {int(x) for x in str(r["tag_id"]).split("/") if x}
+        and event_engine.card_hint_open(chara_info, r["id"], learned)]
+
+
+def rival_win_reward(full_state: dict, chara_info: dict, turn, program_id, running_style) -> list:
+    """What the "Rival Bested!" event pays: EITHER one level of one hint (123 of
+    186 real wins) OR +5 to two different stats (63), never both."""
+    from ... import career_events as _ce
+    rng = random.Random("tbrivalwin:%d:%d" % (_ce.career_salt(full_state), int(turn or 0)))
+    hints = rival_hints(chara_info, program_id, running_style)
+    if hints and rng.random() < RIVAL_WIN_HINT_CHANCE:
+        return [{"type": "skill_hint", "skill_id": rng.choice(hints), "value": "+1"}]
+    return [{"type": stat, "value": f"+{RIVAL_WIN_STAT_BONUS}"}
+            for stat in rng.sample(list(STATS), RIVAL_WIN_STAT_COUNT)]
 
 
 # ============================================================== the wire ====
-
-def _turn_race_program(chara_info: dict, turn):
-    """The program the trainee can enter on this turn, for the Rival Race flag.
-
-    Deferred import: handlers.single_mode_team imports the scenario registry, so
-    a top-level import here would close the cycle. The pick is deterministic
-    (seeded by turn + chara), which is what lets the flag be decided against it
-    without pinning a second, disagreeing choice of race."""
-    try:
-        from ...handlers import single_mode_team as smt
-        info = smt._voluntary_race_for_turn(chara_info, turn)
-    except Exception:                                      # noqa: BLE001
-        return None
-    return (info or {}).get("program_id")
-
 
 def build_free_data_set(full_state: dict, chara_info: dict,
                         command_info_array=None, endpoint: str = "") -> dict:
@@ -758,7 +827,7 @@ def build_free_data_set(full_state: dict, chara_info: dict,
     st = state(full_state)
     turn = int(chara_info.get("turn") or 1)
     shop.refresh(full_state, turn)
-    rival_for_turn(full_state, chara_info, turn, _turn_race_program(chara_info, turn))
+    rival_for_turn(full_state, chara_info, turn)
     gained = int(st.get("gained_coin_num") or 0)
     st["gained_coin_num"] = 0            # a DELTA: it belongs to one response
     climax = st.get("climax") or {}
@@ -767,7 +836,7 @@ def build_free_data_set(full_state: dict, chara_info: dict,
                                 key=lambda kv: int(kv[0])) if int(v) > 0]
     return {
         "shop_id": int(st.get("shop_id") or 0),
-        "sale_value": 0,
+        "sale_value": int(st.get("sale") or 0),
         "win_points": int(st.get("win_points") or 0),
         "prev_win_points": int(st.get("prev_win_points") or 0),
         "gained_coin_num": gained,
@@ -777,7 +846,9 @@ def build_free_data_set(full_state: dict, chara_info: dict,
         "pick_up_item_info_array": list(st.get("offers") or []) or None,
         "twinkle_race_npc_info_array": list(climax.get("npcs") or []),
         "item_effect_array": shop.active_effects(st, turn) or None,
-        "twinkle_race_npc_result_array": list(climax.get("results") or []),
+        # player_rank is ours (0 of 259 real rows name it)
+        "twinkle_race_npc_result_array": [{k: v for k, v in r.items() if k != "player_rank"}
+                                          for r in climax.get("results") or []],
         "command_info_array": _command_info(command_info_array),
         "rival_race_info_array": list((st.get("rival") or {}).get("array") or []),
         "unchecked_event_achievement_id": None,   # set by attach()
@@ -811,7 +882,7 @@ def _stamp_achievement_id(data: dict) -> None:
 
 def _command_info(command_info_array) -> list:
     """The per-facility overlay -- Trackblazer.command_info's own bonus-only
-    breakdown (see impl.take_bonus_preview), passed through as built. Every
+    breakdown (see item_share), passed through as built. Every
     capture with no item active shows five entries with an EMPTY params array,
     which is what an idle facility still gets there; but the array itself is
     not optional even then: the client reads it to lay the training screen
@@ -840,6 +911,9 @@ def attach(response: dict, full_state: dict, chara_info: dict,
     data.pop("live_data_set", None)
     data["free_data_set"] = build_free_data_set(full_state, chara_info,
                                                 command_info_array, endpoint)
+    if isinstance(data.get("race_reward_info"), dict) and not data["free_data_set"]["gained_coin_num"]:
+        # Said only when the race paid no coins (real: 167 of 167, absent on the 1,285 that did).
+        data["race_reward_info"]["gained_coin_num"] = 0
     _stamp_achievement_id(data)
     # held_turn freezes the SERVED turn number for this same response; the
     # served playing_state has to hold too, or the client is told "back to

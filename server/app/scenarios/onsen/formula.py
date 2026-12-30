@@ -76,20 +76,13 @@ def displayed(chara_info: dict, target_type: int, gain: int) -> int:
 
 
 def energy_down_factors(chara_info: dict, partners, card_levels=None,
-                        extra_pct: int = 0) -> list:
+                        extra_pct: int = 0, rainbow: bool = False) -> list:
     """Every energy-cost-down source in this facility as its own multiplier:
-    a card's type-28 effect, its bond-gated type-28 add-on (Kiyoko 30276:
-    25%, then 5% more at bond >= 60), and the spring-7 buff. They multiply
+    the cards' (RF.energy_down_factors: type 28 with its unique half, the
+    bond-gated type-28 add-on -- Kiyoko 30276: 25%, then 5% more at bond >= 60
+    -- and Light Hello's 113 on a rainbow), and the spring-7 buff. They multiply
     separately -- one summed percentage cannot produce the captured costs."""
-    out = []
-    for sid, bond in RF.facility_cards(chara_info, partners):
-        lv = int((card_levels or {}).get(sid) or RF.max_level(sid))
-        base = RF.card_effect(sid, tf.EFFECT_ENERGY_COST_DOWN, lv)
-        if base > 0:
-            out.append(1 - base / 100)
-        gated = tf.bond_gated_effect(sid, tf.EFFECT_ENERGY_COST_DOWN, bond, lv)
-        if gated > 0:
-            out.append(1 - gated / 100)
+    out = RF.energy_down_factors(chara_info, partners, card_levels, rainbow)
     if extra_pct:
         out.append(1 - extra_pct / 100)
     return out
@@ -102,7 +95,8 @@ def energy(chara_info: dict, command_id: int, level: int, partners, card_levels=
     base = ENERGY.get(base_cmd, {}).get(level_of(command_id, level), -20)
     if base < 0:
         mult = 1.0
-        for f in energy_down_factors(chara_info, partners, card_levels, extra_down_pct):
+        for f in energy_down_factors(chara_info, partners, card_levels, extra_down_pct,
+                                     RF.is_friendship_training(chara_info, command_id, partners)):
             mult *= f
         return -int(math.floor(-base * mult + 1e-9)) + int(dig_energy)
     cards = [(sid, bond, None) for sid, bond in RF.facility_cards(chara_info, partners)]

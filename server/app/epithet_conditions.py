@@ -88,12 +88,59 @@ class ScopedRaces:
     constraints: tuple = field(default_factory=tuple)
 
     def evaluate(self, facts: dict) -> bool:
-        builder = facts.get("_race_view")
         for name in self.races:
-            views = builder(name) if builder else []
-            if not any(all(c.evaluate(v) for c in self.constraints) for v in views):
+            if not any(_ran(v, name) and all(c.evaluate(v) for c in self.constraints)
+                       for v in _win_views(facts)):
                 return False
         return True
+
+
+@dataclass(frozen=True)
+class CountedWins:
+    """"Win 4 G1 races over 2,400 meters or more": N wins that EACH meet every
+    modifier. "While maintaining a winning streak" and "in a row" ask for the N
+    inside one unbroken streak (real: 150 of 150 careers for epithets 34, 51,
+    55, 57 and 59). An empty `grades` means any race."""
+    n: int
+    grades: tuple
+    constraints: tuple
+
+    def evaluate(self, facts: dict) -> bool:
+        streaks: dict = {}
+        for v in _win_views(facts):
+            if ((not self.grades or v["race_grade"] in self.grades)
+                    and all(c.evaluate(v) for c in self.constraints)):
+                streaks.setdefault(v["losses_before"], []).append(v)
+        if any(getattr(c, "kind", None) in _STREAK_KINDS for c in self.constraints):
+            return max(map(len, streaks.values()), default=0) >= self.n
+        return sum(map(len, streaks.values())) >= self.n
+
+
+@dataclass(frozen=True)
+class OneYear:
+    """All of `inner` within one career year."""
+    inner: object
+
+    def evaluate(self, facts: dict) -> bool:
+        wins = _win_views(facts)
+        return any(self.inner.evaluate({**facts, "_wins": [v for v in wins if v["race_year"] == y]})
+                   for y in ("junior", "classic", "senior"))
+
+
+_STREAK_KINDS = ("winning_streak", "consecutive")
+
+
+def _win_views(facts: dict) -> list:
+    """The run's facts seen from each race it won (epithets._win_records)."""
+    return facts.get("_wins") or ()
+
+
+def _ran(view: dict, name: str) -> bool:
+    """Is this race the one `name` asks for? "(Classic Year)" names the running
+    of that year (real: epithets 109 and 110, 150 of 150)."""
+    year = _QUALIFIER.search(name)
+    return (_fold(_QUALIFIER.sub("", name)) in map(_fold, filter(None, view["races_won_names"]))
+            and (not year or year.group(1).lower() == view["race_year"]))
 
 
 @dataclass(frozen=True)
@@ -118,8 +165,21 @@ _WRAP = re.compile(r"(?:\\n|<n>|\n)+")
 _SPACE = re.compile(r"\s+")
 
 
+# "(Trackblazer only)": epithets.catalogue gates on nickname.scenario_id, so the
+# label only has to go away. [^()] keeps "(Spring), and X (Trackblazer only)"
+# from losing its race list.
+_SCENARIO_LABEL = re.compile(r"\s*\([^()]+? only\)\.?")
+
+# "As the number one favorite, win <list>, ..." says it of the races it names.
+_LEADING = re.compile(r"^As (?:a (.+?) and )?the number one favou?rite, win (.+?)(?=, (?:win|and obtain|in par)|$)")
+
+
 def normalize(text: str) -> str:
-    return _SPACE.sub(" ", _WRAP.sub(" ", text or "")).strip()
+    text = _SPACE.sub(" ", _WRAP.sub(" ", text or "")).strip()
+    text = _SCENARIO_LABEL.sub("", text).replace(" & ", " and ")
+    text = text.replace("Tenno Sho (Spring/Autumn)", "Tenno Sho (Spring), Tenno Sho (Autumn)")
+    return _LEADING.sub(lambda m: "win " + m.group(2) + " as favorite"
+                        + (" using " + m.group(1).title() if m.group(1) else ""), text)
 
 
 def _num(s: str) -> int:
@@ -138,7 +198,8 @@ def _names(blob: str) -> list[str]:
 
 # A separator only ends a clause when a new clause actually follows. Every
 # clause opens with one of these; anything else after a comma is a list item.
-_CLAUSE_LEAD = (r"(?:Win|win|Run|run|Complete|complete|Obtain|obtain|Attain|attain|"
+_CLAUSE_LEAD = (r"(?:Win|win|won\s|Run|run|Complete|complete|Obtain|obtain|Attain|attain|"
+                r"placing|either (?!the )|in particular|\d+ G\d wins|at least [\d,]+ fans|"
                 r"Acquire|acquire|Place|place|Reach|reach|Perform|perform|Receive|receive|"
                 r"Accomplish|accomplish|Use|use|Experience|experience|Trigger|trigger|"
                 # "End the Grand Concert", but NOT the running style "End
@@ -175,12 +236,12 @@ _MODIFIERS: list[tuple[re.Pattern, str]] = [
     (re.compile(r"\s+as at least (\d+)(?:st|nd|rd|th) favou?rite"), "favorite_at_least"),
     (re.compile(r"\s+as the (\d+)(?:st|nd|rd|th) to (\d+)(?:st|nd|rd|th) favou?rite"),
      "favorite_between"),
-    (re.compile(r"\s+as (?:the )?favou?rite"), "as_favorite"),
+    (re.compile(r"\s+(?:all )?as (?:the )?favou?rite"), "as_favorite"),
     # A four-style list means "won one with EACH", not "any of these" -- match
     # the full list before the one/two-style form so it isn't truncated.
     (re.compile(r"\s+(?:using|with|as a|as) (%s), (%s), (%s), and (%s)"
                 % (_STYLE, _STYLE, _STYLE, _STYLE)), "running_style_each"),
-    (re.compile(r"\s+(?:using|with|as a|as) (%s)(?: or (%s))?" % (_STYLE, _STYLE), re.I),
+    (re.compile(r"\s+(?:while using|using|with|as a|as) (%s)(?: or (%s))?" % (_STYLE, _STYLE), re.I),
      "running_style"),
     (re.compile(r",? all on (turf|dirt)"), "all_races_surface"),
     (re.compile(r"\s+and never failing a Training", re.I), "never_failed_training_mod"),
@@ -193,7 +254,7 @@ _MODIFIERS: list[tuple[re.Pattern, str]] = [
     (re.compile(r"\s*while undefeated"), "undefeated"),
     (re.compile(r"\s+undefeated"), "undefeated"),
     (re.compile(r"\s+in (junior|classic|senior) year"), "in_year"),
-    (re.compile(r"\s*while running in all races with an? (%s) [Mm]ood" % _MOOD),
+    (re.compile(r"\s*(?:while running|(?:having )?run) in all races with an? (%s) [Mm]ood" % _MOOD),
      "mood_all_races"),
     (re.compile(r"\s+without training a single time"), "never_trained_mod"),
     # \s* : also stands alone as its own clause after splitting.
@@ -223,15 +284,6 @@ _MODIFIERS: list[tuple[re.Pattern, str]] = [
     (re.compile(r"\s+over ([\d,]+) meters"), "distance_at_least"),
     (re.compile(r"\s+in (Rainy|Cloudy|Snowy|Sunny) weather"), "weather_is"),
     (re.compile(r"\s+at (?:the )?(.+?) [Rr]acecourse"), "at_racecourse"),
-    # "(Trackblazer only)", "(Our Grand Concert only)", ... -- a scenario gate
-    # on the whole clause. Captured generically: the scenario list grows with
-    # every release and a hardcoded set silently drops the newest one's
-    # epithets on the floor.
-    # [^()] matters: with a plain (.+?) this spans from an earlier race
-    # qualifier all the way to " only)", so "Win the Osaka Hai, Tenno Sho
-    # (Spring), and Takarazuka Kinen (Trackblazer only)" lost its whole race
-    # list instead of just the scenario gate.
-    (re.compile(r"\s*\(([^()]+?) only\)\.?"), "scenario_only"),
     (re.compile(r"\s+in a row"), "consecutive"),
 ]
 
@@ -278,7 +330,8 @@ _BASES: list[tuple[re.Pattern, str]] = [
     # named races
     (re.compile(r"win the (.+?) (\d+) times?", re.I), "win_race_times"),
     (re.compile(r"win the (.+?) twice", re.I), "win_race_twice"),
-    (re.compile(r"win (\d+) of the (.+)", re.I), "win_n_of_races"),
+    (re.compile(r"win (\d+)(?: of the|:) (.+)", re.I), "win_n_of_races"),
+    (re.compile(r"either (.+?) or (.+)", re.I), "win_either_race"),
     (re.compile(r"(?:including )?(?:a )?wins? in the (.+)", re.I), "win_races"),
     (re.compile(r"including the (.+)", re.I), "win_races"),
     (re.compile(r"win (?:the )?(.+?) or (.+)", re.I), "win_either_race"),
@@ -307,12 +360,13 @@ _BASES: list[tuple[re.Pattern, str]] = [
     (re.compile(r"win (\d+) (evening|nighttime|daytime|morning) races", re.I),
      "win_timeofday_count"),
     # prerequisites on other epithets
-    (re.compile(r"obtain the (.+?) epithet", re.I), "has_epithet"),
+    (re.compile(r"(?:obtain the|get) (.+?) epithet", re.I), "has_epithet"),
     (re.compile(r"obtain the team title \"(.+?)\"", re.I), "has_team_title"),
     # sequencing
     (re.compile(r"win a race after losing (\d+) or more times in a row", re.I),
      "win_after_losing_streak"),
     (re.compile(r"win a race after becoming Rushed (\d+) times", re.I), "win_after_rushed"),
+    (re.compile(r"win at least (\d+) races after becoming Rushed", re.I), "win_after_rushed"),
     (re.compile(r"win a (%s) without having won a graded race before" % _GRADE, re.I),
      "first_graded_win_is"),
     (re.compile(r"win your first (%s) in (junior|classic|senior) year" % _GRADE, re.I),
@@ -349,7 +403,8 @@ _BASES: list[tuple[re.Pattern, str]] = [
     (re.compile(r"(?:having )?run in (?:at least )?(\d+) graded races", re.I),
      "run_graded_count"),
     (re.compile(r"run in (?:at least )?(\d+) graded races", re.I), "run_graded_count"),
-    (re.compile(r"have a win rate of (\d+)% or higher", re.I), "win_rate_at_least"),
+    (re.compile(r"with a win rate of (\d+)% or higher", re.I), "win_rate_at_least"),
+    (re.compile(r"have a win rate of (\d+)% or higher", re.I), "win_rate_reached"),
     (re.compile(r"placing top (\d+) in all of them", re.I), "place_top_all"),
     (re.compile(r"obtain at least (\d+) skills that activate only in (turf|dirt) races", re.I),
      "surface_only_skills"),
@@ -377,7 +432,7 @@ _BASES: list[tuple[re.Pattern, str]] = [
     # "Win a sprint, mile, medium, long, and dirt graded race" -- the list mixes
     # distance bands with a surface, so capture it whole and classify per token
     # in the evaluator rather than trying to split the two in the pattern.
-    (re.compile(r"win a (?:(turf|dirt) )?([\w, ]+?) (?:graded )?races?", re.I),
+    (re.compile(r"win a (?:(turf|dirt) )?([\w, ]+?)( graded)? races?", re.I),
      "win_band_set"),
     (re.compile(r"win both a (\w+) and (\w+) (%s) race" % _GRADE, re.I), "win_two_bands"),
     (re.compile(r"win (?:at least )?(\d+) (standard|non-standard) distance races?", re.I),
@@ -429,7 +484,6 @@ _BASES: list[tuple[re.Pattern, str]] = [
     (re.compile(r"(\d+) (%s) wins" % _GRADE, re.I), "win_grade_count_rev"),
     (re.compile(r"as (?:the )?number one favou?rite", re.I), "as_favorite"),
     (re.compile(r"as a (%s)" % _STYLE, re.I), "won_with_style"),
-    (re.compile(r"have a win rate of (\d+)% or higher", re.I), "win_rate_at_least"),
     # the URA Finale is a scenario final, not a row in the race table
     (re.compile(r"win the URA Finale(?: finals)?", re.I), "won_ura_finals"),
     (re.compile(r"place (\d+)(?:st|nd|rd|th) in a (%s)(?: race)? (\d+) times" % _GRADE, re.I),
@@ -476,6 +530,19 @@ _BASES: list[tuple[re.Pattern, str]] = [
      "legacy_two_ungraded"),
     (re.compile(r"receive Inspiration from a Legacy Umamusume with (.+?)-Distance Aptitude "
                 r"(\w+) or higher", re.I), "legacy_aptitude"),
+    # Grand Masters
+    (re.compile(r"having obtained each Goddess's Divine Wisdom 1 time\.?", re.I), "venus_each_wisdom"),
+    (re.compile(r"having obtained (\d+) Insight Fragments", re.I), "venus_fragments"),
+    (re.compile(r"having attained at least (\d+) Insight Lvls total\.?", re.I), "venus_levels_total"),
+    (re.compile(r"Max out (Darley Arabian|Godolphin Barb|Byerley Turk)'s Insight Lvl", re.I),
+     "venus_level_max"),
+    (re.compile(r"Win the GR, WBC,(?: and)? SWBC(, and Grandmasters)?", re.I), "venus_races_won"),
+    (re.compile(r"Win against the Three Goddesses in the Grandmasters", re.I), "venus_final_won"),
+    # one-offs that hang two conditions on one verb
+    (re.compile(r"Achieve Career rank (\w+) or higher having run in at least (\d+) G1 race but "
+                r"never winning any", re.I), "rank_without_g1_win"),
+    (re.compile(r"Win a G1 after receiving Inspiration from two Legacies with no career graded "
+                r"race wins", re.I), "g1_from_ungraded_legacies"),
     # "..., in particular winning the Shuka Sho by at least 3 1/2 lengths" --
     # a second, narrower constraint on ONE race already named in the list.
     (re.compile(r"in particular winning the (.+)", re.I), "win_races"),
@@ -506,7 +573,7 @@ _race_names: frozenset | None = None
 
 # Era/scenario qualifiers select a specific running of a race and are not part
 # of the name as master.mdb stores it.
-_QUALIFIER = re.compile(r"\s*\((?:Junior|Classic|Senior) Year\)\s*$", re.I)
+_QUALIFIER = re.compile(r"\s*\((Junior|Classic|Senior) Year\)\s*$", re.I)
 
 # kind -> which capture group(s) hold the race list. Not always the last one:
 # win_race_times is (name, count), so validating groups[-1] checked the COUNT
@@ -594,6 +661,11 @@ _CAREER_PREFIX = re.compile(
     re.I)
 
 
+# "having won the Milers Cup, won the Mile Championship 2 times in a row".
+_PRESENT = {"won": "win", "attained": "attain", "obtained": "obtain", "run": "run"}
+_TENSE = re.compile(r"^having (won|attained|obtained|run)\b|^(won)\b", re.I)
+
+
 def parse_clause(clause: str):
     m = _CAREER_PREFIX.match(clause)
     if m:
@@ -625,6 +697,8 @@ def parse_clause(clause: str):
         races = tuple(_names(hit[1][0]))
         if races:
             return ScopedRaces(races, tuple(mods))
+    if hit is None and _TENSE.match(clause):
+        return parse_clause(_TENSE.sub(lambda m: _PRESENT[(m.group(1) or m.group(2)).lower()], clause))
     if hit is None:
         # A clause that was ONLY modifiers is still meaningful ("while
         # undefeated" standing alone attaches to the previous clause's subject
@@ -639,27 +713,57 @@ def parse_clause(clause: str):
     # None instead.
     base = Predicate(kind, groups)
     if mods:
-        base, mods = _fuse_surface_count(base, mods)
         base, mods = _fuse_consecutive(base, mods)
+        counted = _counted(base, mods)
+        if counted is not None:
+            return counted
     return All((base,) + tuple(mods)) if mods else base
 
 
-# "dirt"/"turf" is peeled off the noun phrase as its own conjunct by
-# _strip_modifiers, which is right for "win the Japan Dirt Derby" but WRONG the
-# moment the clause counts. "Win 9 G1 dirt races" parsed as
-# win_grade_count(9, G1) AND surface_is(dirt) -- i.e. "won 9 G1s of ANY surface,
-# and won on dirt at least once". A career with 27 turf G1s and 4 dirt G1s
-# satisfied it, and every dirt epithet in Trackblazer fired on turf runs (it
-# awarded Dirt G1 Dominator, Powerhouse, Achiever, Eat My Dust, Playing Dirty
-# and Dirty Work to a 4-dirt-win career, ~78 careers in the corpus each).
-#
-# The count and the surface have to meet. build_facts already publishes the
-# joint tallies -- wins_grade_by_surface[(grade, surface)] and
-# wins_surface_<s> -- so fuse the pair into one predicate that reads them.
-#
-# Distance bands are deliberately NOT fused: facts carry distance_bands_won as
-# a set with no per-band counts, and the only band clauses that exist ("win a
-# turf sprint, mile, medium, and long race") are once-each anyway.
+_GRADES_UP = ("g1", "g2", "g3", "op", "pre_op", "maiden", "make_debut")
+
+
+def _grade_token(g: str) -> str:
+    return g.lower().replace(" ", "_").replace("-", "_")
+
+
+# counted win -> (N, grades) out of its regex groups
+_COUNTED = {
+    "win_count": lambda n: (_num(n), ()),
+    "win_any_once": lambda: (1, ()),
+    "win_graded_count": lambda n: (_num(n), _GRADES_UP[:3]),
+    "win_graded_once": lambda: (1, _GRADES_UP[:3]),
+    "win_grade_once": lambda g: (1, (_grade_token(g),)),
+    "win_grade_count": lambda n, g: (_num(n), (_grade_token(g),)),
+    "win_grade_count_rev": lambda n, g: (_num(n), (_grade_token(g),)),
+    "win_grade_count_incl": lambda n, g: (_num(n), (_grade_token(g),)),
+    "win_either_grade": lambda n, a, b: (_num(n), (_grade_token(a), _grade_token(b))),
+    "win_grade_or_above": lambda n, g: (_num(n), _GRADES_UP[:_GRADES_UP.index(_grade_token(g)) + 1]),
+}
+# Modifiers that say something about the race itself; the rest are about the run.
+_PER_RACE = {
+    "margin_at_least", "margin_at_least_half", "margin_distance", "as_favorite", "favorite_at_least",
+    "favorite_between", "favorite_at_worst", "running_style", "distance_at_most", "distance_at_least",
+    "distance_band", "surface_is", "weather_is", "at_racecourse", "mood_exactly", "mood_at_most",
+    "overtake_at_least", "led_from_start", "beat_family_name", "in_year", "undefeated", "winning_streak",
+    "consecutive", "no_loss_at_or_below", "never_trained_mod"}
+
+
+def _counted(base: "Predicate", mods: list):
+    """The counted win `base` with its modifiers bound to each race, or None."""
+    if base.kind not in _COUNTED:
+        return None
+    n, grades = _COUNTED[base.kind](*base.params)
+    each = next((m for m in mods if m.kind == "running_style_each"), None)
+    if each is not None:              # one win with EACH of the four styles
+        return All(tuple(CountedWins(n, grades, (Predicate("running_style", (s,)),))
+                         for s in each.params) + tuple(m for m in mods if m is not each))
+    near = tuple(m for m in mods if m.kind in _PER_RACE)
+    far = tuple(m for m in mods if m.kind not in _PER_RACE)
+    wins = CountedWins(n, grades, near)
+    return All((wins,) + far) if far else wins
+
+
 # "in a row" is peeled off as a bare `consecutive` modifier, and that evaluator
 # reads a GLOBAL fact -- "this career won two races back to back at some point"
 # -- which is true of very nearly every career. Conjoined with a named-race
@@ -668,34 +772,44 @@ def parse_clause(clause: str):
 # against the real server's 16. Scoped to a race, "in a row" has to mean
 # back-to-back YEARS of that race.
 def _fuse_consecutive(base: "Predicate", mods: list):
-    if base.kind != "win_race_times":
+    if base.kind not in ("win_race_times", "win_race_twice"):
         return base, mods
     con = next((m for m in mods if getattr(m, "kind", None) == "consecutive"), None)
     if con is None:
         return base, mods
-    return (Predicate("win_race_times_in_a_row", base.params),
+    return (Predicate("win_race_times_in_a_row", (base.params + ("2",))[:2]),
             [m for m in mods if m is not con])
-
-
-_SURFACE_FUSE = {"win_grade_count": "win_grade_surface_count",
-                 "win_count": "win_surface_count"}
-
-
-def _fuse_surface_count(base: "Predicate", mods: list):
-    """Merge a `surface_is` modifier into a counted-win base predicate."""
-    joint = _SURFACE_FUSE.get(base.kind)
-    if joint is None:
-        return base, mods
-    surface = next((m for m in mods if getattr(m, "kind", None) == "surface_is"), None)
-    if surface is None:
-        return base, mods
-    rest = [m for m in mods if m is not surface]
-    return Predicate(joint, base.params + surface.params), rest
 
 
 def parse(text: str) -> All:
     whole = normalize(text)
-    return All(tuple(parse_clause(c) for c in _CLAUSE_SPLIT.split(whole) if c.strip()))
+    parts = [parse_clause(c) for c in _CLAUSE_SPLIT.split(whole) if c.strip()]
+    out: list = []
+    for p in parts:
+        prev = out[-1] if out else None
+        kind, before = getattr(p, "kind", None), getattr(prev, "kind", None)
+        if kind == "win_count" and before == "run_weather_count":
+            p = Predicate("wins_in_weather", (p.params[0], prev.params[0]))      # "... and win 3 times"
+        elif kind == "win_count" and before == "run_timeofday_count":
+            p = Predicate("win_timeofday_count", (p.params[0], prev.params[1]))
+        elif kind == "win_rate_reached" and before == "run_count":
+            p = Predicate("win_rate_reached", (p.params[0], prev.params[0]))
+        elif p == All((Predicate("undefeated"),)):
+            # "Win 5 races, including 3 G1 races, while undefeated" says it of both
+            out = [_undefeated(q) for q in out]
+            continue
+        out.append(p)
+    return All(tuple(out))
+
+
+def _undefeated(part):
+    if isinstance(part, CountedWins):
+        return CountedWins(part.n, part.grades, part.constraints + (Predicate("undefeated"),))
+    if isinstance(part, ScopedRaces):
+        return ScopedRaces(part.races, part.constraints + (Predicate("undefeated"),))
+    if getattr(part, "kind", None) == "win_races":
+        return ScopedRaces(tuple(_names(part.params[0])), (Predicate("undefeated"),))
+    return _counted(part, [Predicate("undefeated")]) or part if isinstance(part, Predicate) else part
 
 
 # -------------------------------------------------------- evaluation -------
@@ -747,8 +861,8 @@ def _has_epithets(facts, phrase: str) -> bool:
     return True
 
 
-def _won(facts):
-    return facts.get("races_won_names") or ()
+def _won(facts, name: str) -> bool:
+    return any(_ran(v, name) for v in _win_views(facts))
 
 
 _BANDS = ("sprint", "mile", "medium", "long")
@@ -769,44 +883,23 @@ def _has_condition(facts, name: str) -> bool:
     return key in held
 
 
-def _scenario_ok(facts, label) -> bool:
-    """"(Trackblazer only)" and friends. The run must BE that scenario, and the
-    server must actually implement it -- an epithet for a scenario this server
-    cannot play must never be awarded. See app/epithets.py for why comparing
-    the label to the full title directly does not work."""
-    try:
-        from . import epithets
-        want = epithets.scenario_id_for_label(label)
-    except Exception:
-        return False
-    if want is None:
-        return False
-    if want not in (facts.get("implemented_scenarios") or ()):
-        return False
-    return facts.get("scenario_id") == want
-
-
-def _band_set_ok(facts, surface, blob) -> bool:
+def _band_set_ok(facts, surface, blob, graded) -> bool:
     """"a sprint, mile, medium, long, and dirt graded race" -- every listed
     distance band must have been won, and every listed surface too. The list
     mixes both, so classify token by token; an unrecognised token means the
     clause is asking for something this cannot check, so refuse."""
-    bands_won = facts.get("distance_bands_won") or ()
-    surfaces_won = facts.get("surfaces_won") or ()
-    if surface and surface.lower() not in surfaces_won:
+    tokens = [x.lower() for x in _names(blob or "")]
+    if any(x not in _BANDS + _SURFACE_WORDS for x in tokens):
         return False
-    for token in _names(blob or ""):
-        t = token.lower()
-        if t in _BANDS:
-            if t not in bands_won:
-                return False
-        elif t in _SURFACE_WORDS:
-            if t not in surfaces_won:
-                return False
-        else:
-            return False
-    return True
+    on = (Predicate("surface_is", (surface,)),) if surface else ()
+    return all(CountedWins(1, _GRADES_UP[:3] if graded else (), on + (
+        Predicate("distance_band" if x in _BANDS else "surface_is", (x,)),)).evaluate(facts)
+        for x in tokens)
 
+
+# "races that have a country in the name": different ones, and Japan is one but
+# "Japanese Oaks" is not (real: 39 of 39 Trackblazer careers).
+_COUNTRY = r"\b(?:Japan|Saudi Arabia|American|Argentina|New Zealand)\b"
 
 _EVALUATORS = {
     # totals
@@ -820,15 +913,15 @@ _EVALUATORS = {
     "skills_at_least": lambda f, n: _f(f, "skill_count") >= _num(n),
     "skills_in_race": lambda f, n: _f(f, "max_skills_used_in_race") >= _num(n),
     # named races
-    "win_races": lambda f, blob: all(n in _won(f) for n in _names(blob)),
-    "win_either_race": lambda f, a, b: (a.strip() in _won(f) or b.strip() in _won(f)),
+    "win_races": lambda f, blob: all(_won(f, n) for n in _names(blob)),
+    "win_either_race": lambda f, a, b: _won(f, a) or _won(f, b),
     "win_n_of_races": lambda f, n, blob: (
-        sum(1 for x in _names(blob) if x in _won(f)) >= _num(n)),
+        sum(_won(f, x) for x in _names(blob)) >= _num(n)),
     "win_race_times": lambda f, name, n: (
         (f.get("race_win_counts") or {}).get(name.strip(), 0) >= _num(n)),
     "win_race_twice": lambda f, name: (
         (f.get("race_win_counts") or {}).get(name.strip(), 0) >= 2),
-    "run_race_named": lambda f, name: name in (f.get("races_run_names") or ()),
+    "run_race_named": lambda f, g: _f(f, "runs_grade_" + _grade_token(g)) >= 1,
     # counted
     "win_grade_count": lambda f, n, g: (
         _f(f, "wins_grade_" + g.lower().replace(" ", "_").replace("-", "_")) >= _num(n)),
@@ -837,12 +930,6 @@ _EVALUATORS = {
     "win_graded_count": lambda f, n: _f(f, "wins_graded") >= _num(n),
     "win_graded_once": lambda f: _f(f, "wins_graded") >= 1,
     "win_count": lambda f, n: _f(f, "wins_total") >= _num(n),
-    # Counted wins scoped to a surface -- see _fuse_surface_count. Grades are
-    # lowercased to match build_facts' wins_grade_by_surface keys.
-    "win_grade_surface_count": lambda f, n, g, s: (
-        (f.get("wins_grade_by_surface") or {}).get(
-            (g.lower().replace(" ", "_").replace("-", "_"), s.lower()), 0) >= _num(n)),
-    "win_surface_count": lambda f, n, s: _f(f, "wins_surface_" + s.lower()) >= _num(n),
     "win_any_once": lambda f: _f(f, "wins_total") >= 1,
     "place_grade_count": lambda f, place, g, n: (
         _f(f, "place_%s_grade_%s" % (place, g.lower())) >= _num(n)),
@@ -857,13 +944,18 @@ _EVALUATORS = {
     "training_level": lambda f, stat, lv: _f(f, "training_level_" + stat.lower()) >= _num(lv),
     "training_count": lambda f, stat, n: _f(f, "training_count_" + stat.lower()) >= _num(n),
     "all_training_level": lambda f, lv: _f(f, "min_training_level") >= _num(lv),
-    "never_failed_training": lambda f: not f.get("training_failures"),
-    "never_trained": lambda f: not f.get("training_count_total"),
+    "never_failed_training": lambda f: f.get("training_failures") == 0,
+    "never_trained": lambda f: f.get("training_count_total") == 0,
     # career
     "career_complete": lambda f: bool(f.get("career_complete")),
+    "career_success": lambda f: bool(f.get("career_success")),
     "career_undefeated_wins": lambda f, n: (bool(f.get("undefeated"))
                                             and _f(f, "wins_total") >= _num(n)),
     "win_rate_at_least": lambda f, pct: _f(f, "win_rate_pct") >= _num(pct),
+    # "Run in at least 10 races and have a win rate of 80%": at any point from
+    # the 10th race on (real: 150 of 150; the final rate misses 24)
+    "win_rate_reached": lambda f, pct, runs="1": any(
+        r >= _num(pct) for r in (f.get("win_rates") or ())[_num(runs) - 1:]),
     "all_career_goals": lambda f: bool(f.get("all_goals_cleared")),
     "career_rank_at_least": lambda f, rank: (
         _RANK_ORDER.get(str(f.get("career_rank", "")).upper(), -1)
@@ -890,7 +982,8 @@ _EVALUATORS = {
         >= _num(count)),
     "legacy_two_ungraded": lambda f: bool(f.get("legacy_two_ungraded")),
     "legacy_aptitude": lambda f, band, grade: (
-        (f.get("legacy_aptitudes") or {}).get(band.lower(), "") >= grade.upper()),
+        _RANK_ORDER.get((f.get("legacy_aptitudes") or {}).get(band.lower()), -1)
+        >= _RANK_ORDER[grade.upper()]),
     # modifiers
     "margin_at_least": lambda f, n: _f(f, "best_win_margin") >= _num(n),
     "avg_margin_at_least": lambda f, n: _f(f, "avg_win_margin") >= _num(n),
@@ -913,19 +1006,19 @@ _EVALUATORS = {
     "surface_is": lambda f, s: s.lower() in (f.get("surfaces_won") or ()),
     "weather_is": lambda f, w: _f(f, "runs_weather_" + w.lower()) >= 1,
     "at_racecourse": lambda f, name: name.strip() in (f.get("racecourses_won") or ()),
-    "scenario_only": lambda f, name: _scenario_ok(f, name),
     # racecourse / region
     "win_graded_at_courses": lambda f, n, blob: sum(
-        1 for c in (f.get("graded_wins_by_course") or {})
-        if c in _names(blob)) and sum(
-        (f.get("graded_wins_by_course") or {}).get(c, 0) for c in _names(blob)) >= _num(n),
+        (f.get("graded_wins_by_course") or {}).get(c, 0)
+        for c in re.split(r",\s*(?:or\s+)?|\s+or\s+", blob)) >= _num(n),
     "win_all_central_courses": lambda f, n: (
         len(f.get("central_courses_won") or ()) >= _num(n)),
     "win_regional_courses": lambda f, n: (
         len(f.get("regional_courses_won") or ()) >= _num(n)),
     "win_regional_count": lambda f, n: _f(f, "wins_regional") >= _num(n),
-    "win_races_named_like": lambda f, n, token: sum(
-        1 for name in _won(f) if token.strip('"') in name) >= _num(n),
+    "win_races_named_like": lambda f, n, token: len(
+        {v["races_won_names"][0] for v in _win_views(f)
+         if re.search(_COUNTRY if token == "a country" else re.escape(token.strip('"')),
+                      v["races_won_names"][0] or "")}) >= _num(n),
     # time of day
     "run_timeofday_count": lambda f, n, tod: _f(f, "runs_time_" + tod.lower()) >= _num(n),
     "win_timeofday_count": lambda f, n, tod: _f(f, "wins_time_" + tod.lower()) >= _num(n),
@@ -978,18 +1071,18 @@ _EVALUATORS = {
     "win_grade_turf_and_dirt": lambda f, t, d, g: (
         (f.get("wins_grade_by_surface") or {}).get((g.lower(), "turf"), 0) >= _num(t)
         and (f.get("wins_grade_by_surface") or {}).get((g.lower(), "dirt"), 0) >= _num(d)),
-    "win_band_set": lambda f, surface, blob: _band_set_ok(f, surface, blob),
-    "win_two_bands": lambda f, a, b, g: (
-        a.lower() in (f.get("distance_bands_won") or ())
-        and b.lower() in (f.get("distance_bands_won") or ())
-        and _f(f, "wins_grade_" + g.lower()) >= 1),
+    "win_band_set": lambda f, surface, blob, graded: _band_set_ok(f, surface, blob, graded),
+    "win_two_bands": lambda f, a, b, g: all(
+        CountedWins(1, (_grade_token(g),), (Predicate("distance_band", (x,)),)).evaluate(f)
+        for x in (a, b)),
     "win_distance_kind": lambda f, n, kind: (
         _f(f, "wins_distance_" + kind.lower().replace("-", "_")) >= _num(n)),
     # qualified totals
     "fans_at_least_year": lambda f, n, year: (
         _f(f, "fans_by_year_" + year.lower()) >= _num(n)),
     "aptitude_at_least": lambda f, grade, what: (
-        (f.get("aptitudes") or {}).get(what.lower().strip(), "G") >= grade.upper()),
+        _RANK_ORDER.get((f.get("aptitudes") or {}).get(what.lower().strip()), -1)
+        >= _RANK_ORDER[grade.upper()]),
     "stat_below": lambda f, n, stat: _f(f, "stat_" + stat.lower(), 10 ** 9) < _num(n),
     "win_grade_count_incl": lambda f, n, g: (
         _f(f, "wins_grade_" + g.lower().replace(" ", "_")) >= _num(n)),
@@ -1024,11 +1117,29 @@ _EVALUATORS = {
     "margin_at_least_half": lambda f, n: _f(f, "best_win_margin") >= _num(n) + 0.5,
     "no_loss_at_or_below": lambda f, level: not (f.get("losses_at_or_below") or {}).get(
         level.lower()),
-    "never_failed_training_mod": lambda f: not f.get("training_failures"),
+    "never_failed_training_mod": lambda f: f.get("training_failures") == 0,
     "fast_learner": lambda f: _has_condition(f, "Fast Learner"),
     "has_condition": lambda f, name: _has_condition(f, name),
     "without_conditions": lambda f, blob: not any(
         _has_condition(f, n) for n in _names(blob)),
+    # Grand Masters (scenarios/venus snapshot); a goddess tops out at level 5
+    "venus_each_wisdom": lambda f: min((f.get("venus_levels") or {0: 0}).values()) >= 1,
+    "venus_fragments": lambda f, n: _f(f, "venus_fragments") >= _num(n),
+    "venus_levels_total": lambda f, n: sum((f.get("venus_levels") or {}).values()) >= _num(n),
+    "venus_level_max": lambda f, who: {str(k): v for k, v in (f.get("venus_levels") or {}).items()}.get(
+        {"Darley": "9040", "Godolphin": "9041", "Byerley": "9042"}[who.split()[0]], 0) >= 5,
+    "venus_races_won": lambda f, final=None: (
+        sum(r.get("result_rank") == 1 for r in f.get("venus_races") or ()) >= 3
+        and (not final or bool(f.get("won_last_race")))),
+    "venus_final_won": lambda f: bool(f.get("won_last_race")),
+    "rank_without_g1_win": lambda f, rank, n: (
+        _EVALUATORS["career_rank_at_least"](f, rank) and _f(f, "runs_grade_g1") >= _num(n)
+        and not f.get("wins_grade_g1")),
+    "g1_from_ungraded_legacies": lambda f: (
+        bool(f.get("legacy_two_ungraded")) and _f(f, "wins_grade_g1") >= 1),
+    # gates off the nickname row (epithets.catalogue)
+    "chara_is": lambda f, cid: f.get("chara_id") == cid,
+    "scenario_is": lambda f, sid: f.get("scenario_id") == sid and sid in (f.get("implemented_scenarios") or ()),
     # misc
     "irreplaceable_bond": lambda f: bool(f.get("irreplaceable_bond")),
     "won_ura_finals": lambda f: bool(f.get("won_ura_finals")),
@@ -1044,7 +1155,7 @@ _EVALUATORS = {
     "style_and_top_favorite": lambda f, style: (
         style.lower().replace(" ", "_") in (f.get("styles_won_with") or ())
         and bool(f.get("won_as_favorite"))),
-    "never_trained_mod": lambda f: not f.get("training_count_total"),
+    "never_trained_mod": lambda f: f.get("training_count_total") == 0,
     "wins_in_weather": lambda f, n, w: _f(f, "wins_weather_" + w.lower()) >= _num(n),
 }
 
