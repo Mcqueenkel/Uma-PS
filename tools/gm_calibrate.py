@@ -3,10 +3,11 @@
     python -X utf8 tools/gm_calibrate.py            runs until tools/out/gm_calibrate.stop exists (or --passes N)
 
 Every pass plays fresh careers of every real trainee + deck group (gm_real_targets.json: means of
-465 real MQA careers), playing like MQA does, and moves a small per-turn stat correction (one per
+437 real MQA careers), playing like MQA does, and moves a small per-turn stat correction (one per
 12 turns) toward the real stat curve. Steps shrink as 1/pass, so noise averages out. Groups marked
 "test" are never tuned on: their gap is the honest one. Resumes from its own state file.
-ponytail: stats only; SP and hints already match without a correction, and races are not played.
+The SP gap (spent SP, in the groups whose logs hold it) is spread evenly over the career.
+ponytail: stats and SP only; hints get no correction, and races are not played.
 """
 import argparse, json, os, random, statistics as S, sys, time
 from concurrent.futures import ProcessPoolExecutor
@@ -31,8 +32,25 @@ def start():
         k.SetPriorityClass(ctypes.c_void_p(k.GetCurrentProcess()), 0x4000)
 
 
+SEEN = [None]  # the calibration file this process last read
+
+
+def real_career(g: dict, i: int) -> dict:
+    """The group's config as one of its real careers was played: the races off her route (JSON made the turns
+    strings) and the turn MQA planned the goddess outings for at the time."""
+    i, by = i % g["n"], g.get("outings_by")  # an older statistics file lacks it
+    return {**g["cfg"], "extra_races": {int(t): tuple(v) for t, v in g["races"][i].items()},
+            "policy": {"anc_target": by[i], "anc_slack": 0} if by else {}}
+
+
 def play(job):
     cfg, P, seed = job
+    P = {**P, **(cfg.get("policy") or {})}
+    path = os.environ.get("UMA_SIM_CALIB")
+    stamp = path and os.stat(path).st_mtime_ns
+    if stamp != SEEN[0]:  # one pool plays every pass (its processes keep all they looked up): read the pass's file
+        SEEN[0] = stamp
+        cs.load_calib()
     random.seed(seed)
     curve, orig = {}, cs.inspiration
 
@@ -59,11 +77,13 @@ def mean_gap(g, runs):
 def step(add, gaps, rate):
     """Move each 12-turn block's per-turn correction against the stat gap that opens inside it."""
     avg = [[S.mean(g[0][b][i] for g in gaps if g[0][b]) for i in range(5)] for b in range(7)]
+    sp = [g[3] for g in gaps if g[3] is not None]
+    sp_fix = rate * S.mean(sp) / 78 if sp else 0.0
     new = {}
     for b in range(7):
         turns = 12 if b < 6 else 6  # T73-78
         old = add.get(f"all|{b}", [0.0] * 8)
-        new[f"all|{b}"] = [old[i] - rate * (avg[b][i] - (avg[b - 1][i] if b else 0)) / turns for i in range(5)] + [0.0] * 3
+        new[f"all|{b}"] = [old[i] - rate * (avg[b][i] - (avg[b - 1][i] if b else 0)) / turns for i in range(5)] + [old[5] - sp_fix, 0.0, 0.0]
     return new
 
 
@@ -82,6 +102,7 @@ def main():
     a = ap.parse_args()
     OUT.mkdir(exist_ok=True)
     data = json.loads((HERE / "gm_real_targets.json").read_text(encoding="utf-8"))
+    data["story"] = [x if isinstance(x[0], int) else [0, x] for x in data["story"]]  # an older one names no trainee
     G = sorted((g for g in data["groups"] if g["n"] >= 8), key=lambda g: -g["n"])
     test = {j for j in range(len(G)) if j % 4 == 2}
     P = {**cs.BASE, "model": data["model"], "skill_value": "rank", "rank_w": 1, "skills": "final"}
@@ -90,16 +111,14 @@ def main():
         s = json.loads(STATE.read_text(encoding="utf-8"))
     STOP.unlink(missing_ok=True)
     done = 0
+    os.environ["UMA_SIM_CALIB"] = str(TRY)
+    ex = ProcessPoolExecutor(a.workers, initializer=start)  # started once: a new one per pass cost a fifth of the pass
     while not STOP.exists() and (not a.passes or done < a.passes):
         t0, k = time.time(), s["pass"]
         calib = {"add": {} if a.baseline else s["add"], "skill_ratio": 1.0, "story": data["story"]}
         save(TRY, calib)
-        os.environ["UMA_SIM_CALIB"] = str(TRY)
-        # the optional races of one of the group's real careers (JSON made the turns strings)
-        raced = lambda g, i: {**g["cfg"], "extra_races": {int(t): tuple(v) for t, v in g["races"][i % g["n"]].items()}}
-        jobs = [(raced(g, i + k * a.n), P, 10**6 * (k + 1 + done * a.baseline) + j * 1000 + i) for j, g in enumerate(G) for i in range(a.n)]
-        with ProcessPoolExecutor(a.workers, initializer=start) as ex:
-            out = list(ex.map(play, jobs, chunksize=4))
+        jobs = [(real_career(g, i + k * a.n), P, 10**6 * (k + 1 + done * a.baseline) + j * 1000 + i) for j, g in enumerate(G) for i in range(a.n)]
+        out = list(ex.map(play, jobs, chunksize=4))
         gaps = [mean_gap(g, out[j * a.n:(j + 1) * a.n]) for j, g in enumerate(G)]
         tune, held = [x for j, x in enumerate(gaps) if j not in test], [x for j, x in enumerate(gaps) if j in test]
         row = {"pass": k, "tuned": S.mean(x[1] for x in tune), "test": S.mean(x[1] for x in held),
@@ -125,6 +144,7 @@ def main():
 
 if __name__ == "__main__":
     # self-check: a constant gap that opens in block 0 is corrected there and nowhere else
-    chk = step({}, [([[-12.0] * 5] * 7, 0, 0, 0)], 1)
-    assert chk["all|0"][:5] == [1.0] * 5 and not any(chk["all|3"])
+    chk = step({}, [([[-12.0] * 5] * 7, 0, 0, -78.0)], 1)
+    assert chk["all|3"][5] == 1.0
+    assert chk["all|0"][:5] == [1.0] * 5 and not any(chk["all|3"][:5])
     main()

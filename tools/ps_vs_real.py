@@ -33,10 +33,9 @@ def lines(folder, which, *words):
 
 
 def training(s, folder, which, total, same):
+    from app import training_formula as tf
     if which == "single_mode_venus":
         from app.scenarios.venus import formula, impl
-    else:
-        from app import training_formula as tf
     seen = set()
     for _ts, data in lines(folder, which, "params_inc_dec_info_array"):
         ci, home = data.get("chara_info"), data.get("home_info")
@@ -75,8 +74,6 @@ def training(s, folder, which, total, same):
                 if a.get(k, 0) or b.get(k, 0):
                     total[k] += 1
                     same[k] += a.get(k, 0) == b.get(k, 0)
-            if which == "single_mode_venus":    # its failure rate needs the career's state
-                continue
             fail = 0 if charm or {c["command_id"], base[c["command_id"]]} & burst else tf.failure_rate(
                 ci["vital"], command_id=base[c["command_id"]], facility_level=c["level"],
                 conditions=ci.get("chara_effect_id_array"), facility_cards=s._facility_failure_cards(ci, c["training_partner_array"]))
@@ -115,7 +112,7 @@ def fans(s, folder, which, total, same):
 
 def replay(args):
     folder, which = args
-    os.environ["UMA_REGION"] = "jp" if which == "single_mode_venus" else "global"
+    os.environ["UMA_REGION"] = "global"
     os.environ["UMA_ADMIN_ENABLED"] = "0"
     sys.path.insert(0, str(HERE.parent / "server"))
     import logging

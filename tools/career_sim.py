@@ -26,6 +26,7 @@ and adds one decision: WHEN to use a ready wisdom ("wisdom" / "wisdom_hold" knob
     python tools/career_sim.py career.json --sweep rest_at=20,30,40,50
     python tools/career_sim.py career.json --trace               # one career, turn by turn
     python tools/career_sim.py career.json --advise-turn 30      # Monte Carlo: best action at turn 30
+    python tools/career_sim.py career.json --search 60 -n 24 --rank UF   # the knobs with the best chance of UF
     python tools/career_sim.py --find-card "kitasan"             # look up card ids
     python tools/career_sim.py career_gm_example.json            # Grand Masters (JP)
 
@@ -41,12 +42,14 @@ career.json:
     "unique <stars>" (that uma's own unique skill), "skill <skill_id> <stars>" (a white spark), or a
     raw succession_factor id. The server's own inheritance applies them: blue/red/green at the start
     (_apply_inheritance) and the turn 31/55 inspirations (_roll_inspiration, compatibility included).
+    A parent or grandparent may also list "wins": [win saddle ids]: every G1 two of them both won adds
+    affinity, so their sparks fire more often (tools/parent_lab.py measures what that is worth).
 
 Not modelled (so absolute numbers run low; comparisons between policies are
-still fair): random/support story events, inheritance when "parents" is left out,
-the paid JP two-roll inspiration pick (one roll, as a free account), voluntary
-races, fan goals, and conditions other than the failure ones; the goddess
-card's own story chain in Grand Masters.
+still fair): inheritance when "parents" is left out, the paid JP two-roll
+inspiration pick (one roll, as a free account), voluntary races (only the
+"extra_races" of a real career run), a missed fan or grade goal, and conditions
+other than the failure ones; in URA also the trainee's own story events and goals.
 
 Skills: hints come from the server's own sources (support-card '!' hints on
 training, support events, GM race/legacy/Godolphin payouts); the shop is every
@@ -60,6 +63,12 @@ which gains the most there (so a heal on a stamina-starved long race is weighed
 against stamina, not against speed that can't be used). Measured once
 per trainee/deck/parents and cached (%TEMP%/umaps_career_sim/skill_values_*.json).
 --no-skill-measure, or the "skills_guess" policy, uses the old effect-size heuristic.
+
+The best player is POLICIES["value"] (Grand Masters): it scores every option, rests and outings included, by
+the change it makes to a learned value of the state (tools/gm_value.json, see option_delta). Against the
+hand-tuned "rating" player it finishes about 1,400 rank-score points higher over 34 real decks, about 1,300 on
+the 13 it never learned from. Every report states the chance of reaching UG / UF / UE (where those ranks start) with
+its standard error; --search --rank UF looks for the knobs that maximise that chance instead of the mean.
 """
 
 from __future__ import annotations
@@ -69,6 +78,7 @@ import copy
 import functools
 import hashlib
 import json
+import operator
 import os
 import random
 import re
@@ -89,13 +99,13 @@ LABEL = {101: "Speed", 105: "Stamina", 102: "Power", 103: "Guts", 106: "Wit",
 # Grand Masters' goddess card 30137: what each goddess-outing story pays. The server has no event
 # data for 8301370xx (it pays only their knowledge fragment and 021's Pure Passion), so these are
 # measured from the per-event payout rows of 13 real MQA careers (2026-12-12 logs, check_event rows:
-# identical in every career; energy = the uncapped ones, 020's is capped at >= 10). The 390 command
+# identical in every career; energy = the uncapped ones). The 390 command
 # itself pays only +1 mood. (spd, sta, pow, gut, wit, energy, SP, hints)
 ANCESTOR_PAY = {6: (12, 0, 0, 0, 12, 32, 0, (200682, 200992)),   # 1st, Godolphin 9041 (21076)
                 7: (0, 8, 8, 8, 0, 32, 0, (201702, 200742)),     # 2nd, Byerley 9042 (21077)
                 5: (0, 0, 0, 0, 0, 45, 24, (201591, 200362)),    # 3rd, Darley 9040 (21075)
-                20: (24, 0, 0, 0, 24, 20, 0, ()),               # 21078
-                21: (9, 9, 9, 9, 9, 0, 36, ((202551, 3),))}     # 21079, then grants Pure Passion
+                20: (24, 0, 0, 0, 24, 45, 0, ()),               # 21078; energy from 5 uncapped real rows
+                21: (9, 9, 9, 9, 9, 52, 36, ((202551, 3),))}     # 21079, then grants Pure Passion
 FIRST_MEETING = (3, 3, 3, 3, 3, 10)  # 830137001: stats, energy
 UNLOCK_PAY = (6, 6, 6, 6, 6, 12)     # 830137002, the outing unlock (+ Pure Passion): stats, SP
 NEW_YEAR_PAY = (36, 20, ((201571, 1), (202551, 3)))  # 830137032 arriving at T25, if unlocked: SP, energy, hints
@@ -105,7 +115,10 @@ ANCESTOR_ORDER = (9041, 9042, 9040)  # the real order (#1 Godolphin in 94% of ca
 # Decision policies. Each is a set of knobs for one rule (see choose()):
 #   outing_mood  go on an outing when mood (1 awful .. 5 great) is at or below this
 #   rest_at      rest when energy is below this ...
-#   max_fail     ... or when the best training's failure % is above this
+#   max_fail     ... or when the best training's failure % is above this (no effect at rest_at >= 47: above
+#                that energy no board shows more than 8%)
+#   low_gap      ... but still train when that beats the rest (or the free Wit training) by this many points
+#                and fails at most low_fail % (0 = never)
 #   bond         value of +bond on a card not yet at 80 (rainbow), until turn bond_until
 #   sp           value of 1 skill point
 #   fail_cost    value a failed training is assumed to cost
@@ -114,17 +127,20 @@ ANCESTOR_ORDER = (9041, 9042, 9040)  # the real order (#1 Godolphin in 94% of ca
 #   targets / weights   per-stat, for "targets" (override in career.json's "policy")
 #   skills       "races": before every race buy skills worth >= skill_eff stat points per SP, then
 #                spend everything before the last race; "final": only before the last race; "none"
+#   own_golds    0 = never buy the trainee's own golds, the ones that evolve at the finish (MQA's rule)
 #   awakening    the trainee card's awakening level (unlocks its own skills in the shop)
-#   skill_value  "measured" (race-engine table, see measure_skills) or "heuristic" (skill_guess)
+#   skill_value  "rank": the skill's rank-score points per SP (measured best for the score); "measured"
+#                (race-engine table, see measure_skills: mostly noise at 16 races) or "heuristic" (skill_guess)
+#   speed_first  with card 30134 (+4% training per speed skill owned, up to 5): buy 5 speed skills by ~T30
 #   anc_target   Grand Masters: take the goddess outings left once this turn is reached (MQA's
 #                OUTING_TARGET), and any time they'd replace a rest / plain outing or mood just dropped;
-#                anc_slack: also when the free turns left before T72 are within this many of the outings
+#                anc_slack: also when the free turns left before it are within this many of the outings
 #                left; 0 = never take one
 #   rank_w       stat points one rank-score point of a skill is worth when buying (the rank counts
 #                every skill's grade, race use or not); 0 = race value only
 #   hint_v       value of one skill-hint level when picking a support event's choice
-#   pre_sta      stamina to have before a 2400 m goal race (Derby, Oaks), scaled by distance for longer ones
-#                (Kikuka Sho 3000 m: x1.25): until that race, each stamina point below it is worth pre_sta_w
+#   pre_sta      stamina to have before a 2400 m goal race (Derby, Oaks), scaled by distance for the LONGEST one
+#                still to come (Kikuka Sho 3000 m: x1.25, chased from turn 1): until that race, each stamina point below it is worth pre_sta_w
 #                more (0 = off). Real 103102 careers race the
 #                Derby at ~268 stamina and meet it 61/61; the sim's Derby wins 30% at 268, 82% at 368
 #   wisdom       Grand Masters: "asap" uses a ready wisdom at once (measured best: a held wisdom blocks
@@ -132,7 +148,15 @@ ANCESTOR_ORDER = (9041, 9042, 9040)  # the real order (#1 Godolphin in 94% of ca
 #                option, at most wisdom_hold turns
 #   frag         Grand Masters: value of one knowledge fragment a training offers (x2 when doubled);
 #                frag_g {"9040" Darley, "9041" Godolphin, "9042" Byerley}: extra for that goddess's colour
+#   steer        Grand Masters: value of a fragment in the goddess colour wanted next (target_goddess) when it
+#                decides the wisdom's colour (slots 1 and 5), less in the other slots
 #   phases       per-year overrides of any knob above: {"1": {...}} junior T1-24, "2" classic, "3" senior
+#   objective "value" (POLICIES["value"], the best player so far, Grand Masters only): every option, rests,
+#                outings and goddess outings included, is scored by the change it makes to a LEARNED value of
+#                the state (tools/gm_value.json, see option_delta); rest_at, max_fail, outing_mood, low_gap,
+#                bond, sp, fail_cost, hint_v, anc_* and pre_sta are not used then (goal_risk() looks after
+#                the long goal races). skills and speed_first are.
+#   value_mul    with "value": {feature: factor} scales that feature's learned weight (what --search varies)
 BASE = dict(pre_sta=0, pre_sta_w=2, rank_w=0.3, anc_target=36, anc_slack=4, hint_v=8, outing_mood=2, rest_at=35, max_fail=20, bond=3, bond_until=36, sp=0.3, fail_cost=30,
             wisdom="asap", wisdom_min=15, wisdom_hold=3, skills="races", skill_eff=0.25, awakening=5,
             skill_value="measured",
@@ -140,7 +164,9 @@ BASE = dict(pre_sta=0, pre_sta_w=2, rank_w=0.3, anc_target=36, anc_slack=4, hint
             weights={"speed": 1.3, "stamina": 1.0, "power": 1.0, "guts": 0.7, "wiz": 0.9})
 POLICIES = {
     "balanced":   BASE,
-    "rating":     {**BASE, "objective": "rating"},
+    "rating":     {**BASE, "objective": "rating", "skill_value": "rank", "skills": "final", "speed_first": 1,
+                   "low_gap": 100, "low_fail": 10},
+    "value":      {**BASE, "objective": "value", "skill_value": "rank", "skills": "final", "speed_first": 1},
     "speed":      {**BASE, "weights": {"speed": 2.0, "stamina": 1.0, "power": 1.0, "guts": 0.5, "wiz": 0.8}},
     "friendship": {**BASE, "bond": 9, "bond_until": 48},
     "aggressive": {**BASE, "outing_mood": 1, "rest_at": 15, "max_fail": 45},
@@ -152,7 +178,7 @@ POLICIES = {
     "wisdom_hold": {**BASE, "wisdom": "smart"},  # Grand Masters only
     "no_goddess_outings": {**BASE, "anc_target": 0},  # Grand Masters only
 }
-GM_ONLY = {"wisdom_hold", "no_goddess_outings"}
+GM_ONLY = {"value", "wisdom_hold", "no_goddess_outings"}
 
 G = None  # the server modules, loaded once per process by boot()
 GM = False  # Grand Masters career (config "scenario": 5); set by boot() in every process
@@ -160,7 +186,7 @@ GM = False  # Grand Masters career (config "scenario": 5); set by boot() in ever
 
 def boot():
     """Import the server's career code, isolated from any real save."""
-    global G, GM, SKILL_RATIO, CALIB_KEY
+    global G, GM
     if G is not None:
         return G
     # main() sets UMA_REGION=jp for a Grand Masters config (JP-only scenario: JP master.mdb, JP rules);
@@ -169,12 +195,7 @@ def boot():
     os.environ.setdefault("UMA_DATA_ROOT", str(Path(tempfile.gettempdir()) / "umaps_career_sim"))
     os.environ.setdefault("UMA_ADMIN_ENABLED", "0")
     if os.environ.get("UMA_SIM_CALIB"):
-        raw = Path(os.environ["UMA_SIM_CALIB"]).read_text(encoding="utf-8")
-        data = json.loads(raw)
-        CALIB_KEY = hashlib.sha1(raw.encode()).hexdigest()[:8]
-        CALIB.update(data["add"])
-        STORY[:] = data.get("story") or []
-        SKILL_RATIO = float(data.get("skill_ratio", 1.0))
+        load_calib()
     if not (SERVER / "race_engine_rs/target/release").exists():
         os.environ.setdefault("UMA_DISABLE_RACE_ENGINE_RS", "1")
     sys.path.insert(0, str(SERVER))
@@ -191,6 +212,7 @@ def boot():
     from app import master_data
     from app.simulation import race_simulator
     race_simulator.build_race_scenario = lambda *a, **k: ("", 0, 0)
+    race_simulator.result_row = lambda *a: {}  # the server reads it from that replay after a Global race
     # ... nor needs the race's frames, or the runners still on the course once the trainee (horse 0)
     # is home: the engine runs the same race and returns only its result. Other runners' places
     # behind hers are not real.
@@ -221,11 +243,27 @@ def boot():
         config.load = lambda: {}
     # speed only: card lookups are fixed by master.mdb, which cannot change during a run
     import functools
-    for name in ("_card_meta", "_unique_rows", "unique_params", "bond_gated_effect", "unique_effect", "level_cap_for", "card_level"):
-        setattr(training_formula, name, functools.lru_cache(maxsize=None)(getattr(training_formula, name)))
-    from app import event_engine
+    def remember(mod, *names):
+        for name in names:
+            setattr(mod, name, functools.lru_cache(maxsize=100_000)(getattr(mod, name)))
+    remember(training_formula, "_card_meta", "_unique_rows", "unique_params", "bond_gated_effect", "unique_effect",
+             "level_cap_for", "card_level", "master_effect", "_facility_base_failure", "card_type_index",
+             "_unique_conditional_training_bonus", "friendship_energy_down", "_friendship_stack_bonus",
+             "_low_energy_friendship_bonus", "_deck_card_type_count")
+    training_formula._deck_card_type_count = lambda ids, _fn=training_formula._deck_card_type_count: _fn(tuple(ids or ()))
+    from app import event_engine, scenarios
     from app.handlers import collection, conditions, pal_cards, single_mode_events, single_mode_team
-    # speed only: every state copied here is plain JSON data, which marshal copies several times faster
+    # the random support event looks through every card there is, one query per story: read both tables once
+    event_engine.event_title = {r["i"]: r["text"] for r in master_data.query(
+        "SELECT [index] AS i, text FROM text_data WHERE category=181")}.get
+    event_engine._story_row_exists = {r["story_id"] for r in master_data.query(
+        "SELECT story_id FROM single_mode_story_data")}.__contains__
+    remember(event_engine, "card_chara_id", "_parse_value")
+    # what the client shows of an event's reward: nobody looks at it here
+    event_engine._encode_gains = lambda *a: []
+    event_engine.not_up_snapshot = event_engine.not_up_info = lambda *a: {}
+    remember(scenarios, "get")
+    scenarios.for_chara = lambda ci: scenarios.get(ci.get("scenario_id") if isinstance(ci, dict) else None)
     # no player is stored here, so skip asking the save file on every race
     from app import state as state_store
     if state_store.get_state("0") is None:
@@ -233,6 +271,11 @@ def boot():
     import gc
     gc.freeze()  # what is loaded by now stays: don't walk it again and again
     gc.set_threshold(100_000, 20, 100)
+    # her goal races stay as they are at the start (chapters()): play() reads them once, "extra_races" holds what a
+    # real career ran. Stopped here, not by the look of an effect: one story hides its change in a mood branch
+    single_mode_team.switch_route_race = single_mode_team.cancel_route_race = \
+        single_mode_team.restrict_racing = lambda *a, **k: False
+    # every state copied here is plain JSON data, which marshal copies several times faster
     import marshal
     slow = copy.deepcopy
 
@@ -245,10 +288,59 @@ def boot():
     G = argparse.Namespace(s=single_mode_team, tf=training_formula, ev=single_mode_events, rating=rating_formula,
                            cond=conditions, engine=event_engine, collection=collection, pal=pal_cards)
     if os.environ.get("UMA_REGION") == "jp":
-        from app import scenarios
-        from app.scenarios.venus import impl, master, producers
+        from app.scenarios.ramen import formula as home
+        from app.scenarios.venus import formula, impl, master, producers
         G.scen, G.impl, G.M, G.prod = scenarios.get(5), impl, master, producers
+        # a career's state holds every key from its first look on: hand it out without checking them again
+        impl.state = lambda fs, _fn=impl.state: fs.get(impl.STATE_KEY) or _fn(fs)
+        impl.CE.career_salt = lambda fs, _fn=impl.CE.career_salt: (fs.get(impl.CE.STATE_KEY) or {}).get("salt") or _fn(fs)
+        impl._smt = lambda: single_mode_team
+        remember(home, "_own_effects", "_conditional_types")
+        remember(master, "spirit_id", "passive", "slot_value")
+        per_board(home, "deck", "bonds")
+        per_board(single_mode_team, "_support_card_levels")
+        # the training's gains and the goddess bonus on top both start from the same home line and energy
+        for name in ("home_line", "energy"):
+            def shared(ci, cmd, level, partners, *a, _fn=getattr(formula, name), **k):
+                memo = BOARD.get(id(ci))
+                if memo is None:
+                    return _fn(ci, cmd, level, partners, *a, **k)
+                key = (_fn, cmd, level, tuple(partners), *a[1:], *k.items())  # a[0]: the deck's levels, one per board
+                if key not in memo:
+                    memo[key] = _fn(ci, cmd, level, partners, *a, **k)
+                return memo[key]
+            setattr(formula, name, shared)
+        G.scen.hint_partners = lambda *a, _fn=G.scen.hint_partners: a[-1] if a[-1] is LATER else _fn(*a)
+    # each "!" is a random stream of its own, and only the facility trained on pays its hint: a policy known not
+    # to read them (random, "targets", "rating") has them rolled for that facility alone (training_hints)
+    G.hinting = single_mode_team._hinting_partners
+    single_mode_team._hinting_partners = lambda ci, turn, partners: (
+        G.hinting(ci, turn, partners) if P_NOW.get("model") or ci["scenario_id"] not in (1, 5)
+        or P_NOW.get("objective") not in (None, "targets", "rating") else LATER)
+    remember(single_mode_team, "_skill_hint_chance")
+    per_board(single_mode_team, "_deck_support_card_levels", "career_seed")
     return G
+
+
+LATER = ...  # a facility's tips_event_partner_array not rolled yet; len() of it fails, so no policy can misread it
+BOARD: dict = {}  # {id(trainee), id(save): {function: result}} while options() builds a board, else empty
+
+
+def per_board(mod, *names) -> None:
+    """speed only: the server asks for the deck, its bonds, its cards' levels again at every facility. Nothing they
+    read moves while one board is built, so each answer is kept until options() returns."""
+    def wrap(fn):
+        def once(who):
+            memo = BOARD.get(id(who))
+            if memo is None:
+                return fn(who)
+            try:
+                return memo[fn]
+            except KeyError:
+                return memo.setdefault(fn, fn(who))
+        return once
+    for name in names:
+        setattr(mod, name, wrap(getattr(mod, name)))
 
 
 # --- career state ------------------------------------------------------------
@@ -257,6 +349,7 @@ SPARK_GROUP = {"speed": 1, "stamina": 2, "power": 3, "guts": 4, "wit": 5, "turf"
                "front": 21, "pace": 22, "late": 23, "end": 24, "short": 31, "mile": 32, "middle": 33, "long": 34}
 
 
+@functools.lru_cache(maxsize=None)
 def spark_id(text, card: int) -> int:
     """'speed 3' / 'unique 2' / 'skill 200332 1' / 1003 -> a succession_factor id (group * 100 + stars)."""
     from app import master_data
@@ -284,10 +377,27 @@ def lineage(cfg: dict) -> dict:
     roster = {}
     for i, p in enumerate(cfg.get("parents") or (), 1):
         roster[i] = {"trained_chara_id": i, "card_id": int(p["card"]), "factor_info_array": member(p),
+                     "win_saddle_id_array": list(p.get("wins") or ()),  # G1s won in common raise affinity
                      "succession_chara_array": [{"position_id": pos, "card_id": int(g["card"]),
-                                                 "factor_info_array": member(g)}
+                                                 "factor_info_array": member(g),
+                                                 "win_saddle_id_array": list(g.get("wins") or ())}
                                                 for pos, g in zip((10, 20), p.get("grandparents") or ())]}
     return roster
+
+
+def use_parents(cfg: dict) -> dict:
+    """Make the server read the sim's parents instead of a save's collection (in this process)."""
+    roster = lineage(cfg)
+    G.s._roster_by_trained_id = lambda viewer_id: roster
+    return roster
+
+
+def stage(st: dict, name: str) -> None:
+    """Common random numbers: every part of every turn gets its own random stream, so two policies on one
+    seed meet the same boards, events and races again after they have played differently."""
+    if "seed" in st:
+        random.seed(f"{st['seed']}|{st['ci']['turn']}|{name}")
+
 
 def new_career(cfg: dict) -> dict:
     s = boot().s
@@ -297,7 +407,7 @@ def new_career(cfg: dict) -> dict:
         sys.exit(f"trainee card {card} not found in master.mdb (try --find-card)")
     deck = [d if isinstance(d, list) else [d, 4] for d in cfg["deck"]]
     scenario = int(cfg.get("scenario", 1))
-    ci = {"card_id": card, "chara_id": card // 100, "rarity": int(cfg.get("stars", 3)), "scenario_id": scenario, "start_time": str(random.random()), "turn": 1, "vital": 100, "max_vital": 100,
+    ci = {"card_id": card, "chara_id": card // 100, "rarity": int(cfg.get("stars", 3)), "talent_level": int(cfg.get("awakening", 5)), "scenario_id": scenario, "start_time": str(random.random()), "turn": 1, "vital": 100, "max_vital": 100,
           "motivation": 3, "fans": 1, "skill_point": START_SP if scenario == 5 else 0, "skill_array": [], "chara_effect_id_array": [],
           "support_card_array": [{"position": i + 1, "support_card_id": int(sid), "limit_break_count": lb,
                                   "exp": 10 ** 9} for i, (sid, lb) in enumerate(deck)],
@@ -313,8 +423,7 @@ def new_career(cfg: dict) -> dict:
     s._grant_unique_skill(ci)
     s._init_bonds(ci)
     s._apply_initial_stats(ci)
-    roster = lineage(cfg)
-    s._roster_by_trained_id = lambda viewer_id: roster  # the sim's parents instead of a save's collection
+    roster = use_parents(cfg)
     start = {f"succession_trained_chara_id_{i}": i for i in roster}
     s._apply_inheritance(ci, 0, start)
     # The career as the server stores it: full_state[STATE_KEY]["data"] holds chara_info,
@@ -327,28 +436,50 @@ def new_career(cfg: dict) -> dict:
             "fails": 0, "rests": 0, "outings": 0, "infirmary": 0, "events": 0, "rainbows": 0,
             "trained": {b: 0 for b in (101, 105, 102, 103, 106)}, "races": [], "sprace": [], "gm_won": None,
             "wisdom_log": [], "hints": 0, "bought": [], "sp_spent": 0, "start": start, "sparks": 0,
-            "cfg": cfg, "ancestor": 0, "passion_turns": 0, "goals": set()}
+            "cfg": cfg, "ancestor": 0, "passion_turns": 0, "goals": set(), "chapters": set()}
 
 
 def rating(ci: dict) -> int:
-    return boot().rating.get_rating([ci[k] for k in STATS])
+    return _rating(tuple([ci[k] for k in STATS]))
+
+
+@functools.lru_cache(maxsize=4096)  # the same trainee is rated again for every option and event choice
+def _rating(stats: tuple) -> int:
+    return boot().rating.get_rating(stats)
 
 
 def options(st: dict, dist=None) -> list:
     """The turn's enabled commands exactly as the server builds the training screen."""
+    global FS_NOW
+    ci, fs = st["ci"], st["fs"]
+    FS_NOW = fs if GM else None
+    if GM:
+        G.scen.settle(fs, ci)  # the fragment table empties on the command after a wisdom
+        if ci["turn"] in st["goals"]:  # a goal race's screen is locked, its facilities empty: only its offers count
+            st.get("salt") or random.getrandbits(30)
+            G.impl.roll_offers(fs, ci, ci["turn"], [{"command_type": 1, "command_id": c} for c in st["trained"]])
+            return []
+    BOARD.update({id(ci): {}, id(fs): {}})
+    try:
+        return _options(st, dist)
+    finally:
+        BOARD.clear()
+
+
+def _options(st: dict, dist) -> list:
     s = G.s
     ci, turn = st["ci"], st["ci"]["turn"]
     fs = st["fs"] if GM else None  # with full_state the scenario's own preview hooks run
-    if GM:
-        G.scen.settle(fs, ci)  # the fragment table empties on the command after a wisdom
-    dist = dist or s._roll_distribution(ci, turn, salt=random.getrandbits(30), full_state=fs)
+    dist = dist or s._roll_distribution(ci, turn, salt=st.get("salt") or random.getrandbits(30), full_state=fs)
     cmds = s._build_training_command_info(
         ci, [], dist, turn=turn, facility_levels=s._facility_levels(st["cd"]), camp=s._is_camp_turn(turn),
         support_card_levels=s._deck_support_card_levels(ci), full_state=fs)
     st["cd"]["home_info"]["command_info_array"] = cmds  # the screen trained from (hint reveals read it)
     if GM:
         # Rolls this turn's goddess bonus line + fragment offers; exec_command pays the bonus on top.
+        G.impl.state(fs)["preview"] = {}  # last turn's: nobody asks here whether the new one differs
         G.scen.command_info(fs, ci, cmds)
+        OFFERS[:] = (G.impl.state(fs).get("offers") or {}).get("rows") or []
         for c in cmds:
             if c["command_type"] == 1:
                 c["screen_params"] = c["params_inc_dec_info_array"]  # what home_info shows (MQA logs this)
@@ -413,7 +544,8 @@ def apply(st: dict, cmd: dict) -> str:
             if base == 106:
                 ci["vital"] = min(ci["max_vital"], ci["vital"] + 5)
             else:
-                ev.resolve_failure(ci, fail >= 80, 1, s._COMMAND_TRAINED_STAT[base])
+                worst = ev.roll_fail_event(fail, False, ci["scenario_id"]) in ev.WORST_FAIL_EVENTS
+                ev.resolve_failure(ci, worst, 1, s._COMMAND_TRAINED_STAT[base])
             return "FAILED"
         st["rainbows"] += is_rainbow(ci, cmd)
         g = gains_of(cmd)
@@ -422,7 +554,7 @@ def apply(st: dict, cmd: dict) -> str:
         ci["skill_point"] += g["sp"]
         ci["vital"] = max(0, min(ci["max_vital"], ci["vital"] + g["energy"]))
         for p in partners:
-            s._set_bond(ci, p, min(100, s._bond_of(ci, p) + s.training_bond_gain(sids[p])))
+            s._set_bond(ci, p, min(100, s._bond_of(ci, p) + G.cond.bond_gain(ci, s.training_bond_gain(sids[p]))))  # +2 while Charming
         st["card_trained"] = st.get("card_trained") or any(sids[p] == 30137 for p in partners)
         if GM:  # fragment + facility points (GM levels facilities from points, not training count)
             G.scen.award_training_gains(st["fs"], ci, {"current_turn": ci["turn"], "command_type": 1,
@@ -549,6 +681,13 @@ def support_event(st: dict, P: dict, after_race: bool = False):
     """Maybe fire one support-card event (the server's own roll), taking the best choice."""
     s, engine = G.s, G.engine
     ci = st["ci"]
+    if not GM:
+        after_race = False  # Global rolls the same after a race
+        turn = ci["turn"] + 1
+        own = [h for h in s._roll_chara_random({**ci, "turn": turn}, st["fired"]) if h and h[0][0] % 1000 != 523]
+        if own or turn in s._CALENDAR_TURNS[ci["scenario_id"]]:
+            st["fired"] |= {random.choice(h)[0] for h in own}
+            return None  # her own story or the career's took the turn (its reward is not modelled)
     if after_race and random.random() >= s._POST_RACE_SUPPORT_CHANCE:
         return None
     st["fs"][engine.FIRED_EVENTS_KEY] = list(st["fired"])
@@ -560,18 +699,49 @@ def support_event(st: dict, P: dict, after_race: bool = False):
     card, story_id, title, event, _ = hit
     st["fired"].add(story_id)
     st["events"] += 1
+    return f"event: {title} ({best_choice(st, P, event, card)})"
+
+
+def best_choice(st: dict, P: dict, event: dict, card: int | None) -> str:
+    """Resolve an event with its most valuable choice (each one tried on a copy)."""
+    engine, ci = G.engine, st["ci"]
     n = max(1, len(event.get("choices") or ()))
-    best, best_v = 1, None
-    for i in range(1, n + 1):  # try each choice on a copy; keep the most valuable
+    best, best_v, tips = 1, None, tip_levels(ci)
+    for i in range(1, n + 1) if n > 1 else ():
         trial = copy.deepcopy(ci)
-        engine.apply_choice(trial, event, i, source_card_id=card, full_state=copy.deepcopy(st["fs"]))
-        v = (rating(trial) - rating(ci) + P.get("sp", 0.3) * (trial["skill_point"] - ci["skill_point"])
-             + 0.5 * (trial["vital"] - ci["vital"]) + 15 * (trial["motivation"] - ci["motivation"])
-             + P.get("hint_v", 8) * hint_gain(tip_levels(ci), tip_levels(trial)))
+        # all a choice writes in the save is that a card's chain ended
+        save = {**st["fs"], engine.CHAIN_ENDED_KEY: list(st["fs"].get(engine.CHAIN_ENDED_KEY) or ())}
+        engine.apply_choice(trial, event, i, source_card_id=card, full_state=save)
+        if P.get("objective") == "value":
+            v = (state_value(trial, P) - state_value(ci, P)
+                 + weights(ci["turn"] + 1, P)[0][VNAMES.index("hint")] * hint_gain(tips, tip_levels(trial)))
+        else:
+            v = (rating(trial) - rating(ci) + P.get("sp", 0.3) * (trial["skill_point"] - ci["skill_point"])
+                 + 0.5 * (trial["vital"] - ci["vital"]) + 15 * (trial["motivation"] - ci["motivation"])
+                 + P.get("hint_v", 8) * hint_gain(tips, tip_levels(trial)))
         if best_v is None or v > best_v:
             best, best_v = i, v
     engine.apply_choice(ci, event, best, source_card_id=card, full_state=st["fs"])
-    return f"event: {title} (choice {best}/{n})"
+    return f"choice {best}/{n}"
+
+
+def chapters(st: dict, P: dict, turn: int):
+    """The trainee's own story chapters due on `turn`, paid as the server pays them: 50 trainees' real
+    careers played 1211 of 1211 on these turns, about +32 stats a career (24 to 57 by trainee). And her fan or
+    grade goal whose deadline was the turn before: 138 of 138 real ones were met and paid then."""
+    from app import career_branches
+    s, ci = G.s, st["ci"]
+    if any(g[0] == turn - 1 and g[2] in (2, 3) for g in s._route_all_goals(tuple(ci["route_race_id_array"]))):
+        pay(st, [{"type": k, "value": f"+{s._scale_race_reward(v, ci, st['fs'])}"}
+                 for k, v in (("all_stats", s._GOAL_CLEAR_STATS), ("skill_points", s._GOAL_CLEAR_SP))])
+    for story, due in career_branches.chapter_stories(ci["chara_id"]):
+        # ponytail: a chapter that needs an earlier choice or race story is skipped (nothing here records those),
+        # and one that changes the goal races pays without the change (boot() stops it)
+        if due == turn and career_branches.gate_met(story, st["chapters"], {}):
+            st["chapters"].add(story)
+            event = G.engine.resolve(story, G.engine.event_title(story), ci["card_id"])
+            if event and event.get("choices"):
+                best_choice(st, P, {"choices": event["choices"]}, None)  # no support card's story: no card's or Byerley's bonus
 
 
 def finish_of(r: dict | None, pid) -> int:
@@ -581,12 +751,55 @@ def finish_of(r: dict | None, pid) -> int:
     return r["player_finish_order"]
 
 
+GOAL_RACES = 3  # runs of a goal race under strict goals, for the chance of losing it (one when the first is won)
+FINAL_TRIES = 4  # a lost GM final is run again (alarm clocks); no recorded career needed more tries
+
+
+def clocks(st: dict) -> int:
+    """Alarm-clock retries of a lost goal race: career.json "clocks" (default 1; at most GOAL_RACES - 1).
+    Real 103102 careers: 0 of 104 ended on a lost goal."""
+    return min(GOAL_RACES - 1, int(st["cfg"].get("clocks", 1)))
+
+
+def end_score(st: dict) -> int:
+    """The rank score of the career if it ended here, with its SP spent."""
+    trial = copy.deepcopy(st)
+    buy_skills(trial, P_NOW, final=True)
+    return rank_score(trial["ci"])
+
+
+def rank_score(ci: dict) -> int:
+    return rating(ci) + round(skill_points(ci["skill_array"], ci))
+
+
+EVOLVE_RATE = 62 / 70  # real Grand Masters finishes (165): a trainee's own awakening gold evolved when she had it
+
+
+@functools.lru_cache(maxsize=None)
+def evolutions(card: int) -> dict:
+    """{her own gold: the skill it evolves into at the finish screen}, awakening Lv5 (JP only)."""
+    from app import master_data
+    if not GM:
+        return {}
+    return {int(r["base"]): int(r["skill_id"]) for r in master_data.query(
+        "SELECT a.skill_id AS base, d.skill_id FROM skill_upgrade_description d JOIN available_skill_set a "
+        "ON a.available_skill_set_id=d.card_id AND a.need_rank=d.rank JOIN skill_data s ON s.id=a.skill_id "
+        "WHERE d.card_id=? AND d.rank<=5 AND s.rarity=2", (card,))}
+
+
+def skill_points(skills, ci: dict) -> float:
+    """The game's skill part of the rank score, own golds at their expected value after evolution."""
+    score, evo = G.rating.get_skill_score, evolutions(ci["card_id"])
+    ids = [x["skill_id"] if isinstance(x, dict) else x for x in skills]
+    return SKILL_RATIO * (score(skills, ci) + EVOLVE_RATE * sum(score([evo[i]], ci) - score([i], ci) for i in ids if i in evo))
+
+
 def race_turn(st: dict, row: tuple, sim_races: bool) -> str:
     """A mandatory goal race: the real NPC field and race engine, then the goal check."""
     s = G.s
     ci = st["ci"]
     turn, _, _, need = row
-    extra = (st.get("extra_races") or {}).get(turn)  # an optional race as a real career ran it: (program, placing)
+    extra = (st.get("extra_races") or {}).get(turn)  # a race off her route as a real career ran it: (program, placing, goal?)
     race = {"program_id": extra[0], "race_instance_id": 0} if extra else s._race_for_turn(ci, turn, st["history"])
     if race is None:
         return "no race"
@@ -597,8 +810,31 @@ def race_turn(st: dict, row: tuple, sim_races: bool) -> str:
     if extra:
         rank = extra[1] or 1
     elif sim_races:
-        rank = finish_of(s._simulate_career_race(ci, 0, race["race_instance_id"], program_id=pid,
-                                                 with_happy_meek=finals == 3), pid)
+        ranks = []
+        if GM and G.M.is_special_program(pid):
+            need = 0  # losing the GM final ends nothing: it is paid less (gm_final_rewards)
+        final = GM and G.M.is_special_program(pid)
+        for k in range(FINAL_TRIES if final else GOAL_RACES if need and STRICT_GOALS else 1):
+            stage(st, f"race{k}")
+            ranks.append(finish_of(s._simulate_career_race(ci, 0, race["race_instance_id"], program_id=pid,
+                                                           with_happy_meek=finals == 3), pid))
+            if ranks[-1] == 1 if final else need and ranks[0] <= need and clocks(st):
+                break  # a retry follows only a loss: see `out`
+        rank = ranks[-1] if final else ranks[0]
+        lost = sum(r > need for r in ranks) if need else 0
+        if lost and STRICT_GOALS:
+            # Expected value instead of one coin flip: the career goes on, its score weighted by the chance
+            # that not every try (1 + the config's "clocks" retries) loses: the first try lost (0 or 1 here)
+            # times the share of ways to pick the retries from the other runs that lose too. Unbiased, the
+            # runs being independent. Without retries, the share of all runs lost.
+            out = 1.0
+            for j in range(min(1, clocks(st)), 1 + clocks(st)):
+                out *= max(0, lost - j) / (len(ranks) - j)
+            st["lost_score"] = st.get("lost_score", 0) + st.get("alive", 1.0) * out * end_score(st)
+            st["alive"] = st.get("alive", 1.0) * (1 - out)
+            if out < 1:
+                rank = next((r for r in ranks if r <= need), need)
+        stage(st, "reward")
     st["history"].append({"program_id": pid, "turn": turn, "result_rank": rank})
     st["races"].append((turn, race.get("story_name") or f"finals {finals}", rank, need))
     if GM:
@@ -615,7 +851,12 @@ def race_turn(st: dict, row: tuple, sim_races: bool) -> str:
         note = f"LOST goal: {rank} (needed top {need}) -- career continues"
     else:
         note = f"placed {rank}"
-    reward = s._race_reward_for(ci, pid, finals, rank)
+    if extra and not any(extra[2:]):  # not a goal: one random stat, SP, a chance of a hint, and energy
+        st["fs"].setdefault(G.ev.UNLOCKED_NPCS_KEY, [[s._ETSUKO_TARGET, s._ETSUKO_CHARA]])  # in from the debut on
+        # the first option: -15 energy for a win, what the two outcomes (-20 and -5) cost on average
+        G.engine.apply_choice(ci, s._voluntary_race_event(st["fs"], ci, pid, rank)[1], 1, full_state=st["fs"])
+        return note
+    reward = s._race_reward_for(ci, pid, finals, rank, st["fs"] if GM else None)  # Darley's wisdom: +35%
     n = 5 if finals else s._GOAL_RACE_STAT_COUNT.get(s._race_grade_of(pid), s._GOAL_RACE_STAT_COUNT_DEFAULT)
     for k in random.sample(STATS, n):
         ci[k] = min(ci[f"max_{k}"], ci[k] + reward["stats"])
@@ -676,10 +917,10 @@ def gm_upkeep(st: dict, sim_races: bool) -> list:
     for due in vs["due"]:
         impl.add_fragment(fs, int(due["spirit_id"]), int(due["count"]))
     vs["due"] = []
-    if int(vs.get("card003_due") or 0) == turn:  # ponytail: the player's goddess pick is random here
+    if int(vs.get("card003_due") or 0) == turn:
         vs["card003_due"] = 0
         ev = G.prod.card_training_event(fs, ci, turn)
-        i = random.randrange(3)
+        i = M.GODDESSES.index(target_goddess(vs, turn))  # as MQA picks
         pay(st, [e for e in ev.choices[i].effects if not e["type"].startswith("venus_")])
         impl.add_fragment(fs, M.spirit_id(M.GODDESSES[i], random.randint(1, 6)), 1)
         if ev.payload.get("variant") == "c":
@@ -706,29 +947,73 @@ def gm_upkeep(st: dict, sim_races: bool) -> list:
     return notes
 
 
-def wisdom_check(st: dict, P: dict, dist):
+def target_goddess(vs: dict, turn: int) -> int:
+    """Whose wisdom to build next (MQA's grandmasters.target_goddess): Godolphin to Lv3 in junior year, then
+    the goddess furthest below the year's level; Darley first in the 8 turns before the year's race."""
+    D, GO, B = G.M.GODDESSES
+    held = G.impl.slot(vs, G.M.WISDOM_SLOT)
+    lv = {g: G.impl.level(vs, g) + bool(held and held[0] == g) for g in (D, GO, B)}
+    year = min(4, (turn - 1) // 24 + 1)
+    if year == 4:
+        low = [g for g in (B, GO, D) if lv[g] < 3]
+        return min(low, key=lv.get) if low else D
+    goal = {1: {D: 1, GO: 3, B: 1}}.get(year) or {g: year for g in lv}
+    need = {g: goal[g] - lv[g] for g in lv}
+    if year == 1 and need[GO] > 0:
+        return GO
+    red = year * 24 - turn <= 8
+    if max(need.values()) <= 0 or (red and need[D] > 0 and not (held and held[0] == D)):
+        return D
+    return max((D, GO, B) if red else (GO, D, B) if year == 1 else (B, GO, D), key=need.get)
+
+
+def steer_value(vs: dict, turn: int, spirit: int, count: int) -> float:
+    """How much a fragment does for the wanted wisdom, 0..1+: slots 1 and 5 name its two candidates, the
+    other slots only settle which of the two wins."""
+    if G.M.goddess_of(spirit) != target_goddess(vs, turn):
+        return 0.0
+    n = G.impl.fragments_held(vs)
+    first, fifth = (G.M.goddess_of(x[0]) if x else 0 for x in (G.impl.slot(vs, 1), G.impl.slot(vs, 5)))
+    rest = 0.0 if first and first == fifth else 0.25
+    return sum(1.0 if k in (1, 5) else rest for k in range(n + 1, min(8, n + count) + 1))
+
+
+def wisdom_check(st: dict, P: dict, race: bool = False):
     """A ready wisdom: use it now or hold it? Returns (options for the turn, note)."""
+    global FS_NOW
     impl, ci = G.impl, st["ci"]
-    opts = options(st, dist)
+    G.scen.settle(st["fs"], ci)  # as options() does, before asking whether one is ready
     vs = impl.state(st["fs"])
+    first, now = "wisdom_since" not in st, race or P.get("random") or P.get("wisdom") == "asap"
+    if impl.wisdom_ready(vs) and now and (P.get("random") or not first or impl.slot(vs, G.M.WISDOM_SLOT)[0] != G.M.BYERLEY):
+        opts = []  # used whatever the board shows, and the board after it is the one to play: don't build two
+        st.get("salt") or random.getrandbits(30)
+    else:
+        opts = options(st)
     if not impl.wisdom_ready(vs):
         return opts, None
     st.setdefault("wisdom_since", ci["turn"])
-    use = P.get("random") or P.get("wisdom") == "asap" or ci["turn"] - st["wisdom_since"] >= P["wisdom_hold"]
+    if first and not P.get("random") and impl.slot(vs, G.M.WISDOM_SLOT)[0] == G.M.BYERLEY and (
+            race or choose(ci, opts, {**P, "prev_mood": st.get("prev_mood", 0)})["command_type"] != 1):
+        return opts, None  # Byerley's effect needs a training: wait one turn for it, as MQA does
+    use = now or ci["turn"] - st["wisdom_since"] >= P["wisdom_hold"]
     if not use:  # try it on a copy: does the wisdom's one-turn effect make this turn better?
-        trial = copy.deepcopy(st)
+        held, trial = turn_value(ci, opts, P), copy.deepcopy(st)
         impl.use_wisdom(trial["fs"], trial["ci"], ci["turn"])
-        use = turn_value(trial["ci"], options(trial, dist), P) - turn_value(ci, opts, P) >= P["wisdom_min"]
+        use = turn_value(trial["ci"], options(trial), P) - held >= P["wisdom_min"]
+        FS_NOW = st["fs"]  # options(trial) left the copy's
     if not use:
         return opts, None
     g = impl.use_wisdom(st["fs"], ci, ci["turn"])
     st.pop("wisdom_since")
     st["wisdom_log"].append((ci["turn"], g))
-    return options(st, dist), f"wisdom: goddess {g} -> levels {dict(vs['levels'])}"
+    return options(st), f"wisdom: goddess {g} -> levels {dict(vs['levels'])}"
 
 
 def turn_value(ci: dict, opts: list, P: dict) -> float:
     pick = choose(ci, opts, P)
+    if P["objective"] == "value":  # the energy and mood a wisdom of Darley's gives at once count too
+        return state_value(ci, P) + value(ci, pick, P)
     return value(ci, pick, P) if pick["command_type"] == 1 else 0.0
 
 
@@ -741,7 +1026,7 @@ def inspiration(st: dict):
     if not roll:
         return None
     s._apply_inspiration(ci, roll, st["fs"])
-    n = sum(len(f["factor_info_array"]) for f in roll["factors"])
+    n = sum(1 for f in roll["factors"] for x in f["factor_info_array"] if x["factor_id"] // 100 > 5)  # non-blue: blues nearly always fire
     st["sparks"] += n
     eff = ", ".join(f"{e['type']} {e.get('skill_id', '')}+{e['value']}".replace(" +", "+") for e in roll["effects"])
     return (f"inspiration: {n} sparks{' (gold)' if roll['gold'] else ''}: {eff or 'nothing'}"
@@ -751,9 +1036,22 @@ def inspiration(st: dict):
 
 # --- skills --------------------------------------------------------------------
 
+def roll_marks(st: dict, cid: int) -> None:
+    """The '!' marks of one facility, if options() left them for LATER. The career's seeds give them and the screen
+    has shown them: whatever gives the career another future (a rollout) rolls them first."""
+    ci = st["ci"]
+    cmd = next(c for c in st["cd"]["home_info"]["command_info_array"] if c["command_id"] == cid)
+    if cmd["tips_event_partner_array"] is LATER:
+        partners = cmd["training_partner_array"]
+        hinting = G.hinting(ci, ci["turn"], partners)
+        cmd["tips_event_partner_array"] = G.scen.hint_partners(
+            st["fs"], ci, G.s._CAMP_BASE_BY_ID.get(cid, cid), partners, hinting) if GM else hinting
+
+
 def training_hints(st: dict, cid: int) -> None:
     """The support cards' '!' hints on the facility just trained (_build_hint_reveals)."""
     s, ci, fs = G.s, st["ci"], st["fs"]
+    roll_marks(st, cid)
     reveals = s._build_hint_reveals(ci, fs[s.STATE_KEY], cid, ci["turn"])
     if GM:
         reveals = G.scen.hint_reveals(fs, ci, cid, reveals)
@@ -815,8 +1113,9 @@ def skill_worth(ci: dict, sid: int, style: int, P: dict) -> float:
         table = measured_table()
         if sid in table:
             return table[sid]
-        if table:
+        if table:  # the heuristic's scale is far more generous: don't rank the two against each other
             MISSES.add(sid)
+            return 0.0
     return skill_guess(ci, sid, style, P)
 
 
@@ -855,30 +1154,55 @@ def _skill_guess(sid: int, style: int, short: bool, apt: tuple) -> float:
     return v
 
 
+@functools.lru_cache(maxsize=None)
+def skill_cost(sid: int, hint: int, conds: tuple) -> int:
+    """The server's price of a skill at a hint level, under the trainee's conditions."""
+    r = skill_row(sid)
+    return G.s._skill_purchase_cost(sid, {(r["group_id"], r["rarity"]): hint}, conds)
+
+
+@functools.lru_cache(maxsize=None)
+def _rank_points(skills: tuple, fit: tuple) -> float:
+    return skill_points(skills, dict(fit))
+
+
+@functools.lru_cache(maxsize=None)
+def _tiers_below(sid: int, hint1: int, hint2: int, conds: tuple, have: tuple) -> int:
+    """SP for the tiers of sid's group above `have` (the best one owned) and below sid: a double-o or gold
+    comes with every tier below it not owned yet (real: Crescent Gale = 150 + 130 + 140). hint1 / hint2 are
+    the hint levels of the group's o / oo tiers, which set their price."""
+    r = skill_row(sid)
+    group = r["group_id"]
+    return sum(skill_cost(x, (hint1, hint2)[skill_row(x)["rarity"] - 1], conds)
+               for x in {*tip_skills(group, 1), *tip_skills(group, 2)} if have < tier(skill_row(x)) < tier(r))
+
+
 def shop(ci: dict, P: dict, style: int) -> list:
     """[(skill_id, total SP cost, marginal worth, [skills it replaces])] on sale now."""
-    s = G.s
     owned = {x["skill_id"] for x in ci.get("skill_array") or ()}
     tips = {(t["group_id"], t["rarity"]): t.get("level", 0) for t in ci.get("skill_tips_array") or ()}
     ids = {sid for (g, rar) in tips for sid in tip_skills(g, rar)}
-    ids |= set(awakening_skills(ci["card_id"], int(P.get("awakening", 5))))
-    conds = ci.get("chara_effect_id_array") or ()
-    out = []
+    ids |= set(awakening_skills(ci["card_id"], min(int(P.get("awakening", 5)), ci["talent_level"])))
+    if not P.get("own_golds", 1):
+        ids -= set(evolutions(ci["card_id"]))
+    conds = tuple(ci.get("chara_effect_id_array") or ())
+    cost_of = lambda r: skill_cost(r["id"], tips.get((r["group_id"], r["rarity"]), 0), conds)  # noqa: E731
+    fit = tuple([(k, ci.get(k)) for k in ("card_id", "rarity", *G.rating._APTITUDE_TAGS.values())])  # all a skill's points read
+    out, mine = [], {}
+    for x in owned:
+        mine.setdefault((skill_row(x) or {}).get("group_id"), []).append(x)
     for sid in ids - owned:
         r = skill_row(sid)
         if not r or r["group_rate"] <= 0:
             continue
-        group = [x for x in owned if (skill_row(x) or {}).get("group_id") == r["group_id"]]
+        group = mine.get(r["group_id"], [])
         if any(tier(skill_row(x)) >= tier(r) for x in group):
             continue  # already own this or better
-        cost = s._skill_purchase_cost(sid, tips, conds)
-        if tier(r) > (1, 1) and not group:  # double-o / gold need the o bought first
-            base = next((x for x in sorted(tip_skills(r["group_id"], 1), key=lambda x: tier(skill_row(x)))), None)
-            if base and base != sid:
-                cost += s._skill_purchase_cost(base, tips, conds)
+        have = max((tier(skill_row(x)) for x in group), default=(0, 0))
+        cost = cost_of(r) + _tiers_below(sid, tips.get((r["group_id"], 1), 0), tips.get((r["group_id"], 2), 0), conds, have)
         worth = skill_worth(ci, sid, style, P) - max((skill_worth(ci, x, style, P) for x in group), default=0)
         # its rank-score points (the game's count: SKILL_RATIO x grade_value), in stat-point equivalents
-        worth += P.get("rank_w", 0) * SKILL_RATIO * (G.rating.get_skill_score([sid], ci) - G.rating.get_skill_score(group, ci))
+        worth += P.get("rank_w", 0) * (_rank_points((sid,), fit) - _rank_points(tuple(group), fit))
         out.append((sid, cost, worth, group))
     return out
 
@@ -972,7 +1296,8 @@ def race_time(ci: dict, pid: int, seed: int) -> float:
     race_exact_engine.adapt_result = unclamped
     random.seed(seed)
     try:
-        r = s._simulate_career_race(ci, 0, instance, program_id=pid)
+        # start_time seeds the field and the weather: vary them with the seed, reproducibly
+        r = s._simulate_career_race({**ci, "start_time": f"ref{seed}"}, 0, instance, program_id=pid)
     finally:
         race_simulator._display_times, race_exact_engine.adapt_result = display, adapt
         random.setstate(keep)
@@ -1030,7 +1355,7 @@ def skill_universe(cfg: dict, ci: dict, style: int) -> list:
     found |= spark_skills(cfg)
     if GM:
         found.update(x for pair in G.prod.LEGACY_SKILLS.values() for x in pair)
-        found.add(G.prod.GOOD_GROUND)
+        found.update((G.prod.FINAL_GOLD, G.prod.CUP_GOLD))
         found.update(G.impl.style_hints(ci, style, 999, random.Random(0)))
     out = set()
     for sid in found:
@@ -1048,6 +1373,13 @@ def measured_table() -> dict:
     return {int(k): v for k, v in json.loads(Path(path).read_text(encoding="utf-8"))["values"].items()}
 
 
+def code_key() -> str:
+    """Changes with the simulator, the learned player's table, the server's career code or the race engine: cached
+    results die with it."""
+    files = [Path(__file__), VALUE_FILE, *sorted((SERVER / "app").rglob("*.py")), *sorted(SERVER.glob("race_exact_rs/target/release/race_exact_rs*"))]
+    return hashlib.sha1("".join(f"{f.name}{f.stat().st_size}{f.stat().st_mtime_ns}" for f in files if f.is_file()).encode()).hexdigest()[:10]
+
+
 def measure_skills(cfg: dict, races: int, workers: int) -> None:
     """Measure every skill the career can be offered in the real race engine (cached), and
     point skill_worth -- in this process and the workers -- at the table."""
@@ -1056,7 +1388,7 @@ def measure_skills(cfg: dict, races: int, workers: int) -> None:
     style = G.s._player_running_style({}, ref)
     key = json.dumps([os.environ.get("UMA_REGION", "global"), cfg["trainee"], cfg.get("stars", 3), cfg["deck"],
                       cfg.get("parents"), (cfg.get("policy") or {}).get("awakening", BASE["awakening"]),
-                      programs, [ref[k] for k in STATS], races, "probes-v3"], sort_keys=True)
+                      programs, [ref[k] for k in STATS], races, "probes-v4", code_key()], sort_keys=True)
     path = Path(os.environ["UMA_DATA_ROOT"]) / f"skill_values_{hashlib.sha1(key.encode()).hexdigest()[:12]}.json"
     if path.exists():
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -1101,27 +1433,26 @@ def measure_skills(cfg: dict, races: int, workers: int) -> None:
 
 def value(ci: dict, cmd: dict, P: dict) -> float:
     """Expected worth of a training option, in rating points."""
+    if P["objective"] == "value":
+        return option_value(ci, cmd, P)
     g = gains_of(cmd)
     if P["objective"] == "rating":
-        after = dict(ci)
-        for k in STATS:
-            after[k] = min(ci[f"max_{k}"], ci[k] + g.get(k, 0))
-        v = rating(after) - rating(ci)
+        v = _rating(tuple([min(ci["max_" + k], ci[k] + g.get(k, 0)) for k in STATS])) - rating(ci)
     else:
         v = 0.0
         for k in STATS:
             room = max(0, P["targets"][k] - ci[k])
             gain = g.get(k, 0)
             v += P["weights"][k] * (min(gain, room) + 0.25 * max(0, gain - room))
-    room = P.get("pre_sta", 0) * max((m for t, m in STA_GOALS if t >= ci["turn"]), default=0) - ci["stamina"]
-    if room > 0:
+    if P.get("pre_sta") and (room := P["pre_sta"] * max((m for t, m in STA_GOALS if t >= ci["turn"]), default=0)
+                             - ci["stamina"]) > 0:
         v += P.get("pre_sta_w", 2) * min(g.get("stamina", 0), room)
     v += P["sp"] * g["sp"]
     if ci["turn"] <= P["bond_until"]:
         sids = _pos_to_sid(ci)
-        v += P["bond"] * sum(min(7, 80 - G.s._bond_of(ci, p)) / 7
-                             for p in cmd["training_partner_array"] if p in sids and G.s._bond_of(ci, p) < 80)
-    if GM and (P.get("frag") or P.get("frag_g")):
+        v += P["bond"] * sum([min(7, 80 - b) / 7 for p in cmd["training_partner_array"]
+                              if p in sids and (b := G.s._bond_of(ci, p)) < 80])
+    if GM and (P.get("frag") or P.get("frag_g") or P.get("steer")):
         v += frag_value(cmd, P)
     p = cmd["failure_rate"] / 100
     return (1 - p) * v - p * P["fail_cost"]
@@ -1132,13 +1463,207 @@ def frag_value(cmd: dict, P: dict) -> float:
     base = G.s._CAMP_BASE_BY_ID.get(cmd["command_id"], cmd["command_id"])
     for r in OFFERS:
         if r[0] == 1 and r[1] == base:
-            return (1 + r[3]) * (P.get("frag", 0) + (P.get("frag_g") or {}).get(str(G.M.goddess_of(r[2])), 0))
+            return (1 + r[3]) * (P.get("frag", 0) + (P.get("frag_g") or {}).get(str(G.M.goddess_of(r[2])), 0)) \
+                + P.get("steer", 0) * STEER.get(base, 0.0)
     return 0.0
+
+
+# --- the learned player ("objective": "value") -------------------------------------------------
+# An option is scored by the change it is expected to make to a learned value of the state: weight x feature,
+# summed over VNAMES. The weights (tools/gm_value.json) were fitted by regressing the final rank score of
+# simulated careers (21 real decks, every trainee) on the state at the start of each turn. The fit's weights
+# drift over the career, but one round number each for all 78 turns plays as well (+80 +- 77, 408 pairs): the
+# file is that table, short enough for a bot to follow. In rank points: SP 2.2 each; energy 6.5 a point below
+# 50, 4 below 75, 2 above; a mood level 170; a bond point 4 up to the rainbow (80), the goddess card's 6 up to
+# 100; a fragment 22, but the one that completes the eight -58 (a held wisdom blocks new offers); a facility
+# level point 5/3/4/5/10 (Speed..Wit) until Lv5; a hint level 11; a goddess outing 40 for using one up. A stat
+# point is worth .7/.7/.7/1/.8 of the rank-score slope at the stat the trainee is PROJECTED to end at (now +
+# the stat's pace x turns left, at half, full and 1.5x pace, capped): early points of a stat that hits its cap
+# anyway are worth little, late points of a high stat a lot. ponytail: one table for every trainee and deck.
+# Those careers were played without races, so the weights know nothing of goal races: goal_risk() adds what a
+# training does for the chance of surviving the long ones (it replaces pre_sta for this player).
+VALUE_FILE = Path(__file__).with_name("gm_value.json")
+VNAMES = ("spd", "sta", "pow", "gut", "wit", "sp", "e50", "e75", "e100", "mood", "mood5", "bond", "lbond", "anc",
+          "frag", "ready", "lpS", "lpT", "lpP", "lpG", "lpW", "hint", "lost")
+FACILITIES = (101, 105, 102, 103, 106)
+
+
+@functools.lru_cache(maxsize=1)
+def value_file() -> dict:
+    return json.loads(VALUE_FILE.read_text(encoding="utf-8"))
+
+
+@functools.lru_cache(maxsize=None)
+def value_coef(turn: int) -> tuple:
+    """(weight per VNAMES feature, pace per stat) at this turn: a row is one number, or linear between the knots."""
+    d = value_file()
+    k = d["knots"]
+    t = min(max(turn, k[0]), k[-1])
+    i = min(max(j for j in range(len(k)) if k[j] <= t), len(k) - 2)
+    f = (t - k[i]) / (k[i + 1] - k[i])
+    at = lambda w: w[i] * (1 - f) + w[i + 1] * f if isinstance(w, list) else w  # noqa: E731
+    return tuple(at(d["W"][n]) for n in VNAMES), tuple(d["pace"])
+
+
+def stat_value(pace: float, stat: int, cap: int, turn: int) -> float:
+    """Rank score the stat is projected to end at: now + pace x turns left, at half, full and 1.5x pace, capped."""
+    fut = pace * (78 - turn)
+    return sum(G.rating.get_stat_score(min(cap, int(stat + fut * x))) for x in (.5, 1, 1.5)) / 3
+
+
+def option_delta(ci: dict, cmd: dict, pace: tuple) -> list:
+    """The option's expected change of every VNAMES feature (a training's weighted by its chance of success)."""
+    s, t, cid = G.s, ci["turn"], cmd["command_id"]
+    e, m, mv = ci["vital"], ci["motivation"], ci["max_vital"]
+    d = [0.0] * len(VNAMES)
+
+    def energy(x, w=1.0):
+        if t >= 77:  # the last command: energy has no further use
+            return
+        a = max(0, min(mv, e + x))
+        d[6] += w * (min(a, 50) - min(e, 50))
+        d[7] += w * (min(a, 75) - min(e, 75))
+        d[8] += w * (a - e)
+
+    def mood(x, w=1.0):
+        a = max(1, min(5, m + x))
+        d[9] += w * (a - m)
+        d[10] += w * ((a == 5) - (m == 5))
+
+    def stats(gains, w=1.0):
+        for i, (k, x) in enumerate(zip(STATS, gains)):
+            if x:
+                cap = ci[f"max_{k}"]
+                d[i] += w * (stat_value(pace[i], min(cap, ci[k] + x), cap, t + 1) - stat_value(pace[i], ci[k], cap, t + 1))
+    vs = G.impl.state(FS_NOW)
+    held, ready = G.impl.fragments_held(vs), G.impl.wisdom_ready(vs)
+    base, ct = s._CAMP_BASE_BY_ID.get(cid, cid), cmd["command_type"]
+    offer = next((r for r in OFFERS if (r[1] == base if r[0] == 1 else r[0] == ct)), None)
+    count = 0 if ready or not offer else 1 + offer[3]
+    q = 1 - cmd["failure_rate"] / 100 if ct == 1 else 1.0
+    if count:
+        d[14] += q * (min(8, held + count) - held)
+        d[15] += q * (held < 8 <= held + count)
+    if ct == 1:
+        g = gains_of(cmd)
+        stats([g.get(k, 0) for k in STATS], q)
+        d[5] += q * g["sp"]
+        energy(g["energy"], q)
+        sids = _pos_to_sid(ci)
+        for p in cmd["training_partner_array"]:
+            if p in sids:
+                b, gain = s._bond_of(ci, p), G.cond.bond_gain(ci, s.training_bond_gain(sids[p]))
+                if sids[p] == 30137:
+                    d[12] += q * (min(100, b + gain) - b)
+                else:
+                    d[11] += q * max(0, min(80, b + gain) - b)
+        d[21] += q * len(cmd.get("tips_event_partner_array") or ())
+        if base == cid and G.impl.facility_level(FS_NOW, base) < 5:  # camp trainings don't level facilities
+            d[16 + FACILITIES.index(base)] += q * (5 + 3 * count)
+        if base != 106:  # a failed training: mood -1 (a failed Wit training only costs the turn)
+            mood(-1, 1 - q)
+    elif cid == 701:  # _roll_rest_outcome's tiers
+        energy(70, .247)
+        energy(50, .605)
+        energy(30, .148)
+    elif cid == 304:
+        energy(40)
+        mood(1)
+    elif cid == 301:  # _apply_recreation's outings
+        mood(2, .35)
+        mood(1, .65)
+        energy(10, .5)
+        energy(20, .1)
+        energy(30, .05)
+    elif cid == 801:
+        energy(20)
+    elif cid == 390:
+        entry = s._pal_card_entry(FS_NOW, G.M.LINK_CARD)
+        sid = G.pal.outing_story(G.M.LINK_CARD, cmd["partner"], s._member_step(entry, cmd["partner"]))
+        *pay5, en, sp, hints = ANCESTOR_PAY.get(sid - G.pal.story_base(G.M.LINK_CARD), (0,) * 7 + ((),))
+        stats(pay5)
+        d[5] += sp
+        energy(en)
+        mood(2)
+        d[13] = 1
+        d[12] += 5
+        d[21] += len(hints)
+    return d
+
+
+@functools.lru_cache(maxsize=None)
+def year_coef(turn: int) -> tuple:
+    """value_coef, each weight times the file's "year" factor (junior, classic, senior) for a choice made the turn
+    before. The factors were tuned over 250,000 careers on 28 Dec 2026 (tools/out/run500k): +534 +/- 22 rank-score
+    points on 25 real decks."""
+    c, pace = value_coef(turn)
+    y = min(2, max(0, turn - 2) // 24)
+    f = value_file().get("year") or {}
+    return tuple(w * f[n][y] if n in f else w for w, n in zip(c, VNAMES)), pace
+
+
+def weights(turn: int, P: dict) -> tuple:
+    """year_coef at the turn, each weight scaled by the policy's value_mul (if any)."""
+    c, pace = year_coef(turn)
+    mul = P.get("value_mul")
+    return (tuple(w * mul.get(n, 1) for w, n in zip(c, VNAMES)) if mul else c), pace
+
+
+def goal_risk(ci: dict, gains: dict, P: dict) -> float:
+    """Rank score expected to be lost at the long goal races still to come, were `gains` added to the stats now.
+    One run of such a race is lost with a chance that is logistic in the stamina, power and guts she has at
+    the race (the value file's "risk": a row per distance from 2400 m, fitted on 11,600 simulated goal races
+    of the learning decks and checked on two unseen ones); the stats at the race are today's plus the file's
+    pace per turn; the career ends when every try is lost (1 + the config's clocks), and then gives up "lost"
+    (what a career ending at that turn misses of the final rank score). Stamina still missing can also be
+    trained later: up to "extra" points per turn left, each costing "wait" (what a stamina point costs in other
+    gains when it is trained on purpose); the cheapest mix of waiting and risk counts, so a point is worth
+    "wait" while the race is far and the gap can be closed, more once it cannot. ponytail: every 3000 m goal
+    in the data is the classic Kikuka Sho and every 3200 m one the senior Tenno Sho, so distance and year are
+    one effect here; races under 2400 m (sprint goals are lost on speed and power, 5% of runs) are not modelled."""
+    t, total = ci["turn"], 0.0
+    risk, pace = value_file()["risk"], value_coef(t)[1]
+    for turn, dist, need in RISK_GOALS:
+        row = next((risk["rows"][d] for d in sorted(risk["rows"], key=int, reverse=True) if dist >= int(d)), None)
+        if turn > t and row:
+            z = row[0] + row[4] * (need == 1) + sum(
+                row[j] * min(ci[f"max_{k}"], ci[k] + gains.get(k, 0) + pace[i] * (turn - t))
+                for j, i, k in ((1, 1, "stamina"), (2, 2, "power"), (3, 3, "guts")))
+            lost = weights(turn, P)[0][VNAMES.index("lost")]
+            total += min(risk["wait"] * x + lost / (1 + 2.718281828 ** -(z + row[1] * x)) ** (1 + CLOCKS)
+                         for x in (risk["extra"] * (turn - t) * i / 16 for i in range(17)))
+    return total
+
+
+def option_value(ci: dict, cmd: dict, P: dict) -> float:
+    """The learned player's score of an option: weights(next turn) . option_delta, plus what a training does
+    for the goal races to come."""
+    c, pace = weights(ci["turn"] + 1, P)
+    v = sum(a * b for a, b in zip(c, option_delta(ci, cmd, pace)) if b)
+    if cmd["command_type"] == 1 and RISK_GOALS:
+        v += (1 - cmd["failure_rate"] / 100) * (goal_risk(ci, {}, P) - goal_risk(ci, gains_of(cmd), P))
+    elif cmd["command_id"] == 801:
+        v += 200  # ponytail: a bad condition's cost is no feature; the infirmary nearly always wins anyway
+    return v
+
+
+def state_value(ci: dict, P: dict) -> float:
+    """The learned value of a state (a support event's choices are compared by it)."""
+    c, pace = weights(ci["turn"] + 1, P)
+    e, m = ci["vital"], ci["motivation"]
+    v = sum(c[i] * stat_value(pace[i], ci[k], ci[f"max_{k}"], ci["turn"] + 1) for i, k in enumerate(STATS))
+    v += c[5] * ci["skill_point"] + c[6] * min(e, 50) + c[7] * min(e, 75) + c[8] * e + c[9] * m + c[10] * (m == 5)
+    for card in ci["support_card_array"]:
+        b = G.s._bond_of(ci, card["position"])
+        v += c[12] * min(100, b) if card["support_card_id"] == 30137 else c[11] * min(80, b)
+    return v
 
 
 def choose(ci: dict, opts: list, P: dict):
     if P.get("random"):
         return random.choice(opts)
+    if P["objective"] == "value":  # the learned player weighs rests, outings and goddess outings like trainings
+        return max(opts, key=lambda c: value(ci, c, P))
     by_id = {c["command_id"]: c for c in opts}
     if 801 in by_id and P.get("cure", 1):  # a bad condition (e.g. Slow Metabolism) costs more than a turn
         return by_id[801]
@@ -1190,7 +1715,7 @@ def model_pick(ci: dict, opts: list, w: list):
                             [g.get(k, 0) for k in STATS] + [g["sp"], g["energy"]], c["failure_rate"],
                             c["training_partner_array"], bonds, rb, rows.get(c["command_id"], rows.get(base, 0)),
                             len(c.get("tips_event_partner_array") or ()))
-        z.append(sum(a * b for a, b in zip(w, f)))
+        z.append(sum(map(operator.mul, w, f)))
     top = max(z)
     return random.choices(opts, [2.718281828 ** (x - top) for x in z])[0]
 
@@ -1206,7 +1731,13 @@ def _choose(ci: dict, opts: list, P: dict, by_id: dict):
     if rest and (best is None or ci["vital"] < P["rest_at"] or best["failure_rate"] > P["max_fail"]):
         # A zero-risk Wit training also recovers energy -- take it over resting when it's worth something.
         wit = next((c for c in trains if c["command_id"] in (106, 605) and c["failure_rate"] == 0), None)
-        return wit if wit and ci["vital"] >= P["rest_at"] - 10 and value(ci, wit, P) > 10 else rest
+        alt = wit if wit and ci["vital"] >= P["rest_at"] - 10 and value(ci, wit, P) > 10 else rest
+        # A strong enough training beats the rest; on T77, the last command, energy has no further use.
+        gap, fail = (1, 30) if ci["turn"] >= 77 else (P.get("low_gap", 0), P.get("low_fail", 10))
+        if gap and best and best["failure_rate"] <= fail \
+                and value(ci, best, P) - (value(ci, alt, P) if alt is wit else 0) >= gap:
+            return best
+        return alt
     return best
 
 
@@ -1214,8 +1745,12 @@ def _choose(ci: dict, opts: list, P: dict, by_id: dict):
 
 STRICT_GOALS = False  # set by --strict-goals (the default): a lost goal ends the career, as in the real game
 P_NOW, LAST_RACE_TURN = BASE, 78  # the policy playing, the career's last race (set by play())
-OFFERS: list = []  # this turn's goddess fragment offers [command_type, command_id, spirit, boost] (set by play())
+OFFERS: list = []  # this turn's goddess fragment offers [command_type, command_id, spirit, boost] (set by options())
+FS_NOW: dict = {}  # the career's full state while choose() runs (set by options(); the learned player reads it)
+STEER: dict = {}  # {base training: steer_value of its fragment} this turn (set by play())
 STA_GOALS: tuple = ()  # (turn, distance / 2400) of every 2400 m+ goal race (pre_sta), set by play()
+RISK_GOALS: tuple = ()  # (turn, distance, placing needed) of the 2400 m+ goal races that can end the career
+CLOCKS = 1  # the career's retries of a lost goal race (goal_risk), set by play()
 
 
 def phase_policy(P: dict, turn: int) -> dict:
@@ -1227,29 +1762,41 @@ def phase_policy(P: dict, turn: int) -> dict:
 
 def play(st: dict, P: dict, sim_races: bool, until: int = 78, trace=None) -> dict:
     s = G.s
-    global P_NOW, LAST_RACE_TURN, STA_GOALS
+    global P_NOW, LAST_RACE_TURN, STA_GOALS, RISK_GOALS, CLOCKS
+    use_parents(st["cfg"])  # a rollout worker never ran new_career
     P0 = P_NOW = P
     goals = {row[0]: row for row in s._route_goal_rows(tuple(st["ci"]["route_race_id_array"]))}
     st["extra_races"] = {t: r for t, r in (st["cfg"].get("extra_races") or {}).items() if t not in goals}
     LAST_RACE_TURN = max(goals, default=78)
     st["goals"] = set(goals)
-    dist = lambda t: s._program_race((s._race_for_turn(st["ci"], t, st["history"]) or {}).get("program_id")).get("distance") or 0  # noqa: E731
+    prog = lambda t: (s._race_for_turn(st["ci"], t, st["history"]) or {}).get("program_id")  # noqa: E731
+    dist = lambda t: s._program_race(prog(t)).get("distance") or 0  # noqa: E731
     STA_GOALS = tuple((t, d / 2400) for t in goals if (d := dist(t)) >= 2400)
+    RISK_GOALS = tuple((t, dist(t), goals[t][3]) for t in goals  # the GM final ends nothing (race_turn)
+                       if goals[t][3] and dist(t) >= 2400 and not (GM and G.M.is_special_program(prog(t))))
+    CLOCKS = clocks(st)
     while st["ci"]["turn"] <= until and not (STRICT_GOALS and st["failed_goal"]):
         ci = st["ci"]
         turn = ci["turn"]
         P = P_NOW = phase_policy(P0, turn)
-        note = inspiration(st)  # before `start`: calibration leaves inspiration out on both sides
+        stage(st, "arrive")
+        if "seed" in st:
+            st["salt"] = random.getrandbits(30) | 1  # one board per turn: using a wisdom doesn't move the cards
+        if random.random() < UNIQUE_LEVEL_RATE.get(turn, 0):  # the arrival's event: before T72's race
+            s._level_unique_skill(ci)
+        note = inspiration(st)  # before `start`: calibration leaves inspiration out on both sides; after the
+        # unique roll so that roll's random number is the same whatever the family's sparks do (paired runs)
         start, fails0, kind, preview = [ci[k] for k in STATS] + [ci["skill_point"], st["sp_spent"], tip_levels(ci), ci["vital"]], \
             st["fails"], "race", {}
         if note and trace:
             trace(f"      {note}")
-        if P.get("model"):
+        if P.get("model") or P.get("speed_first"):
             buy_speed_skills(st, P)
         if turn in goals or turn in st["extra_races"]:
-            if GM:
-                options(st)  # the race command's fragment offer is rolled with the screen
+            if GM:  # the race command's fragment offer is rolled with the screen; a held wisdom blocks offers
+                wisdom_check(st, P, race=True)
             note = race_turn(st, goals.get(turn) or (turn, 0, 0, 0), sim_races)
+            stage(st, "event")
             support_event(st, P, after_race=True)
             if trace:
                 if st.get("race_buys"):
@@ -1258,13 +1805,34 @@ def play(st: dict, P: dict, sim_races: bool, until: int = 78, trace=None) -> dic
             st["race_buys"] = []
         else:  # T24/48/72 too: MQA trains, then runs GUR / WBC / SWBC (gm_upkeep), 13/13 new real logs
             before = (ci["vital"], ci["motivation"])
-            opts, wis = wisdom_check(st, P, None) if GM else (options(st), None)
+            opts, wis = wisdom_check(st, P) if GM else (options(st), None)
             start[:5], start[5], start[8] = [ci[k] for k in STATS], ci["skill_point"], ci["vital"]  # after the wisdom
             if GM:
-                OFFERS[:] = (G.impl.state(st["fs"]).get("offers") or {}).get("rows") or []
+                vs = G.impl.state(st["fs"])
+                OFFERS[:] = (vs.get("offers") or {}).get("rows") or []
+                STEER.clear()
+                STEER.update({r[1]: steer_value(vs, turn, r[2], 1 + r[3]) for r in OFFERS if r[0] == 1}
+                             if P.get("steer") else {})
             pick = choose(ci, opts, {**P, "prev_mood": st.get("prev_mood", 0)})
+            if wis and pick["command_id"] in (701, 304) and st["wisdom_log"][-1][1] != G.M.DARLEY and not P.get("random"):
+                # Godolphin's / Byerley's one-turn effect needs a training: a riskless Wit instead of the rest
+                pick = next((c for c in opts if c["command_id"] in (106, 605) and c["failure_rate"] == 0), pick)
+            if "advise" in st:  # --advise-turn: stop at the board, or play the option under test on a new seed
+                want = st.pop("advise")
+                if want is None:
+                    st["board"] = (opts, pick)
+                    return st
+                if opts[want[0]]["command_type"] == 1:
+                    roll_marks(st, opts[want[0]]["command_id"])
+                pick, st["seed"] = opts[want[0]], want[1]
+                st.pop("story", None)  # the story events to come are not known, nor are
+                ci["start_time"] = str(want[1])  # hint marks, race fields and weather,
+                if GM:  # or the goddesses' streams (the next turns' offers, the wisdom's coin): their salt is in the save
+                    G.impl.CE.state(st["fs"])[G.impl.CE.CAREER_SALT_KEY] = want[1] + 1  # 0 would mean "not drawn yet"
             st["prev_mood"] = ci["motivation"]  # MQA compares with the mood at its previous decision
+            stage(st, "act")
             note = apply(st, pick)
+            stage(st, "event")
             kind = ("train" if st["fails"] == fails0 else None) if pick["command_type"] == 1 else \
                 {701: "rest", 304: "outing", 301: "outing", 390: "ancestor"}.get(pick["command_id"], "other")
             # measured against the home_info screen, as real_turns does: the goddess bonus (a second
@@ -1281,20 +1849,22 @@ def play(st: dict, P: dict, sim_races: bool, until: int = 78, trace=None) -> dic
         if GM and turn in (24, 48, 72):  # MQA snapshots T24/48/72 after the command or goal race: measure the rest
             start = [ci[k] for k in STATS] + [ci["skill_point"], st["sp_spent"], tip_levels(ci), ci["vital"]]
         if GM:
+            stage(st, "upkeep")  # in other scenarios nothing draws between "event" and "story"
             for n in gm_upkeep(st, sim_races):
                 if trace:
                     if st.get("race_buys"):
                         trace(f"      skills: {', '.join(st['race_buys'])}")
                         st["race_buys"] = []
                     trace(f"      {n}")
-        if random.random() < UNIQUE_LEVEL_RATE.get(turn, 0):
-            s._level_unique_skill(ci)
+        stage(st, "story")
         if STORY:
             if "story" not in st:
-                st["story"] = random.choice(STORY)
+                st["story"] = recorded_stories(ci["card_id"])
             for T, d, hints in st["story"]:
                 if T == turn:
                     story_event(st, d, hints)
+        if GM:
+            chapters(st, P, turn + 1)
         special = GM and turn in (24, 48, 72)  # after the command: the GM race and its upkeep
         calibrate_turn(st, "special" if special else kind, turn, start, {} if special else preview)
         ci["turn"] += 1
@@ -1317,7 +1887,31 @@ SHARED_CALIB = Path(__file__).with_name("grandmasters.calib.json")
 REAL_STATS = ("speed", "stamina", "power", "guts", "wit")  # MQA's names, in STATS order
 
 
-STORY: list = []  # real careers' trainee-story events, one list per career: (turn, gains, hint levels)
+STORY: list = []  # real careers' trainee and scenario story events: [trainee card, [(turn, gains, hint levels), ...]]
+
+
+def recorded_stories(card: int) -> list:
+    """One real career's story events, of the same trainee when the logs hold some: what they pay differs from
+    trainee to trainee (260 careers of 50: sd 17 stats, 16 SP, 15 energy) about half as much as from career to
+    career (sd 32), so her own n careers are drawn n times in n + 3.5.
+    ponytail: whole careers resampled. The server's own roll of a trainee's random stories
+    (single_mode_team._roll_chara_random) could take over: play them through best_choice() as chapters() does,
+    and leave stories x5xx and x8xx out of gm_real_targets.story_events."""
+    own = [x for x in STORY if x[0] == card]
+    return random.choice(own if random.random() * (len(own) + 3.5) < len(own) else STORY)[1]
+
+
+def load_calib() -> None:
+    """Read the calibration file UMA_SIM_CALIB names: boot() once, gm_calibrate.py again when a pass rewrote it."""
+    global SKILL_RATIO, CALIB_KEY
+    raw = Path(os.environ["UMA_SIM_CALIB"]).read_text(encoding="utf-8")
+    data = json.loads(raw)
+    CALIB_KEY = hashlib.sha1(raw.encode()).hexdigest()[:8]
+    CALIB.clear()
+    CALIB.update(data["add"])
+    STORY[:] = data.get("story") or []
+    SKILL_RATIO = float(data.get("skill_ratio", 1.0))
+    _rank_points.cache_clear()  # they hold the ratio
 
 
 # Unique skill +1 at T51 / T55 / T72: how often real careers met the server's fan and Akikawa-bond
@@ -1542,7 +2136,9 @@ def build_score(ci: dict, P: dict) -> float:
 
 def summary(st: dict, P: dict) -> dict:
     ci = st["ci"]
-    return {**{k: ci[k] for k in STATS}, "rating": rating(ci), "score": rating(ci) + round(SKILL_RATIO * G.rating.get_skill_score(ci["skill_array"], ci)), "build": build_score(ci, P), "sp": ci["skill_point"],
+    alive, final = st.get("alive", 1.0), rank_score(ci)  # score = expected over losing a goal race on the way
+    return {**{k: ci[k] for k in STATS}, "rating": rating(ci), "score": round(st.get("lost_score", 0) + alive * final),
+            "final_score": final, "finish": alive, "build": build_score(ci, P), "sp": ci["skill_point"],
             "fails": st["fails"], "rests": st["rests"], "outings": st["outings"], "rainbows": st["rainbows"],
             "infirmary": st["infirmary"], "events": st["events"], "goals_lost": st.get("goals_lost", 0),
             "skills": len(st["bought"]), "sp_spent": st["sp_spent"], "hints": st["hints"], "sparks": st["sparks"],
@@ -1564,19 +2160,18 @@ def run_one(job):
     cfg, P, seed, sim_races, STRICT_GOALS = job
     boot()
     random.seed(seed)
-    return summary(play(new_career(cfg), P, sim_races), P)
+    st = new_career(cfg)
+    st["seed"] = seed
+    return summary(play(st, P, sim_races), P)
 
 
 def rollout(job):
-    """Advisor: apply one option at the given state, then play out the career."""
+    """Advisor: replay the turn with option `i`, then play out the career on seed `seed`."""
     global STRICT_GOALS
-    st, cmd, P, seed, sim_races, STRICT_GOALS = job
+    st, i, P, seed, sim_races, STRICT_GOALS = job
     boot()
-    random.seed(seed)
     st = copy.deepcopy(st)
-    apply(st, cmd)
-    support_event(st, P)
-    st["ci"]["turn"] += 1
+    st["advise"] = (i, seed)
     return summary(play(st, P, sim_races), P)
 
 
@@ -1587,25 +2182,53 @@ def pct(xs, q):
     return xs[min(len(xs) - 1, int(q * len(xs)))]
 
 
+def mean_se(xs) -> tuple:
+    return statistics.mean(xs), statistics.stdev(xs) / len(xs) ** .5 if len(xs) > 1 else 0.0
+
+
+RANKS = {"UG": 19600, "UF": 23900, "UE": 28800}  # master.mdb single_mode_rank, ids 19 / 29 / 39: where each rank starts (24,300 is UF1)
+
+
+def reached(r: dict, bar: int) -> float:
+    """Whether the career finished with a rank score of at least `bar` (weighted by its chance of finishing)."""
+    return r["finish"] * (r["final_score"] >= bar)
+
+
+def chance(rs, bar: int) -> tuple:
+    """Share of careers that reach `bar`, with its standard error."""
+    return mean_se([reached(r, bar) for r in rs])
+
+
 def report(results: dict) -> None:
-    print(f"\n{'Policy':<26}{'AllGoals':>9}{'Lost':>6}{'Build':>7}{'Rating':>8}{'p10':>7}{'p90':>7}"
+    base_name, base_rs = next(iter(results.items()))
+    print(f"\n{'Policy':<26}{'Score':>7}{'+/-se':>6}{'Finish':>8}{'vs ' + base_name:>22}")
+    scores = {}
+    for name, rs in results.items():
+        scores[name], se = mean_se([r["score"] for r in rs])
+        d, dse = mean_se([r["score"] - b["score"] for r, b in zip(rs, base_rs)])
+        diff = "" if name == base_name else f"{d:+.0f} +/- {dse:.0f}{'' if abs(d) > 2 * dse else ' (tie)'}"
+        print(f"{name:<26}{scores[name]:>7.0f}{se:>6.0f}{statistics.mean(r['finish'] for r in rs):>8.1%}{diff:>22}")
+    print("Score = the game's rank score (stats + skills), expected over losing a goal race on the way; Finish = chance of "
+          "finishing.\nThe last column is the same-seed difference: under 2 standard errors it is a tie, not a result.")
+    print("\nChance of reaching a rank (" + ", ".join(f"{k} from {v:,}" for k, v in RANKS.items()) + "):")
+    for name, rs in results.items():
+        print(f"  {name:<24}" + "   ".join(f"{k} {m:5.1%} +/- {se:.1%}" for k, bar in RANKS.items() for m, se in [chance(rs, bar)]))
+    print(f"\n{'Policy':<26}{'AllGoals':>9}{'Lost':>6}{'Build':>7}{'StatPts':>8}{'Sc.p10':>7}{'Sc.p90':>7}"
           + "".join(f"{k[:5]:>7}" for k in STATS)
           + f"{'SP':>6}{'Fail':>6}{'Rest':>6}{'Inf':>5}{'Rbow':>6}{'Evts':>6}{'Hint':>6}{'Skl':>5}")
-    rows = []
     for name, rs in results.items():
-        ok = sum(r["failed_goal"] is None for r in rs) / len(rs)
+        ok = statistics.mean(r["finish"] if STRICT_GOALS else r["failed_goal"] is None for r in rs)
         lost = statistics.mean(r["goals_lost"] for r in rs)
         if STRICT_GOALS:  # a career cut short has no final build: average the finished ones
             rs = [r for r in rs if r["failed_goal"] is None] or rs
-        ratings = [r["rating"] for r in rs]
+        finals = [r["final_score"] for r in rs]
         m = lambda k: statistics.mean(r[k] for r in rs)  # noqa: E731
-        rows.append((-lost, m("build"), name))
-        print(f"{name:<26}{ok:>8.0%}{lost:>6.1f}{m('build'):>7.0f}{statistics.mean(ratings):>8.0f}{pct(ratings, .1):>7}{pct(ratings, .9):>7}"
+        print(f"{name:<26}{ok:>8.0%}{lost:>6.1f}{m('build'):>7.0f}{m('rating'):>8.0f}{pct(finals, .1):>7}{pct(finals, .9):>7}"
               + "".join(f"{m(k):>7.0f}" for k in STATS)
               + f"{m('sp'):>6.0f}{m('fails'):>6.1f}{m('rests'):>6.1f}{m('infirmary'):>5.1f}"
               + f"{m('rainbows'):>6.1f}{m('events'):>6.1f}{m('hints'):>6.1f}{m('skills'):>5.1f}")
     if STRICT_GOALS:
-        print("\nA career stops at its first lost goal race; Build, Rating and the columns after them average "
+        print("\nA career stops at a goal race it cannot win; Build, StatPts and the columns after them average "
               "the careers that finished.")
     print("\nAllGoals = careers that placed well enough in every goal race; Lost = goal races lost per career. Fail/Rest/Inf/Rbow/Evts = "
           "failed trainings, rests, infirmary visits, rainbow trainings, support events,\nskill hints gained, skills bought "
@@ -1651,17 +2274,23 @@ def report(results: dict) -> None:
                   f"{win('SWBC'):>6.0%}{statistics.mean(r['wisdom_uses'] for r in done):>8.1f}"
                   f"{statistics.mean(r['fragments'] for r in done):>7.1f}  {lv}")
         print("  GMwin / GUR / WBC / SWBC = share of ALL careers that WON the GM final / each special race.")
-    _, best_build, best = max(rows)
-    print(f"\nBest: {best} (fewest goal races lost, then highest build score: {best_build:.0f}).")
+    best = max(scores, key=scores.get)
+    print(f"\nBest: {best} (highest score: {scores[best]:.0f}).")
     print("Build = stats scored against the policy targets (worth full weight up to the target, a quarter after);"
-          "\nRating = the game's own rank score (rating_formula); unspent SP is in neither.")
+          "\nStatPts = the stats' part of Score alone, without the skills' 5,000 to 6,000 points: do not compare it with a rank."
+          "\nSc.p10 / Sc.p90 = the Score one career in ten stays under / goes over. Unspent SP is in none of them.")
 
 
 def random_policy(rng: random.Random, base: dict) -> dict:
-    """A random point in the policy space around `base` (knobs as in BASE)."""
+    """A random point in the policy space around `base` (knobs as in BASE). What only pays in races (pre_sta, the
+    learned player's "lost") stays the base's: search() screens without races. Sweep those with races on."""
+    if base.get("objective") == "value":  # the learned player: scale some of its weights
+        return {**base, "value_mul": {k: round(2 ** rng.gauss(0, .5), 2) for k in VNAMES if k != "lost" and rng.random() < .4}}
     return {**base,
             "objective": rng.choice(("targets", "rating")),
-            "rest_at": rng.randrange(10, 60, 5), "max_fail": rng.randrange(5, 45, 5),
+            "rest_at": rng.randrange(25, 60, 5), "max_fail": rng.randrange(5, 45, 5),
+            "low_gap": rng.choice((0, 50, 100, 150)), "low_fail": rng.choice((5, 10, 15, 20)),
+            "steer": rng.choice((0, 10, 20, 40)),
             "outing_mood": rng.choice((1, 2, 3)), "anc_target": rng.choice((24, 36, 48, 60)),
             "anc_slack": rng.choice((0, 2, 4, 8)), "rank_w": rng.choice((0, 0.15, 0.3, 0.6)),
             "hint_v": rng.choice((0, 4, 8, 16)), "bond": rng.choice((0, 1.5, 3, 6, 9, 15)),
@@ -1671,44 +2300,63 @@ def random_policy(rng: random.Random, base: dict) -> dict:
             "targets": {k: rng.randrange(lo, hi, 50) for k, (lo, hi) in
                         {"speed": (900, 1450), "stamina": (400, 1100), "power": (600, 1350),
                          "guts": (250, 900), "wiz": (300, 1250)}.items()},
-            "weights": {k: round(rng.uniform(0.5, 2.0), 2) for k in STATS},
-            "pre_sta": rng.choice((0, 250, 300, 350, 400, 450)), "pre_sta_w": rng.choice((1, 2, 4))}
+            "weights": {k: round(rng.uniform(0.5, 2.0), 2) for k in STATS}}
 
 
 def search(cfg: dict, base: dict, a, sim_races: bool) -> None:
-    """Random search: a.search policies x a.n careers, then the best 8 (and the base) on 4x as many
-    fresh careers, ranked by the game's rank score (stats + skills). ponytail: plain random search;
-    swap in a smarter optimiser only if this one stops finding better policies."""
+    """Random search with successive halving: a.search policies play a.n careers on the same seeds WITHOUT races
+    (6x faster), the worse half is dropped, the rest play a.n more, and so on until 8 are left; those (and the
+    base) play 4 x a.n fresh careers with races, then the winner meets the base on 16 x a.n fresh ones (the
+    number to quote: the earlier stages pick whoever got lucky too). Maximises the expected rank score (stats +
+    skills), or with --rank the chance of reaching that rank. ponytail: plain random candidates; a smarter
+    proposer only if this stops finding better."""
     rng = random.Random(a.seed)
     cands = {"base": base, **{f"p{i:03}": random_policy(rng, base) for i in range(a.search)}}
 
     out_dir = Path(tempfile.gettempdir()) / "umaps_career_sim"
 
-    def batch(pols, n, seed0):
+    key = hashlib.sha1(json.dumps([cfg, base, a.rank, sim_races, STRICT_GOALS, code_key()], sort_keys=True).encode()).hexdigest()[:8]
+    bar = RANKS.get(a.rank or "")
+    metric = (lambda r: reached(r, bar)) if bar else (lambda r: r["score"])
+    fmt = (lambda m: f"{m:.1%}") if bar else (lambda m: f"{m:.0f}")
+
+    ex = ProcessPoolExecutor(a.workers, initializer=boot)  # one for all the stages: starting it costs a second each
+
+    def batch(pols, n, seed0, races=sim_races):
         # ponytail: a stage's results are saved whole, so a run killed mid-stage redoes that stage only
-        saved = out_dir / f"search_{a.seed}_{a.search}x{a.n}_{seed0}_{n}_{CALIB_KEY}{'_strict' if STRICT_GOALS else ''}.json"
+        saved = out_dir / f"search_{a.seed}_{a.search}x{a.n}_{seed0}_{n}_{int(races)}_{CALIB_KEY}_{key}.json"
         if saved.exists():
             print(f"  loaded {saved.name}", flush=True)
-            return json.loads(saved.read_text())
-        jobs = [(cfg, P, seed0 + i, sim_races, STRICT_GOALS) for P in pols.values() for i in range(n)]
+            return {k: [{**r, "trained": {int(b): x for b, x in r["trained"].items()}} for r in rs]  # JSON made the ids text
+                    for k, rs in json.loads(saved.read_text()).items()}
+        jobs = [(cfg, P, seed0 + i, races, STRICT_GOALS) for P in pols.values() for i in range(n)]
         t = time.time()
-        with ProcessPoolExecutor(a.workers, initializer=boot) as ex:
-            out = list(ex.map(run_one, jobs, chunksize=2))
+        out = list(ex.map(run_one, jobs, chunksize=2))
         print(f"  {len(jobs)} careers in {time.time() - t:.0f}s", flush=True)
         res = {name: out[i * n:(i + 1) * n] for i, name in enumerate(pols)}
         saved.write_text(json.dumps(res))
         return res
 
     def score(rs):
-        xs = [r["score"] for r in rs]
-        return statistics.mean(xs), statistics.stdev(xs) / len(xs) ** .5 if len(xs) > 1 else 0
+        return mean_se([metric(r) for r in rs])
 
-    print(f"Stage 1: {len(cands)} policies x {a.n} careers", flush=True)
-    r1 = batch(cands, a.n, a.seed * 100_000)
-    top = sorted(r1, key=lambda k: -score(r1[k])[0])[:8]
-    print("  best:", ", ".join(f"{k} {score(r1[k])[0]:.0f}" for k in top), f"| base {score(r1['base'])[0]:.0f}", flush=True)
+    print(f"Stage 1: {len(cands)} policies, {a.n} careers each on shared seeds without races, the worse half dropped each round"
+          + (f", by the chance of {a.rank}" if bar else ""), flush=True)
+    r1, alive, seed = {k: [] for k in cands}, list(cands), a.seed * 100_000
+    while True:
+        for k, rs in batch({k: cands[k] for k in alive}, a.n, seed, False).items():
+            r1[k] += rs
+        seed += a.n
+        ranked = sorted((k for k in alive if k != "base"), key=lambda k: -score(r1[k])[0])
+        if len(ranked) <= 8:
+            break
+        alive = ["base", *ranked[:max(8, len(ranked) // 2)]]
+        print(f"  {len(alive)} left after {len(r1['base'])} careers each; best " + ", ".join(f"{k} {fmt(score(r1[k])[0])}" for k in alive[1:4])
+              + f" | base {fmt(score(r1['base'])[0])}", flush=True)
+    top = ranked[:8]
+    print("  best:", ", ".join(f"{k} {fmt(score(r1[k])[0])}" for k in top), f"| base {fmt(score(r1['base'])[0])}", flush=True)
     finalists = {k: cands[k] for k in dict.fromkeys(["base", *top])}
-    print(f"Stage 2: {len(finalists)} finalists x {4 * a.n} fresh careers", flush=True)
+    print(f"Stage 2: {len(finalists)} finalists x {4 * a.n} fresh careers{' with races' if sim_races else ''}", flush=True)
     r2 = batch(finalists, 4 * a.n, a.seed * 100_000 + 50_000)
     report(r2)
     print(f"\n{'Policy':<8}{'Score':>7}{'+/-se':>6}{'stage1':>7}  knobs")
@@ -1717,14 +2365,20 @@ def search(cfg: dict, base: dict, a, sim_races: bool) -> None:
         P = finalists[k]
         knobs = {x: P.get(x) for x in ("objective", "rest_at", "max_fail", "outing_mood", "bond", "bond_until",
                                        "sp", "fail_cost", "skills", "skill_eff", "rank_w", "hint_v",
-                                       "anc_target", "anc_slack", "pre_sta", "pre_sta_w")}
-        print(f"{k:<8}{m:>7.0f}{se:>6.0f}{score(r1[k])[0]:>7.0f}  {json.dumps(knobs)}")
+                                       "anc_target", "anc_slack", "low_gap", "low_fail", "steer", "value_mul")}
+        print(f"{k:<8}{fmt(m):>7}{fmt(se):>6}{fmt(score(r1[k])[0]):>7}  {json.dumps(knobs)}")
         if P["objective"] == "targets":
             print(f"{'':<28}targets {P['targets']}  weights {P['weights']}")
+    best = max((k for k in r2 if k != "base"), key=lambda k: score(r2[k])[0])
+    print(f"\nConfirmation: {best} against the base on {16 * a.n} fresh careers", flush=True)
+    r3 = batch({"base": base, best: finalists[best]}, 16 * a.n, a.seed * 100_000 + 70_000)
+    d, se = mean_se([metric(x) - metric(y) for x, y in zip(r3[best], r3["base"])])
+    print(f"  {best} - base = {'+' if d >= 0 else ''}{fmt(d)} +/- {fmt(se)}: " + ("better" if d > 2 * se else "worse" if d < -2 * se else "a tie, keep the base"))
     path = out_dir / f"search_{a.seed}.json"
     path.write_text(json.dumps({k: {"policy": finalists[k], "score": score(r2[k])} for k in r2}, indent=1))
-    print(f"\nScore = the game's rank score (stats + skill grade values; the real one adds ~12% to the skill part)."
-          f"\nFinalists' policies saved to {path} (use one with --set or career.json's \"policy\").")
+    print(f"\nScore = the game's rank score (stats + skill grade values)"
+          + (f"; ranked by the chance of {a.rank} ({bar:,}+)." if bar else ".")
+          + f"\nFinalists' policies saved to {path} (use one with --set or career.json's \"policy\").")
 
 
 def find_cards(text: str) -> None:
@@ -1756,7 +2410,10 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--workers", type=int, default=min(os.cpu_count() or 1, 12))
     ap.add_argument("--search", type=int, metavar="N",
-                    help="random-search N policies (-n careers each), re-run the best 8 with 4x careers")
+                    help="random-search N policies (-n careers each without races, the worse half dropped each round), "
+                         "re-run the best 8 with 4x careers and races")
+    ap.add_argument("--rank", choices=list(RANKS),
+                    help="with --search: maximise the chance of reaching this rank (UG 19,600 / UF 23,900 / UE 28,800), not the mean score")
     ap.add_argument("--calibrate", metavar="MQA_LOG_DIR",
                     help="measure real (MQA career logs) minus simulated gains per turn into <config>.calib.json")
     ap.add_argument("--calib-all", action="store_true",
@@ -1795,12 +2452,16 @@ def main() -> None:
 
     def policy(name, extra=()):
         P = {**POLICIES[name], **(cfg.get("policy") or {})}  # already JSON values: no text round trip
+        if a.policy and "objective" in POLICIES[name]:  # a player named on the command line is that player
+            P["objective"] = POLICIES[name]["objective"]
         for kv in [*a.set, *extra]:
             k, v = kv.split("=", 1)
             P[k] = json.loads(v)
         return P
 
     names = a.policy or [n for n in POLICIES if GM or n not in GM_ONLY]
+    if not GM and any(policy(n).get("objective") == "value" for n in names):
+        sys.exit('the learned player ("value") only knows Grand Masters: use a config with "scenario": 5')
     if not a.no_skill_measure and any(
             policy(n).get("skill_value", "measured") == "measured" and policy(n).get("skills", "races") != "none"
             for n in names):
@@ -1810,11 +2471,13 @@ def main() -> None:
         random.seed(a.seed)
         P = policy(names[0])
         st = new_career(cfg)
+        st["seed"] = a.seed
         print(f"Policy {names[0]}: {P}\n")
         play(st, P, sim_races, until=(a.advise_turn - 1) if a.advise_turn else 78, trace=print)
-        if a.trace and not a.advise_turn:
+        if not a.advise_turn:
             r = summary(st, P)
-            print(f"\nFinal: " + " ".join(f"{k} {r[k]}" for k in STATS) + f"  rating {r['rating']}  SP {r['sp']}"
+            print(f"\nFinal: " + " ".join(f"{k} {r[k]}" for k in STATS) + f"  score {r['final_score']} (stats {r['rating']} + skills {r['final_score'] - r['rating']})"
+                  f"  SP {r['sp']}  chance of finishing {r['finish']:.0%}"
                   + (f"  goals lost: {r['goals_lost']} (first: {r['failed_goal']})" if r["failed_goal"] else ""))
             if GM:
                 print(f"GM final {'WON' if r['gm_won'] else 'lost'}; special races {r['sprace']}; "
@@ -1823,27 +2486,29 @@ def main() -> None:
             return
         if STRICT_GOALS and st["failed_goal"]:
             sys.exit("career failed a goal before that turn; try another --seed")
-        opts = options(st)
-        print(f"\nTurn {a.advise_turn}: energy {st['ci']['vital']}, mood {st['ci']['motivation']}. "
+        look = play({**copy.deepcopy(st), "advise": None}, P, sim_races, until=a.advise_turn)
+        if "board" not in look:
+            sys.exit(f"turn {a.advise_turn} is a goal race: nothing to choose")
+        opts, own = look["board"]
+        print(f"\nTurn {a.advise_turn}: energy {look['ci']['vital']}, mood {look['ci']['motivation']}. "
               f"Playing each option out {a.rollouts}x with '{names[0]}' afterwards...")
-        jobs = [(st, c, P, a.seed * 1000 + k, sim_races, STRICT_GOALS) for c in opts for k in range(a.rollouts)]
+        jobs = [(st, i, P, a.seed * 1000 + k, sim_races, STRICT_GOALS) for i in range(len(opts)) for k in range(a.rollouts)]
         with ProcessPoolExecutor(a.workers, initializer=boot) as ex:
-            out = list(ex.map(rollout, jobs))
-        print(f"\n{'Option':<34}{'Build':>8}{'+/-se':>7}{'Rating':>8}{'GoalsLost':>10}")
+            out = list(ex.map(rollout, jobs, chunksize=2))
         ranked = []
         for i, c in enumerate(opts):
             rs = out[i * a.rollouts:(i + 1) * a.rollouts]
-            rt = [r["build"] for r in rs]
             g = gains_of(c)
             what = LABEL[c["command_id"]] + ("" if c["command_type"] != 1 else
                    " " + "/".join(f"{k[:3]}+{g[k]}" for k in STATS if g.get(k)) + f" f{c['failure_rate']}%")
-            ranked.append((-statistics.mean(r["goals_lost"] for r in rs), statistics.mean(rt), what,
-                           statistics.stdev(rt) / len(rt) ** .5 if len(rt) > 1 else 0,
-                           statistics.mean(r["rating"] for r in rs)))
-        for lost, m, what, se, rt_mean in sorted(ranked, reverse=True):
-            print(f"{what:<34}{m:>8.0f}{se:>7.0f}{rt_mean:>8.0f}{-lost:>10.2f}")
-        print("\nOptions within about 2 x se of each other are a statistical tie; raise --rollouts to separate them.")
-        print(f"\nPolicy '{names[0]}' would pick: {LABEL[choose(st['ci'], opts, P)['command_id']]}")
+            ranked.append(([r["score"] for r in rs], what, statistics.mean(r["finish"] for r in rs)))
+        ranked.sort(key=lambda x: -statistics.mean(x[0]))
+        print(f"\n{'Option':<34}{'Score':>8}{'Finish':>8}{'behind the best':>22}")
+        for xs, what, fin in ranked:
+            d, se = mean_se([x - y for x, y in zip(xs, ranked[0][0])])
+            print(f"{what:<34}{statistics.mean(xs):>8.0f}{fin:>8.1%}" + (f"{d:+.0f} +/- {se:.0f}".rjust(22) if xs is not ranked[0][0] else ""))
+        print("\nOptions within about 2 x se of the best are a statistical tie; raise --rollouts to separate them.")
+        print(f"\nPolicy '{names[0]}' would pick: {LABEL[own['command_id']]}")
         return
 
     if a.calibrate:

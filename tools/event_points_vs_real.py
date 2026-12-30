@@ -3,9 +3,9 @@ import sys,os,json,glob,collections; sys.path.insert(0,"server"); os.environ["UM
 from app.handlers import story_event as S
 from app import patch,region,state
 region.CURRENT_REGION.set("global")
-L="../Mcqueen Uma auto/uma_runtime/api_library/"; ok=collections.Counter()
+L=os.environ.get("UMA_API_LIBRARY","../Mcqueen Uma auto/uma_runtime/api_library")+"/"; ok=collections.Counter(); O=None
 for l in open(L+"load/index.jsonl",encoding="utf-8"):
-    if '"RES"' in l[:120]: O=json.loads(l)["data"]["data"]
+    if '"RES"' in l[:120]: O=json.loads(l)["data"].get("data") or O   # an error reply has none
 for c in O["support_card_list"]:
     if c["support_card_id"] in (30129,30133): c["limit_break_count"]=0   # limit broken after those events
 for f in glob.glob(L+"single_mode*/finish*.jsonl"):
@@ -15,7 +15,10 @@ for f in glob.glob(L+"single_mode*/finish*.jsonl"):
         d=x["data"].get("data") or {}; q=d.get("single_mode_finish_common") or d; s=q.get("story_event_info")
         if not s: continue
         tc=max(q["trained_chara"],key=lambda t:t["trained_chara_id"]); patch._servertime=lambda t=int(x["ts"]):t
-        g=S.settle_career({"item_list_state":[],"card_collection":O["card_list"],"support_card_collection":O["support_card_list"]},dict(tc),1,{}); ok["n"]+=1
+        # an uma had the stars her newest veteran of that day shows
+        star={t["card_id"]:t["rarity"] for t in sorted(q["trained_chara"],key=lambda t:t["trained_chara_id"])}
+        umas=[dict(c,rarity=star.get(c["card_id"],c["rarity"])) for c in O["card_list"]]
+        g=S.settle_career({"item_list_state":[],"card_collection":umas,"support_card_collection":O["support_card_list"]},dict(tc),1,{}); ok["n"]+=1
         if g is None: ok["none"]+=1; continue
         for k in s["add_point_info"]: ok[k]+=g["add_point_info"][k]==s["add_point_info"][k]
         ok["base coins"]+=g["training_reward_list"][0]==s["training_reward_list"][0] and g["additional_training_reward_list"]==s["additional_training_reward_list"]
